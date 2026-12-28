@@ -53,6 +53,7 @@ class DocumentPaneSession(
     var scene = initial
         private set
     var viewport = ViewportTransform()
+    var viewportSize: Vec2? = null
     var tools = PenBox()
     var selected: Set<String> = emptySet()
         private set

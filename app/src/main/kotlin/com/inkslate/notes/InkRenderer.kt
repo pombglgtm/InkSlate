@@ -4,13 +4,13 @@ import android.graphics.*
 import android.util.LruCache
 import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer
 import com.inkslate.canvas.*
-import java.util.concurrent.atomic.AtomicLong
+import androidx.core.graphics.withClip
 import kotlin.math.*
 
 internal data class Sheet(val pane: DocumentPaneSession?,val transform: ViewportTransform,
     val width: Float,val height: Float,val template: PageTemplate,val selected: Bounds?,val damaged: Boolean)
 internal data class Frame(val sheets: List<Sheet>,val dark: Boolean)
-internal data class Segment(val sheet: Sheet,val ink: StrokeElement,val forecast: StrokeElement?,val dark: Boolean)
+internal data class Segment(val gesture: Long,val sheet: Sheet,val ink: StrokeElement,val forecast: StrokeElement?,val dark: Boolean)
 
 internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
     @Volatile var frame = Frame(emptyList(),false)
@@ -18,11 +18,10 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
     private val paths = object : LruCache<String,Pair<StrokeElement,Path>>(100000) {
         override fun sizeOf(key: String,value: Pair<StrokeElement,Path>) = value.first.points.size + 24
     }
-    private val generation = AtomicLong()
     private var lastGeneration = -1L
     private val trail = mutableListOf<StrokeElement>()
     private var prediction: Bounds? = null
-    fun begin() { generation.incrementAndGet() }
+    private var trailIndex = SpatialIndex()
 
     private fun inkColor(color: Int,dark: Boolean): Int {
         if (!dark || Color.luminance(color) >= .38f) return color
@@ -65,21 +64,22 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
         canvas.clipRect(0f,0f,sheet.width,sheet.height)
     }
     override fun onDrawFrontBufferedLayer(canvas: Canvas,bufferWidth: Int,bufferHeight: Int,param: Segment) {
-        val epoch = generation.get()
+        val epoch = param.gesture
         if (lastGeneration != epoch) {
             trail.clear()
+            trailIndex = SpatialIndex()
             prediction = null
             lastGeneration = epoch
         }
         beginPage(canvas,param.sheet)
         // Restore only the old prediction's dirty rectangle, including real ink under it.
         prediction?.let { b ->
-            canvas.save()
-            canvas.clipRect(b.l,b.t,b.r,b.b)
-            canvas.drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR)
-            for (s in trail) if (s.bounds.intersects(b)) stroke(canvas,s,param.dark,false)
-            canvas.restore()
+            canvas.withClip(b.l,b.t,b.r,b.b) {
+                drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR)
+                for (id in trailIndex.queryRect(b)) stroke(this,trail[id.toInt()],param.dark,false)
+            }
         }
+        trailIndex.insert(trail.size.toString(),param.ink.bounds)
         trail.add(param.ink)
         stroke(canvas,param.ink,param.dark,false)
         prediction = param.forecast?.bounds?.expand(2f/param.sheet.transform.scale)

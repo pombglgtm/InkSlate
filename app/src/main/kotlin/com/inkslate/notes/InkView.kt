@@ -13,7 +13,9 @@ import java.util.UUID
 import kotlin.math.*
 
 /** UI thread owns the gesture. The graphics callback receives immutable segment copies. */
-class InkView(context: Context,private val model: NotebookModel) : FrameLayout(context) {
+class InkView(context: Context) : FrameLayout(context) {
+    private lateinit var model: NotebookModel
+    internal fun bind(notebook: NotebookModel) { model = notebook }
     private val surface = SurfaceView(context)
     private val painter = InkRenderer()
     private var renderer: CanvasFrontBufferedRenderer<Segment>? = null
@@ -45,14 +47,12 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
     private var dragSelection = false
     private var penId = -1
     private var blocked = false
-    private var pointerMax = 0
-    private var moved = false
-    private val origins = mutableMapOf<Int,Vec2>()
+    private val taps = TapSequence(slop)
+    private var gestureId = 0L
     private var lastCenter: Vec2? = null
     private var distance = 0f
     private var panX = 0f
     private var pinched = false
-    private var gestureStart = 0L
 
     init {
         addView(surface,LayoutParams(-1,-1))
@@ -63,7 +63,7 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
         super.onAttachedToWindow()
         // AndroidX registers SurfaceHolder.Callback2 and rebuilds hardware buffers on surfaceChanged.
         renderer = CanvasFrontBufferedRenderer(surface,painter)
-        if (width > 0) redraw()
+        if (::model.isInitialized && width > 0) redraw()
     }
     override fun onDetachedFromWindow() {
         abort()
@@ -73,11 +73,10 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
     }
     override fun onSizeChanged(w: Int,h: Int,oldw: Int,oldh: Int) {
         super.onSizeChanged(w,h,oldw,oldh)
-        if (w == 0 || h == 0 || model.pages.isEmpty()) return
+        if (!::model.isInitialized || w == 0 || h == 0 || model.pages.isEmpty()) return
         abort()
-        if (oldw > 0 && oldh > 0 && reset == model.reset) {
-            tr = tr.pan(Vec2((w-oldw)/2f,(h-oldh)/2f))
-            clamp()
+        if (oldw > 0 && oldh > 0 && reset == model.reset && anchor in model.pages.indices) {
+            tr = layoutForBook().reflow(anchor,Vec2(oldw.toFloat(),oldh.toFloat()),tr)
         } else fit()
         redraw()
     }
@@ -90,53 +89,33 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
         if (drawSheet == null) redraw()
     }
 
-    private fun fitScale(): Float {
+    private fun layoutForBook(): PageLayout {
         val page = model.pages[anchor]
-        val x = (width-2*gap)/page.width
-        val y = (height-2*gap)/page.height
-        return (if (model.continuous) max(x,y/3f) else min(x,y))
-            .coerceIn(ViewportTransform.MIN,ViewportTransform.MAX)
+        return PageLayout(Vec2(width.toFloat(),height.toFloat()),Vec2(page.width,page.height),
+            gap,model.continuous,model.pages.lastIndex)
     }
     private fun fit() {
+        val recreate = reset == -1
         reset = model.reset
         anchor = model.index
-        val page = model.pages[anchor]
-        tr = if (model.active != null && model.active!!.viewport != ViewportTransform() && lastRevision == -1)
-            model.active!!.viewport
-        else {
-            val s = fitScale()
-            ViewportTransform(s,Vec2((width-page.width*s)/2,if (model.continuous) gap else (height-page.height*s)/2))
-        }
-        clamp()
+        val layout = layoutForBook()
+        val pane = model.active
+        val oldSize = pane?.viewportSize
+        tr = if (recreate && oldSize != null) layout.reflow(anchor,oldSize,pane.viewport)
+            else layout.fit(anchor)
     }
-    private fun stride() = model.pages[anchor].height*tr.scale + gap
-    private fun clamp() {
-        val page = model.pages[anchor]
-        val x = page.width*tr.scale
-        val y = page.height*tr.scale
-        var top = tr.offset.y
-        if (model.continuous) {
-            val stride = y+gap
-            val shift = floor((height/2-top)/stride).toInt().coerceIn(-anchor,model.pages.lastIndex-anchor)
-            if (shift != 0) {
-                anchor += shift
-                top += shift*stride
-                model.focus(anchor)
-            }
-            top = top.coerceIn(min(gap,height-gap-y-(model.pages.lastIndex-anchor)*stride),gap+anchor*stride)
-        } else top = if (y < height) (height-y)/2 else top.coerceIn(height-y,0f)
-        val left = if (x <= width) (width-x)/2 else tr.offset.x.coerceIn(width-x,0f)
-        tr = tr.copy(offset = Vec2(left,top))
-    }
+
     private fun redraw(commit: Boolean = false) {
         if (width <= 0 || anchor !in model.pages.indices) return
+        val layout = layoutForBook()
         val sheets = mutableListOf<Sheet>()
         val radius = if (model.continuous) 2 else 0
         for (i in anchor-radius..anchor+radius) {
             val page = model.pages.getOrNull(i) ?: continue
-            val local = tr.pan(Vec2(0f,(i-anchor)*stride()))
+            val local = tr.pan(Vec2(0f,(i-anchor)*layout.stride(tr)))
             val pane = model.sessionAt(i)
             pane?.viewport = local
+            pane?.viewportSize = layout.window
             if (local.offset.y > height || local.offset.y+page.height*local.scale < 0) continue
             sheets.add(Sheet(pane,local,page.width,page.height,PageTemplate.valueOf(page.template),
                 pane?.selectionBounds(),model.isDamaged(i)))
@@ -193,7 +172,7 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
         tool = if (erasing(e,i)) Tool.ERASER else box.tool
         dragSelection = tool == Tool.LASSO && sheet.selected?.contains(sheet.transform.world(screen)) == true
         drawSheet = sheet
-        painter.begin()
+        gestureId++
         if (tool == Tool.INK && e.pointerCount == 1 && e.actionMasked == ACTION_DOWN)
             predictor = MotionEventPredictor.newInstance(surface)
         sample(e,i,false)
@@ -234,7 +213,7 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
               catch (_: IllegalStateException) { predictor = null; null }
         }
         if (!end) {
-            renderer?.renderFrontBufferedLayer(Segment(sheet,segment,forecast,model.dark))
+            renderer?.renderFrontBufferedLayer(Segment(gestureId,sheet,segment,forecast,model.dark))
             return
         }
         val pane = sheet.pane!!
@@ -259,15 +238,17 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
         val center = positions.reduce(Vec2::plus)*(1f/positions.size)
         val span = if (positions.size >= 2) (positions[1]-positions[0]).length() else 0f
         val previous = lastCenter
-        if (apply && previous != null && moved) {
+        if (apply && previous != null && taps.moved) {
             val delta = center-previous
             val factor = if (distance > slop && span > slop) span/distance else 1f
             if (abs(factor-1f) > .015f) pinched = true
-            val minScale = if (model.continuous) max(fitScale()*.55f,height/(3.6f*model.pages[anchor].height)) else fitScale()
-            val zoom = (tr.scale*factor).coerceIn(minScale.coerceAtMost(ViewportTransform.MAX),ViewportTransform.MAX)
-            tr = tr.zoom(zoom/tr.scale,previous).pan(delta)
+            val (page,view) = layoutForBook().navigate(anchor,tr,previous,delta,factor)
+            tr = view
             panX += delta.x
-            clamp()
+            if (page != anchor) {
+                anchor = page
+                model.focus(page)
+            }
             redraw()
         }
         lastCenter = center
@@ -283,17 +264,14 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
             parent?.requestDisallowInterceptTouchEvent(true)
             penId = -1
             blocked = false
-            pointerMax = 0
-            moved = false
+            taps.reset(e.eventTime)
             pinched = false
             panX = 0f
             lastCenter = null
-            origins.clear()
-            gestureStart = e.eventTime
             hover = null
             cursor.invalidate()
         }
-        if (action == ACTION_CANCEL || model.busy || reset != model.reset || model.pages.isEmpty()) {
+        if (!::model.isInitialized || action == ACTION_CANCEL || model.busy || reset != model.reset || model.pages.isEmpty()) {
             abort()
             blocked = true
             return true
@@ -302,7 +280,7 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
         val up = action == ACTION_UP || action == ACTION_POINTER_UP
         val cancelled = e.flags and FLAG_CANCELED != 0
         val indices = (0 until e.pointerCount).toList()
-        if (down && isPen(e,i)) {
+        if (down && !cancelled && isPen(e,i)) {
             abort()
             penId = e.getPointerId(i)
             blocked = true
@@ -323,28 +301,27 @@ class InkView(context: Context,private val model: NotebookModel) : FrameLayout(c
             return true
         }
         if (down) {
-            origins[e.getPointerId(i)] = Vec2(e.getX(i),e.getY(i))
-            pointerMax = max(pointerMax,e.pointerCount)
-            if (pointerMax > 1) abort()
+            taps.down(e.getPointerId(i),Vec2(e.getX(i),e.getY(i)),e.pointerCount)
+            if (taps.maximum > 1) abort()
             else if (model.active?.tools?.stylusOnly == false) start(e,i)
         }
-        for (j in indices) {
-            val origin = origins[e.getPointerId(j)] ?: continue
-            if ((Vec2(e.getX(j),e.getY(j))-origin).length() > slop) moved = true
+        if (!taps.moved) for (j in indices) {
+            val id = e.getPointerId(j)
+            for (h in 0 until e.historySize) taps.track(id,Vec2(e.getHistoricalX(j,h),e.getHistoricalY(j,h)))
+            taps.track(id,Vec2(e.getX(j),e.getY(j)))
         }
         if (drawSheet != null) {
             if (!down) sample(e,0,up)
-        } else if (pointerMax > 1 || model.active?.tools?.stylusOnly != false) {
+        } else if (taps.maximum > 1 || model.active?.tools?.stylusOnly != false) {
             navigate(e,indices.filterNot { up && it == i },action == ACTION_MOVE)
             if (action == ACTION_UP) {
-                if (!moved && e.eventTime-gestureStart <= 275) {
-                    when (pointerMax) {
-                        2 -> model.edit { undo() }
-                        3 -> model.edit { redo() }
-                        else -> performClick()
-                    }
-                } else if (!model.continuous && !pinched && abs(panX) > max(72*density,width*.18f) &&
-                    tr.scale <= fitScale()*1.05f) model.jump(anchor + if (panX < 0) 1 else -1)
+                when (taps.tapCount(e.eventTime)) {
+                    1 -> performClick()
+                    2 -> model.edit { undo() }
+                    3 -> model.edit { redo() }
+                    0 -> if (!model.continuous && !pinched && abs(panX) > max(72*density,width*.18f) &&
+                        tr.scale <= layoutForBook().fitScale*1.05f) model.jump(anchor + if (panX < 0) 1 else -1)
+                }
             }
         }
         return true

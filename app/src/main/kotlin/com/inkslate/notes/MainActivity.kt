@@ -14,7 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
-import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -85,7 +85,7 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
     val current = folders.find { it.id == model.folder }
     val children = folders.filter { it.parentId == model.folder }.map { Item(it.id,it.title,true) } +
         docs.filter { it.folderId == model.folder }.map { Item(it.id,it.title,false) }
-    val wide = currentWindowAdaptiveInfo().windowSizeClass.isWidthAtLeastBreakpoint(840)
+    val wide = currentWindowAdaptiveInfoV2().windowSizeClass.isWidthAtLeastBreakpoint(840)
     var edit by remember { mutableStateOf<Item?>(null) }
     var remove by remember { mutableStateOf<Item?>(null) }
     BackHandler(current != null) { model.folder = current?.parentId }

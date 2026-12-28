@@ -49,7 +49,7 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                     Action(Icons.Default.ChevronLeft,"上一页",enabled=index>0) { model.jump(index-1) }
                     Text("${index+1} / $total",style=MaterialTheme.typography.labelLarge)
                     Action(Icons.Default.ChevronRight,"下一页",enabled=index+1<total) { model.jump(index+1) }
-                    Action(Icons.Default.NoteAdd,"加页") { model.addPage() }
+                    Action(Icons.AutoMirrored.Filled.NoteAdd,"加页") { model.addPage() }
                     Action(Icons.Default.DeleteOutline,"删页",enabled=total>1) { removing=true }
                     Action(if (model.continuous) Icons.Default.SwapVert else Icons.Default.SwapHoriz,
                         if (model.continuous) "切换横向翻页" else "切换纵向连续滚动") { model.toggleLayout() }
@@ -74,7 +74,7 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
         Row(Modifier.fillMaxWidth().weight(1f)) {
             if (dock == Dock.LEFT) toolbox()
             Box(Modifier.weight(1f).fillMaxHeight()) {
-                AndroidView(factory={InkView(it,model)},modifier=Modifier.fillMaxSize(),
+                AndroidView(factory={InkView(it).apply { bind(model) }},modifier=Modifier.fillMaxSize(),
                     update={it.update(rev,dark)})
                 if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
                     color=MaterialTheme.colorScheme.surface.copy(alpha=.82f)) {
@@ -87,7 +87,7 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                             Text("拖动移位")
                             Action(Icons.Default.ZoomOut,"缩小") { model.edit { transform(scale=.9f) } }
                             Action(Icons.Default.ZoomIn,"放大") { model.edit { transform(scale=1.1f) } }
-                            Action(Icons.Default.RotateRight,"旋转 15 度") { model.edit { transform(radians=.2617994f) } }
+                            Action(Icons.AutoMirrored.Filled.RotateRight,"旋转 15 度") { model.edit { transform(radians=.2617994f) } }
                             Box {
                                 var show by remember { mutableStateOf(false) }
                                 Action(Icons.Default.Palette,"选区改色") { show=true }
@@ -145,8 +145,9 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
             DropdownMenu(paletteOpen,{paletteOpen=false}) {
                 Swatches { use(preset.copy(color=it)) }
                 Text("粗细  ${preset.width.toInt()}",Modifier.padding(horizontal=14.dp))
-                Slider(value=preset.width,onValueChange={use(preset.copy(width=it))},
-                    modifier=Modifier.width(200.dp).padding(horizontal=10.dp),valueRange=1f..48f)
+                val slider = rememberSliderState(value=preset.width,trackRange=1f..48f)
+                Slider(slider,{ slider.value=it; use(preset.copy(width=it)) },
+                    modifier=Modifier.width(200.dp).padding(horizontal=10.dp))
             }
         }
         Box {
@@ -163,7 +164,7 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                 }
             }
         }
-        Action(Icons.Default.Backspace,"整笔擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.STROKE) {
+        Action(Icons.AutoMirrored.Filled.Backspace,"整笔擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.STROKE) {
             model.setTools(state.copy(tool=Tool.ERASER,eraser=EraseMode.STROKE))
         }
         Action(Icons.Default.ContentCut,"精准切分擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.PRECISION_SPLIT) {
