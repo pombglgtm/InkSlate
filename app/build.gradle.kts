@@ -4,7 +4,9 @@ plugins {
 }
 android {
     namespace = "com.inkslate.notes"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
     defaultConfig {
         minSdk = 33
         targetSdk = 35

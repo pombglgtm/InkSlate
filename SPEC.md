@@ -111,7 +111,8 @@
 
 以上四章为产品定稿与路线图。已通过的检查以对应提交的构建、测试和设备记录为准。本阶段仅交付 M1，保留 PDF 引擎接口和后续图元类型。
 
-- Android 13+，包名 `com.inkslate.notes`，minSdk 33、compileSdk 37（37.0 平台）、targetSdk 35。JDK 21、Gradle 9.6.1、AGP 内置 Kotlin，插件与库版本见版本目录。Android SDK 路径由本机忽略文件 `local.properties` 提供。
+- Android 13+，包名 `com.inkslate.notes`，minSdk 33、应用 compileSdk 37.1（37 + minorApiLevel 1）、targetSdk 35。JDK 21、Gradle 9.6.1、AGP 内置 Kotlin，插件与库版本见版本目录。Android SDK 路径由本机忽略文件 `local.properties` 提供。
+- Compose BOM `2026.12.00` 解析出的 `ui`、`foundation`、`foundation-layout`、`animation` 1.13.1 要求编译平台至少为 37.1。仅 `:app` 使用 37.1，两个 Android 库仍使用 37.0。依赖版本与 minSdk、targetSdk 保持不变，保留 AAR 元数据检查。
 - `:app` 承接平台事件、历史采样、预测、前缓冲增量绘制、多缓冲提交、视口裁剪、基本沉浸与笔侧键切换橡皮。预测不得进入持久化或历史。纯 JVM 的 `:core-canvas` 承担笔刷几何、空间索引、命令与会话；`:core-storage` 使用 Room 元数据与独立页文件；`:core-pdf` 仅定义 M2 边界。
 - 文件位于 `documents/{docId}/pages/{pageId}.bin`，同级文档目录保留 `assets/`。文件头包含魔数、格式版本、载荷长度和 CRC32，CBOR 载荷另带场景 schemaVersion。校验页面身份和数值范围。临时页写完 flush、fd.sync 后，备份有效主文件，再原子替换主文件。文件系统不支持原子移动时保留有效恢复副本。读取忽略临时文件，校验失败回退备份并提示，双损坏时保护现场。
 - Room v1 保留 PDF 页映射、收藏与回收字段。后续标签、FTS、摘录双向链接须以显式迁移新增，验证旧库升级，禁止破坏式重建。编辑后在 IO 线程防抖保存，切页、退库和 ON_STOP 触发立即保存。未提交或尚在防抖窗口的输入仍须单独评估进程中断风险。
