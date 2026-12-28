@@ -1,0 +1,212 @@
+package com.inkslate.notes
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.inkslate.canvas.PageTemplate
+import com.inkslate.canvas.PaperSize
+
+class MainActivity : ComponentActivity() {
+    private val model by viewModels<NotebookModel>()
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val dark = model.dark
+            val colors = if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
+            val full = model.immersive
+            LaunchedEffect(full,dark) {
+                val bars = WindowCompat.getInsetsController(window,window.decorView)
+                bars.isAppearanceLightStatusBars = !dark
+                bars.isAppearanceLightNavigationBars = !dark
+                bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (full) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
+            }
+            MaterialTheme(colorScheme=colors) {
+                Surface(Modifier.fillMaxSize()) {
+                    Box(if (full) Modifier.fillMaxSize() else Modifier.fillMaxSize().safeDrawingPadding()) {
+                        val doc = model.book
+                        if (doc == null) Shelf(model) else Editor(model,doc)
+                        if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        model.message?.let { message ->
+                            Snackbar(Modifier.align(Alignment.BottomCenter).padding(16.dp),action = {
+                                TextButton(onClick={ model.message=null }) { Text("知道了") }
+                            }) { Text(message) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    override fun onStop() { model.flush(); super.onStop() }
+}
+
+internal val templateLabels = listOf("空白","横线","点阵","方格","康奈尔")
+private val paperLabels = listOf("A4","B5","16:9","自定义")
+
+@Composable internal fun Action(icon: ImageVector,label: String,selected: Boolean = false,
+    enabled: Boolean = true,click: () -> Unit) {
+    IconButton(onClick=click,enabled=enabled,colors=IconButtonDefaults.iconButtonColors(
+        containerColor=if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+        contentColor=if (selected) MaterialTheme.colorScheme.onPrimaryContainer else LocalContentColor.current
+    )) { Icon(icon,label,Modifier.size(22.dp)) }
+}
+
+private data class Item(val id: String,val title: String,val folder: Boolean)
+
+@Composable private fun Shelf(model: NotebookModel) {
+    val folders by model.folders.collectAsStateWithLifecycle(emptyList())
+    val docs by model.notebooks.collectAsStateWithLifecycle(emptyList())
+    val current = folders.find { it.id == model.folder }
+    val children = folders.filter { it.parentId == model.folder }.map { Item(it.id,it.title,true) } +
+        docs.filter { it.folderId == model.folder }.map { Item(it.id,it.title,false) }
+    val wide = currentWindowAdaptiveInfo().windowSizeClass.isWidthAtLeastBreakpoint(840)
+    var edit by remember { mutableStateOf<Item?>(null) }
+    var remove by remember { mutableStateOf<Item?>(null) }
+    BackHandler(current != null) { model.folder = current?.parentId }
+    Column(Modifier.fillMaxSize().padding(horizontal=if (wide) 44.dp else 16.dp)) {
+        Spacer(Modifier.height(24.dp))
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Icon(Icons.Default.AutoStories,null,tint=MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(10.dp))
+            Text("InkSlate",style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold)
+            Spacer(Modifier.weight(1f))
+            Action(if (model.dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") { model.dark = !model.dark }
+        }
+        Spacer(Modifier.height(24.dp))
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            if (current != null) Action(Icons.AutoMirrored.Filled.ArrowBack,"上一级") { model.folder=current.parentId }
+            Text(current?.title ?: "我的书库",Modifier.weight(1f),style=MaterialTheme.typography.headlineMedium,
+                maxLines=1,overflow=TextOverflow.Ellipsis)
+            Action(Icons.Default.CreateNewFolder,"新建文件夹") { edit=Item("","",true) }
+            Button(onClick={edit=Item("","",false)}) {
+                Icon(Icons.Default.Add,null)
+                Text("新笔记")
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+        if (children.isEmpty()) {
+            Column(Modifier.fillMaxSize(),Arrangement.Center,Alignment.CenterHorizontally) {
+                Icon(Icons.Default.EditNote,null,Modifier.size(76.dp),tint=MaterialTheme.colorScheme.primary)
+                Text("从第一本笔记开始",style=MaterialTheme.typography.titleLarge)
+                Text("新建笔记，选择纸张和模板",Modifier.padding(8.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedButton(onClick={edit=Item("","",false)}) { Text("新建笔记本") }
+            }
+        }
+        LazyVerticalGrid(GridCells.Adaptive(if (wide) 216.dp else 160.dp),
+            horizontalArrangement=Arrangement.spacedBy(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp),
+            contentPadding=PaddingValues(bottom=28.dp)) {
+            items(children,key={it.id}) { item ->
+                var menu by remember { mutableStateOf(false) }
+                val doc = docs.firstOrNull { it.id == item.id }
+                ElevatedCard(onClick={ if (item.folder) model.folder=item.id else doc?.let(model::open) },
+                    shape=RoundedCornerShape(16.dp)) {
+                    if (!item.folder) {
+                        val shades = listOf(0xff234e59,0xff42567c,0xff7e4a43,0xff645074)
+                        Box(Modifier.fillMaxWidth().height(142.dp).background(Color(shades[item.id.first().code%4]))) {
+                            Box(Modifier.padding(start=14.dp).width(2.dp).fillMaxHeight().background(Color.White.copy(alpha=.24f)))
+                            Column(Modifier.padding(start=32.dp,top=22.dp,end=12.dp)) {
+                                Text(item.title,style=MaterialTheme.typography.titleLarge,color=Color.White,
+                                    maxLines=2,overflow=TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(16.dp))
+                                Text(doc?.paperSize?.replace("RATIO_16_9","16:9")?.replace("CUSTOM","自定义").orEmpty(),
+                                    color=Color.White.copy(alpha=.7f))
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(start=12.dp),verticalAlignment=Alignment.CenterVertically) {
+                        if (item.folder) Icon(Icons.Default.Folder,null,Modifier.padding(end=8.dp),tint=MaterialTheme.colorScheme.primary)
+                        Text(item.title,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Box {
+                            Action(Icons.Default.MoreVert,"管理 ${item.title}") { menu=true }
+                            DropdownMenu(menu,{menu=false}) {
+                                DropdownMenuItem({Text("重命名")},{menu=false;edit=item})
+                                DropdownMenuItem({Text("删除")},{menu=false;remove=item})
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    edit?.let { item ->
+        val create = item.id.isEmpty()
+        var title by rememberSaveable { mutableStateOf(item.title) }
+        var paper by rememberSaveable { mutableStateOf(PaperSize.A4) }
+        var template by rememberSaveable { mutableStateOf(PageTemplate.BLANK) }
+        var width by rememberSaveable { mutableStateOf("900") }
+        var height by rememberSaveable { mutableStateOf("1200") }
+        val custom = paper == PaperSize.CUSTOM
+        val w = if (custom) width.toIntOrNull() ?: 0 else paper.width
+        val h = if (custom) height.toIntOrNull() ?: 0 else paper.height
+        AlertDialog(onDismissRequest={edit=null},title={Text(if (!create) "重命名" else if (item.folder) "新建文件夹" else "新建笔记本")},
+            text={
+                Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(title,{title=it.take(80)},label={Text("名称")},singleLine=true)
+                    if (create && !item.folder) {
+                        Text("纸张")
+                        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                            PaperSize.entries.forEach {
+                                FilterChip(paper==it,{paper=it},{Text(paperLabels[it.ordinal])})
+                            }
+                        }
+                        if (custom) Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                            OutlinedTextField(width,{width=it.filter(Char::isDigit).take(4)},Modifier.weight(1f),label={Text("宽 200–4096")})
+                            OutlinedTextField(height,{height=it.filter(Char::isDigit).take(4)},Modifier.weight(1f),label={Text("高 200–4096")})
+                        }
+                        Text("模板")
+                        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                            PageTemplate.entries.forEach {
+                                FilterChip(template==it,{template=it},{Text(templateLabels[it.ordinal])})
+                            }
+                        }
+                    }
+                }
+            },confirmButton={
+                TextButton(enabled=title.isNotBlank() && w in 200..4096 && h in 200..4096,onClick={
+                    when {
+                        !create -> model.rename(item.id,title.trim(),item.folder)
+                        item.folder -> model.newFolder(title.trim())
+                        else -> model.create(title.trim(),paper,w.toFloat(),h.toFloat(),template)
+                    }
+                    edit=null
+                }) {Text("确定")}
+            },dismissButton={TextButton(onClick={edit=null}) {Text("取消")}})
+    }
+    remove?.let { item ->
+        ConfirmDelete("删除「${item.title}」${if(item.folder) "和全部子内容" else ""}？",{remove=null}) {
+            model.remove(item.id,item.folder)
+        }
+    }
+}
+
+@Composable internal fun ConfirmDelete(title: String,close: ()->Unit,confirm: ()->Unit) {
+    AlertDialog(onDismissRequest=close,title={Text(title)},text={Text("此操作无法撤销。")},
+        confirmButton={TextButton(onClick={confirm();close()}) {Text("删除",color=MaterialTheme.colorScheme.error)}},
+        dismissButton={TextButton(onClick=close) {Text("取消")}})
+}

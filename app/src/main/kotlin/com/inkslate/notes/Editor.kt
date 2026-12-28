@@ -1,0 +1,193 @@
+package com.inkslate.notes
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.*
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.inkslate.canvas.*
+import com.inkslate.storage.DocumentEntity
+
+private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT("左边"),RIGHT("右边") }
+private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff8043a4,0xffffbf25,0xff83db75,0xffed70b0).map(Long::toInt)
+
+@Composable fun Editor(model: NotebookModel,doc: DocumentEntity) {
+    var dock by rememberSaveable { mutableStateOf(Dock.TOP) }
+    var removing by remember { mutableStateOf(false) }
+    var showTemplate by remember { mutableStateOf(false) }
+    val rev = model.revision
+    val dark = model.dark
+    val pane = model.active
+    val full = model.immersive
+    val index = model.index
+    val total = model.pages.size
+    BackHandler { if (full) model.immersive=false else model.leave() }
+    val toolbox = @Composable {
+        if (!full && pane != null) Toolbox(model,pane,rev,dock) { dock=it }
+    }
+    Column(Modifier.fillMaxSize()) {
+        if (!full) {
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                Action(Icons.AutoMirrored.Filled.ArrowBack,"返回书库") { model.leave() }
+                Text(doc.title,Modifier.weight(1f).widthIn(min=48.dp).padding(horizontal=4.dp),
+                    style=MaterialTheme.typography.titleMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Row(Modifier.fillMaxWidth(.76f).horizontalScroll(rememberScrollState()),
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
+                    Action(Icons.Default.ChevronLeft,"上一页",enabled=index>0) { model.jump(index-1) }
+                    Text("${index+1} / $total",style=MaterialTheme.typography.labelLarge)
+                    Action(Icons.Default.ChevronRight,"下一页",enabled=index+1<total) { model.jump(index+1) }
+                    Action(Icons.Default.NoteAdd,"加页") { model.addPage() }
+                    Action(Icons.Default.DeleteOutline,"删页",enabled=total>1) { removing=true }
+                    Action(if (model.continuous) Icons.Default.SwapVert else Icons.Default.SwapHoriz,
+                        if (model.continuous) "切换横向翻页" else "切换纵向连续滚动") { model.toggleLayout() }
+                    Box {
+                        Action(Icons.Default.GridOn,"纸张模板") { showTemplate=true }
+                        DropdownMenu(showTemplate,{showTemplate=false}) {
+                            PageTemplate.entries.forEach { template ->
+                                DropdownMenuItem({ Text(templateLabels[template.ordinal]) },{
+                                    model.template(template)
+                                    showTemplate=false
+                                },trailingIcon={ if (model.pages.getOrNull(index)?.template == template.name) Icon(Icons.Default.Check,null) })
+                            }
+                        }
+                    }
+                    Action(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") { model.dark = !dark }
+                    Action(Icons.Default.Fullscreen,"全屏沉浸") { model.immersive=true }
+                }
+            }
+            HorizontalDivider()
+        }
+        if (dock == Dock.TOP) toolbox()
+        Row(Modifier.fillMaxWidth().weight(1f)) {
+            if (dock == Dock.LEFT) toolbox()
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                AndroidView(factory={InkView(it,model)},modifier=Modifier.fillMaxSize(),
+                    update={it.update(rev,dark)})
+                if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
+                    color=MaterialTheme.colorScheme.surface.copy(alpha=.82f)) {
+                    Action(Icons.Default.FullscreenExit,"退出沉浸") { model.immersive=false }
+                }
+                if (!full && pane?.selected?.isNotEmpty() == true) {
+                    ElevatedCard(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
+                            Action(Icons.Default.Close,"取消选择") { model.edit { lasso(emptyList()) } }
+                            Text("拖动移位")
+                            Action(Icons.Default.ZoomOut,"缩小") { model.edit { transform(scale=.9f) } }
+                            Action(Icons.Default.ZoomIn,"放大") { model.edit { transform(scale=1.1f) } }
+                            Action(Icons.Default.RotateRight,"旋转 15 度") { model.edit { transform(radians=.2617994f) } }
+                            Box {
+                                var show by remember { mutableStateOf(false) }
+                                Action(Icons.Default.Palette,"选区改色") { show=true }
+                                DropdownMenu(show,{show=false}) { Swatches { model.edit { transform(color=it) }; show=false } }
+                            }
+                            Action(Icons.Default.ContentCopy,"复制") { model.edit { transform(delta=Vec2(24f,24f),duplicate=true) } }
+                            Action(Icons.Default.Delete,"删除选区") { model.edit { deleteSelection() } }
+                        }
+                    }
+                }
+            }
+            if (dock == Dock.RIGHT) toolbox()
+        }
+        if (dock == Dock.BOTTOM) toolbox()
+    }
+    if (removing) ConfirmDelete("删除第 ${index+1} 页？",{removing=false}) { model.deletePage() }
+}
+
+@Composable private fun Swatches(pick: (Int)->Unit) {
+    Column {
+        palette.chunked(4).forEach { row ->
+            Row { row.forEach { color ->
+                IconButton(onClick={pick(color)}) {
+                    Box(Modifier.size(26.dp).background(Color(color),CircleShape).semantics {
+                        contentDescription = "颜色 ${palette.indexOf(color)+1}"
+                    })
+                }
+            } }
+        }
+    }
+}
+
+@Composable private fun Toolbox(model: NotebookModel,pane: DocumentPaneSession,revision: Int,dock: Dock,move: (Dock)->Unit) {
+    val state = remember(pane,revision) { pane.tools }
+    val preset = state.preset
+    fun use(p: Preset) = model.setTools(state.copy(tool=Tool.INK,preset=p))
+    var paletteOpen by remember { mutableStateOf(false) }
+    var docking by remember { mutableStateOf(false) }
+    var favorites by remember { mutableStateOf(false) }
+    val contents = @Composable {
+        Action(Icons.Default.Create,"压感钢笔",state.tool==Tool.INK && preset.brush==BrushType.FOUNTAIN_PEN) {
+            use(Preset(BrushType.FOUNTAIN_PEN,if (preset.brush==BrushType.HIGHLIGHTER) palette[0] else preset.color,4f))
+        }
+        Action(Icons.Default.Draw,"圆珠笔",state.tool==Tool.INK && preset.brush==BrushType.BALLPOINT) {
+            use(Preset(BrushType.BALLPOINT,if (preset.brush==BrushType.HIGHLIGHTER) palette[0] else preset.color,2.5f))
+        }
+        Action(Icons.Default.Brush,"荧光笔",state.tool==Tool.INK && preset.brush==BrushType.HIGHLIGHTER) {
+            use(Preset(BrushType.HIGHLIGHTER,palette[5],22f))
+        }
+        Box {
+            IconButton(onClick={paletteOpen=true}) {
+                Box(Modifier.size(24.dp).background(Color(preset.color),CircleShape)
+                    .border(2.dp,MaterialTheme.colorScheme.outline,CircleShape).semantics { contentDescription="颜色与粗细" })
+            }
+            DropdownMenu(paletteOpen,{paletteOpen=false}) {
+                Swatches { use(preset.copy(color=it)) }
+                Text("粗细  ${preset.width.toInt()}",Modifier.padding(horizontal=14.dp))
+                Slider(value=preset.width,onValueChange={use(preset.copy(width=it))},
+                    modifier=Modifier.width(200.dp).padding(horizontal=10.dp),valueRange=1f..48f)
+            }
+        }
+        Box {
+            Action(Icons.Default.Star,"收藏预设",preset in state.favorites) { favorites=true }
+            DropdownMenu(favorites,{favorites=false}) {
+                val saved = preset in state.favorites
+                DropdownMenuItem({Text(if (saved) "取消当前收藏" else "收藏当前笔刷")},{
+                    model.setTools(state.copy(favorites=if (saved) state.favorites-preset else state.favorites+preset))
+                    favorites=false
+                })
+                state.favorites.forEach { p ->
+                    DropdownMenuItem({Text("${listOf("钢笔","圆珠笔","荧光笔")[p.brush.ordinal]} · ${p.width.toInt()}")},
+                        {use(p);favorites=false},leadingIcon={Box(Modifier.size(18.dp).background(Color(p.color),CircleShape))})
+                }
+            }
+        }
+        Action(Icons.Default.Backspace,"整笔擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.STROKE) {
+            model.setTools(state.copy(tool=Tool.ERASER,eraser=EraseMode.STROKE))
+        }
+        Action(Icons.Default.ContentCut,"精准切分擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.PRECISION_SPLIT) {
+            model.setTools(state.copy(tool=Tool.ERASER,eraser=EraseMode.PRECISION_SPLIT))
+        }
+        Action(Icons.Default.Gesture,"自由套索",state.tool==Tool.LASSO) {
+            model.setTools(state.copy(tool=Tool.LASSO))
+        }
+        Action(Icons.AutoMirrored.Filled.Undo,"撤销",enabled=pane.history.canUndo) { model.edit { undo() } }
+        Action(Icons.AutoMirrored.Filled.Redo,"重做",enabled=pane.history.canRedo) { model.edit { redo() } }
+        Action(if (state.stylusOnly) Icons.Default.PanTool else Icons.Default.TouchApp,
+            if (state.stylusOnly) "仅手写笔，点击允许手指书写" else "允许手指，点击开启防误触",state.stylusOnly) {
+            model.setTools(state.copy(stylusOnly= !state.stylusOnly))
+        }
+        Box {
+            Action(Icons.Default.Tune,"笔盒停靠") { docking=true }
+            DropdownMenu(docking,{docking=false}) {
+                Dock.entries.forEach { target -> DropdownMenuItem({Text("停靠${target.label}")},{move(target);docking=false}) }
+            }
+        }
+    }
+    Surface(color=MaterialTheme.colorScheme.surfaceContainerLow) {
+        if (dock==Dock.TOP || dock==Dock.BOTTOM)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),Arrangement.Center,Alignment.CenterVertically) { contents() }
+        else Column(Modifier.fillMaxHeight().verticalScroll(rememberScrollState()),Arrangement.Center,Alignment.CenterHorizontally) { contents() }
+    }
+}
