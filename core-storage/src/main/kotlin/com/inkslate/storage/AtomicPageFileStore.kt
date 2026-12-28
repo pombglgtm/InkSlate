@@ -10,7 +10,14 @@ import java.nio.file.*
 enum class LoadStatus { MISSING, OK, RECOVERED, DAMAGED }
 data class PageRead(val scene: PageScene?, val status: LoadStatus)
 
-class AtomicPageFileStore(private val root: File) {
+class AtomicPageFileStore internal constructor(
+    private val root: File,
+    private val atomicMove: (Path,Path) -> Unit
+) {
+    constructor(root: File) : this(root,{ from,to ->
+        Files.move(from,to,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+    })
+
     private fun safe(id: String): String {
         require(id.matches(Regex("[A-Za-z0-9_-]{1,120}")))
         return id
@@ -22,10 +29,10 @@ class AtomicPageFileStore(private val root: File) {
         if (!file.isFile || file.length() !in 17L..PageCodec.MAX_BYTES.toLong()) return null
         return try {
             PageCodec.decode(file.readBytes()).takeIf { it.pageId == page }
-        } catch (_: IllegalArgumentException) { null }
-          catch (_: IllegalStateException) { null }
-          catch (_: IndexOutOfBoundsException) { null }
-          catch (_: IOException) { null }
+        } catch (_: RuntimeException) {
+            // Includes malformed CBOR, unsupported headers and invalid numeric or ID fields.
+            null
+        } catch (_: IOException) { null }
     }
 
     @Synchronized fun read(document: String,page: String): PageRead {
@@ -38,11 +45,22 @@ class AtomicPageFileStore(private val root: File) {
 
     private fun replace(tmp: File,to: File) {
         try {
-            Files.move(tmp.toPath(),to.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+            atomicMove(tmp.toPath(),to.toPath())
+            return
         } catch (_: AtomicMoveNotSupportedException) {
-            // The other validated generation stays in place through the non-atomic replacement.
-            Files.move(tmp.toPath(),to.toPath(),StandardCopyOption.REPLACE_EXISTING)
+            // Some providers reject atomic moves, others reject replacing an existing destination.
+        } catch (_: java.nio.file.FileAlreadyExistsException) {
+            // REPLACE_EXISTING can be ignored in conjunction with ATOMIC_MOVE.
+        } catch (_: UnsupportedOperationException) {
+            // The file system does not implement this copy option.
         }
+        // Never remove the last good copy. For a first write, create a recovery generation too.
+        if (to.name.endsWith(".bin") && !to.exists() && !File("$to.bak").exists()) {
+            val stage = File("$to.bak.tmp")
+            synced(stage) { out -> tmp.inputStream().use { it.copyTo(out) } }
+            Files.move(stage.toPath(),File("$to.bak").toPath(),StandardCopyOption.REPLACE_EXISTING)
+        }
+        Files.move(tmp.toPath(),to.toPath(),StandardCopyOption.REPLACE_EXISTING)
     }
 
     private fun synced(target: File,write: (FileOutputStream) -> Unit) {

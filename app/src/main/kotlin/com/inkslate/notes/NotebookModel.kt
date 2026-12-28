@@ -13,7 +13,7 @@ import kotlinx.coroutines.*
 
 class InkApplication : Application() {
     val library by lazy { Room.databaseBuilder(this,Library::class.java,"library.db").build() }
-    val store by lazy { AtomicPageFileStore(filesDir) }
+    val store by lazy { PageFiles(AtomicPageFileStore(filesDir),library.dao()::exists) }
 }
 
 class NotebookModel(app: Application) : AndroidViewModel(app) {
@@ -21,9 +21,9 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private val dao = host.library.dao()
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = host.getSharedPreferences("pens",Context.MODE_PRIVATE)
-    private val writer = PageWriter(io, { doc,page ->
-        if (dao.exists(doc,page.pageId)) host.store.write(doc,page)
-    }, { e -> viewModelScope.launch { message = "保存失败，退出前请重试 · ${e.message}" } })
+    private val writer = PageWriter(io,host.store::save) { e ->
+        viewModelScope.launch { message = "保存失败，退出前请重试 · ${e.message}" }
+    }
 
     val folders = dao.folders()
     val notebooks = dao.notebooks()
@@ -80,11 +80,14 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
     fun remove(id: String,isFolder: Boolean) = action {
         if (!writer.flush().await()) return@action
-        val removed = if (isFolder) dao.deleteTree(id) else {
-            dao.deleteDocument(id)
-            listOf(id)
+        withContext(Dispatchers.IO + NonCancellable) {
+            host.store.deleteDocuments {
+                if (isFolder) dao.deleteTree(id) else {
+                    dao.deleteDocument(id)
+                    listOf(id)
+                }
+            }
         }
-        withContext(Dispatchers.IO) { removed.forEach(host.store::deleteDocument) }
     }
     private fun page(doc: DocumentEntity,number: Int) =
         PageEntity(id(),doc.id,number,doc.width,doc.height,doc.defaultTemplate)
@@ -123,12 +126,20 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         if (pages.size <= 1 || !writer.flush().await()) return@action
         val old = pages[index]
         loader?.cancel()
-        dao.removePage(old.documentId,old.id)
+        var cleanupError: Exception? = null
+        withContext(Dispatchers.IO + NonCancellable) {
+            try {
+                host.store.deletePage(old.documentId,old.id) { dao.removePage(old.documentId,old.id) }
+            } catch (e: Exception) {
+                if (dao.exists(old.documentId,old.id)) throw e
+                cleanupError = e
+            }
+        }
         sessions.remove(old.id)
         damaged.remove(old.id)
         pages = dao.pages(old.documentId)
         jump(index.coerceAtMost(pages.lastIndex))
-        withContext(Dispatchers.IO) { host.store.deletePage(old.documentId,old.id) }
+        cleanupError?.let { message = "页面已删除，文件清理失败 · ${it.message}" }
     }
     fun template(template: PageTemplate) = action {
         val page = pages[index]

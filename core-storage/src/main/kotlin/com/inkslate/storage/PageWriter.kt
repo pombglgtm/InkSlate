@@ -15,33 +15,40 @@ class PageWriter(
     private val pending = linkedMapOf<Pair<String,String>,Pending>()
     private val serial = Mutex()
     private var timer: Job? = null
+    private var checkpoint: Job? = null
 
     @Synchronized fun dirty(doc: String,page: PageScene) {
         pending[doc to page.pageId] = Pending(doc,page)
         timer?.cancel()
-        timer = scope.launch {
-            delay(320)
-            // A later edit may cancel the timer, never an in-flight write.
-            scope.launch { tryDrain() }
-        }
-    }
-
-    private suspend fun drain() = serial.withLock {
-        val batch = synchronized(this) { pending.toMap() }
-        for ((key,rev) in batch) {
-            save(rev.doc,rev.page)
-            synchronized(this) { if (pending[key] === rev) pending.remove(key) }
-        }
+        timer = scope.launch { delay(320); flush() }
+        // Keep continuous fast writing from postponing persistence indefinitely.
+        if (checkpoint == null) checkpoint = scope.launch { delay(2000); flush() }
     }
 
     @Synchronized fun flush(): Deferred<Boolean> {
         timer?.cancel()
-        return scope.async { tryDrain() }
+        checkpoint?.cancel()
+        timer = null
+        checkpoint = null
+        // The job belongs to the IO scope, outside either cancellable timer.
+        return scope.async { drain() }
     }
 
-    private suspend fun tryDrain(): Boolean = try {
-        drain()
-        true
-    } catch (e: CancellationException) { throw e }
-      catch (e: Exception) { error(e); false }
+    private suspend fun drain(): Boolean = serial.withLock {
+        var ok = true
+        val batch = synchronized(this) { pending.toMap() }
+        for ((key,rev) in batch) {
+            try {
+                save(rev.doc,rev.page)
+                synchronized(this) { if (pending[key] === rev) pending.remove(key) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Retain this revision for retry and let other documents make progress.
+                ok = false
+                error(e)
+            }
+        }
+        ok
+    }
 }
