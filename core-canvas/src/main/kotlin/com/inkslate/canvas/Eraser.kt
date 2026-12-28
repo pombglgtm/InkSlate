@@ -6,17 +6,45 @@ import kotlin.math.*
 enum class EraseMode { STROKE, PRECISION_SPLIT }
 
 object Eraser {
+    internal class Contact(val end: Vec2,start: Vec2,radius: Float) {
+        val bounds = Bounds(min(start.x,end.x),min(start.y,end.y),
+            max(start.x,end.x),max(start.y,end.y)).expand(radius)
+        val span = (start-end).length()
+        val axis = if (span > .00001f) (start-end)*(1f/span) else null
+    }
+
+    // Build once per gesture, independent of the number of strokes it crosses.
+    internal class Sweep(path: List<Vec2>,val radius: Float) {
+        init { require(radius.isFinite() && radius > 0f) }
+        private val contacts = path.mapIndexed { i,p -> Contact(p,path[max(i-1,0)],radius) }
+        private val cells = if (contacts.size <= 16) null else SpatialIndex().apply {
+            contacts.forEachIndexed { i,c -> insert(i.toString(),c.bounds) }
+        }
+        fun candidates(index: SpatialIndex): Set<String> {
+            if (contacts.size == 1) return index.queryCircle(contacts.first().end,radius)
+            return buildSet {
+                for (chunk in contacts.chunked(12)) {
+                    val box = Bounds(chunk.minOf { it.bounds.l },chunk.minOf { it.bounds.t },
+                        chunk.maxOf { it.bounds.r },chunk.maxOf { it.bounds.b })
+                    addAll(index.queryRect(box))
+                }
+            }
+        }
+        fun near(box: Bounds): List<Contact> =
+            cells?.queryRect(box)?.map { contacts[it.toInt()] } ?: contacts.filter { it.bounds.intersects(box) }
+    }
+
     // Intersect A+tD with each end disk and the rectangle connecting them.
     // Working in parameter space also catches fast swipes between samples.
-    private fun cuts(a: Vec2, d: Vec2, path: List<Vec2>, radius: Float): List<Pair<Float,Float>> {
+    private fun cuts(a: Vec2, d: Vec2, contacts: List<Contact>, radius: Float): List<Pair<Float,Float>> {
         val ranges = mutableListOf<Pair<Float,Float>>()
         fun add(lo: Float, hi: Float) {
             if (lo <= hi && hi >= 0f && lo <= 1f) ranges.add(max(0f,lo) to min(1f,hi))
         }
         val length = d.length()
         val dir = if (length > 0) d*(1f/length) else Vec2(0f,0f)
-        path.forEachIndexed { i,c ->
-            val v = c-a
+        for (contact in contacts) {
+            val v = contact.end-a
             if (length == 0f) {
                 if (v.length() <= radius) add(0f,1f)
             } else {
@@ -28,16 +56,12 @@ object Eraser {
                     add((projection-half)/length,(projection+half)/length)
                 }
             }
-            if (i == 0) return@forEachIndexed
-            val axis = path[i-1]-c
-            val span = axis.length()
-            if (span <= .00001f) return@forEachIndexed
-            val unit = axis*(1f/span)
+            val unit = contact.axis ?: continue
             var lo = 0f
             var hi = 1f
             fun slab(n: Vec2,start: Float,end: Float) {
                 val speed = d.dot(n)
-                val origin = (a-c).dot(n)
+                val origin = -v.dot(n)
                 if (abs(speed) < .000001f) {
                     if (origin !in start..end) hi = -1f
                 } else {
@@ -47,16 +71,19 @@ object Eraser {
                     hi = min(hi,max(p,q))
                 }
             }
-            slab(unit,0f,span)
+            slab(unit,0f,contact.span)
             slab(unit.normal(),-radius,radius)
             add(lo,hi)
         }
         return ranges.sortedBy { it.first }
     }
 
-    fun erase(s: StrokeElement, path: List<Vec2>, radius: Float, mode: EraseMode): List<StrokeElement> {
-        require(radius.isFinite() && radius > 0f)
-        if (path.isEmpty()) return listOf(s)
+    fun erase(s: StrokeElement,path: List<Vec2>,radius: Float,mode: EraseMode) =
+        erase(s,Sweep(path,radius),mode)
+
+    internal fun erase(s: StrokeElement,sweep: Sweep,mode: EraseMode): List<StrokeElement> {
+        val nearby = sweep.near(s.bounds)
+        if (nearby.isEmpty()) return listOf(s)
         val pieces = mutableListOf<StrokeElement>()
         var active = mutableListOf<StrokePoint>()
         var touched = false
@@ -71,8 +98,11 @@ object Eraser {
         for (i in 0 until max(1,points.lastIndex)) {
             val a = points[i]
             val b = points.getOrElse(i+1) { a }
-            val r = radius + max(Brush.width(s,a),Brush.width(s,b))/2
-            val intervals = cuts(a.pos,b.pos-a.pos,path,r)
+            val nib = max(Brush.width(s,a),Brush.width(s,b))/2
+            val contacts = if (nearby.size <= 24) nearby else sweep.near(
+                Bounds(min(a.x,b.x),min(a.y,b.y),max(a.x,b.x),max(a.y,b.y)).expand(nib)
+            )
+            val intervals = cuts(a.pos,b.pos-a.pos,contacts,sweep.radius+nib)
             if (intervals.isNotEmpty() && mode == EraseMode.STROKE) return emptyList()
             var cursor = 0f
             for ((lo,hi) in intervals) {

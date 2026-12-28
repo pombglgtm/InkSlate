@@ -101,9 +101,8 @@ class DocumentPaneSession(
     }
     @Synchronized fun erase(path: List<Vec2>, radius: Float, mode: EraseMode) {
         if (path.isEmpty()) return
-        val hits = if (path.size == 1) index.queryCircle(path.first(),radius)
-            else index.queryRect(Bounds.of(path).expand(radius))
-        replace(hits) { if (it is StrokeElement) Eraser.erase(it,path,radius,mode) else listOf(it) }
+        val sweep = Eraser.Sweep(path,radius)
+        replace(sweep.candidates(index)) { if (it is StrokeElement) Eraser.erase(it,sweep,mode) else listOf(it) }
     }
     @Synchronized fun lasso(polygon: List<Vec2>) {
         selected = index.queryPolygon(polygon).filterTo(mutableSetOf()) { id ->

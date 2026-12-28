@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -70,11 +71,17 @@ internal val templateLabels = listOf("空白","横线","点阵","方格","康奈
 private val paperLabels = listOf("A4","B5","16:9","自定义")
 
 @Composable internal fun Action(icon: ImageVector,label: String,selected: Boolean = false,
-    enabled: Boolean = true,click: () -> Unit) {
+    enabled: Boolean = true,caption: String? = null,click: () -> Unit) {
     IconButton(onClick=click,enabled=enabled,colors=IconButtonDefaults.iconButtonColors(
         containerColor=if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
         contentColor=if (selected) MaterialTheme.colorScheme.onPrimaryContainer else LocalContentColor.current
-    )) { Icon(icon,label,Modifier.size(22.dp)) }
+    )) {
+        if (caption == null) Icon(icon,label,Modifier.size(22.dp))
+        else Column(horizontalAlignment=Alignment.CenterHorizontally) {
+            Icon(icon,label,Modifier.size(19.dp))
+            Text(caption,fontSize=10.sp,lineHeight=12.sp,maxLines=1)
+        }
+    }
 }
 
 private data class Item(val id: String,val title: String,val folder: Boolean)

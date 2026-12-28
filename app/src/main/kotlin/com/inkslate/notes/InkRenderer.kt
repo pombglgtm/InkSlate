@@ -15,7 +15,7 @@ internal data class Segment(val gesture: Long,val sheet: Sheet,val ink: StrokeEl
 internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
     @Volatile var frame = Frame(emptyList(),false)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val paths = object : LruCache<String,Pair<StrokeElement,Path>>(100000) {
+    private val paths = object : LruCache<String,Pair<StrokeElement,Path>>(240000) {
         override fun sizeOf(key: String,value: Pair<StrokeElement,Path>) = value.first.points.size + 24
     }
     private var lastGeneration = -1L
@@ -47,7 +47,7 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
         paint.strokeCap = if (s.brushType == BrushType.HIGHLIGHTER) Paint.Cap.BUTT else Paint.Cap.ROUND
         paint.strokeWidth = s.baseWidth
         val p = s.points.first()
-        if (s.points.size == 1 || (s.points.size == 2 && s.points.last().pos == p.pos)) {
+        if (s.points.all { it.x == p.x && it.y == p.y }) {
             canvas.drawCircle(p.x,p.y,Brush.width(s,p)/2,paint)
             return
         }

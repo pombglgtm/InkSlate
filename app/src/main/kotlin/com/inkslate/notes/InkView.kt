@@ -28,6 +28,11 @@ class InkView(context: Context) : FrameLayout(context) {
     private var reset = -1
     private var lastRevision = -1
     private var lastDark = false
+    private var framePending = false
+    private val submitFrame = Runnable {
+        framePending = false
+        if (drawSheet == null) renderer?.renderMultiBufferedLayer(emptyList())
+    }
     private var hover: Vec2? = null
     private var ring = false
     private val cursor = object : View(context) {
@@ -67,6 +72,8 @@ class InkView(context: Context) : FrameLayout(context) {
     }
     override fun onDetachedFromWindow() {
         abort()
+        removeCallbacks(submitFrame)
+        framePending = false
         renderer?.release(true)
         renderer = null
         super.onDetachedFromWindow()
@@ -121,7 +128,16 @@ class InkView(context: Context) : FrameLayout(context) {
                 pane?.selectionBounds(),model.isDamaged(i)))
         }
         painter.frame = Frame(sheets,model.dark)
-        if (commit) renderer?.commit() else renderer?.renderMultiBufferedLayer(emptyList())
+        if (commit) {
+            removeCallbacks(submitFrame)
+            framePending = false
+            renderer?.commit()
+        } else if (!framePending && isAttachedToWindow) {
+            // Coalesce rapid pan, zoom and async page updates at the display frame rate.
+            // Actual pen segments bypass this queue.
+            framePending = true
+            postOnAnimation(submitFrame)
+        }
     }
     private fun abort() {
         if (drawSheet != null) renderer?.cancel()
@@ -146,8 +162,8 @@ class InkView(context: Context) : FrameLayout(context) {
         val x = if (h < 0) e.getX(i) else e.getHistoricalX(i,h)
         val y = if (h < 0) e.getY(i) else e.getHistoricalY(i,h)
         val v = transform.world(Vec2(x,y))
-        val tilt = axis(AXIS_TILT).coerceIn(0f,1.57f)
-        val angle = axis(AXIS_ORIENTATION)
+        val tilt = axis(AXIS_TILT).takeIf { it.isFinite() }?.coerceIn(0f,1.57f) ?: 0f
+        val angle = axis(AXIS_ORIENTATION).takeIf { it.isFinite() } ?: 0f
         val pressure = if (h < 0) e.getAxisValue(AXIS_PRESSURE,i) else e.getHistoricalPressure(i,h)
         val p = if (isPen(e,i) && pressure > 0f) pressure.coerceAtMost(1.5f)
             else (prev?.pressure ?: .48f)*.75f + .12f
@@ -171,6 +187,10 @@ class InkView(context: Context) : FrameLayout(context) {
         box = pane.tools
         tool = if (erasing(e,i)) Tool.ERASER else box.tool
         dragSelection = tool == Tool.LASSO && sheet.selected?.contains(sheet.transform.world(screen)) == true
+        if (framePending) {
+            removeCallbacks(submitFrame)
+            submitFrame.run()
+        }
         drawSheet = sheet
         gestureId++
         if (tool == Tool.INK && e.pointerCount == 1 && e.actionMasked == ACTION_DOWN)
@@ -183,7 +203,8 @@ class InkView(context: Context) : FrameLayout(context) {
         val from = (real.size-1).coerceAtLeast(0)
         for (h in 0..e.historySize) {
             val p = point(e,i,if (h == e.historySize) -1 else h,sheet.transform,real.lastOrNull())
-            if (real.isEmpty() || real.last().pos != p.pos) real.add(p)
+            // Pressure, tilt and time may change even when a stationary nib does not move.
+            if (real.lastOrNull() != p) real.add(p)
         }
         val preset = box.preset
         val preview = when (tool) {

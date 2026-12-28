@@ -123,8 +123,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         jump(pages.lastIndex)
     }
     fun deletePage() = action {
+        val old = pages.getOrNull(index) ?: return@action
         if (pages.size <= 1 || !writer.flush().await()) return@action
-        val old = pages[index]
         loader?.cancel()
         var cleanupError: Exception? = null
         withContext(Dispatchers.IO + NonCancellable) {

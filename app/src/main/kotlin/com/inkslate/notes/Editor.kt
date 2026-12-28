@@ -36,7 +36,11 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
     val total = model.pages.size
     BackHandler { if (full) model.immersive=false else model.leave() }
     val toolbox = @Composable {
-        if (!full && pane != null) Toolbox(model,pane,rev,dock) { dock=it }
+        if (!full) {
+            if (pane != null) Toolbox(model,pane,rev,dock) { dock=it }
+            else if (dock == Dock.LEFT || dock == Dock.RIGHT) Spacer(Modifier.width(48.dp))
+            else Spacer(Modifier.height(48.dp))
+        }
     }
     Column(Modifier.fillMaxSize()) {
         if (!full) {
@@ -52,7 +56,8 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                     Action(Icons.AutoMirrored.Filled.NoteAdd,"加页") { model.addPage() }
                     Action(Icons.Default.DeleteOutline,"删页",enabled=total>1) { removing=true }
                     Action(if (model.continuous) Icons.Default.SwapVert else Icons.Default.SwapHoriz,
-                        if (model.continuous) "切换横向翻页" else "切换纵向连续滚动") { model.toggleLayout() }
+                        if (model.continuous) "切换横向翻页" else "切换纵向连续滚动",
+                        caption=if (model.continuous) "纵滚" else "横翻") { model.toggleLayout() }
                     Box {
                         Action(Icons.Default.GridOn,"纸张模板") { showTemplate=true }
                         DropdownMenu(showTemplate,{showTemplate=false}) {
@@ -128,14 +133,14 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
     var docking by remember { mutableStateOf(false) }
     var favorites by remember { mutableStateOf(false) }
     val contents = @Composable {
-        Action(Icons.Default.Create,"压感钢笔",state.tool==Tool.INK && preset.brush==BrushType.FOUNTAIN_PEN) {
-            use(Preset(BrushType.FOUNTAIN_PEN,if (preset.brush==BrushType.HIGHLIGHTER) palette[0] else preset.color,4f))
+        Action(Icons.Default.Create,"压感钢笔",state.tool==Tool.INK && preset.brush==BrushType.FOUNTAIN_PEN,caption="钢笔") {
+            use(if (preset.brush==BrushType.FOUNTAIN_PEN) preset else Preset(BrushType.FOUNTAIN_PEN,if (preset.brush==BrushType.HIGHLIGHTER) palette[0] else preset.color,4f))
         }
-        Action(Icons.Default.Draw,"圆珠笔",state.tool==Tool.INK && preset.brush==BrushType.BALLPOINT) {
-            use(Preset(BrushType.BALLPOINT,if (preset.brush==BrushType.HIGHLIGHTER) palette[0] else preset.color,2.5f))
+        Action(Icons.Default.Draw,"圆珠笔",state.tool==Tool.INK && preset.brush==BrushType.BALLPOINT,caption="圆珠笔") {
+            use(if (preset.brush==BrushType.BALLPOINT) preset else Preset(BrushType.BALLPOINT,if (preset.brush==BrushType.HIGHLIGHTER) palette[0] else preset.color,2.5f))
         }
-        Action(Icons.Default.Brush,"荧光笔",state.tool==Tool.INK && preset.brush==BrushType.HIGHLIGHTER) {
-            use(Preset(BrushType.HIGHLIGHTER,palette[5],22f))
+        Action(Icons.Default.Brush,"荧光笔",state.tool==Tool.INK && preset.brush==BrushType.HIGHLIGHTER,caption="荧光笔") {
+            use(if (preset.brush==BrushType.HIGHLIGHTER) preset else Preset(BrushType.HIGHLIGHTER,palette[5],22f))
         }
         Box {
             IconButton(onClick={paletteOpen=true}) {
@@ -151,7 +156,7 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
             }
         }
         Box {
-            Action(Icons.Default.Star,"收藏预设",preset in state.favorites) { favorites=true }
+            Action(Icons.Default.Star,"收藏预设",preset in state.favorites,caption="收藏") { favorites=true }
             DropdownMenu(favorites,{favorites=false}) {
                 val saved = preset in state.favorites
                 DropdownMenuItem({Text(if (saved) "取消当前收藏" else "收藏当前笔刷")},{
@@ -164,23 +169,24 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                 }
             }
         }
-        Action(Icons.AutoMirrored.Filled.Backspace,"整笔擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.STROKE) {
+        Action(Icons.AutoMirrored.Filled.Backspace,"整笔擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.STROKE,caption="整笔擦") {
             model.setTools(state.copy(tool=Tool.ERASER,eraser=EraseMode.STROKE))
         }
-        Action(Icons.Default.ContentCut,"精准切分擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.PRECISION_SPLIT) {
+        Action(Icons.Default.ContentCut,"精准切分擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.PRECISION_SPLIT,caption="切分擦") {
             model.setTools(state.copy(tool=Tool.ERASER,eraser=EraseMode.PRECISION_SPLIT))
         }
-        Action(Icons.Default.Gesture,"自由套索",state.tool==Tool.LASSO) {
+        Action(Icons.Default.Gesture,"自由套索",state.tool==Tool.LASSO,caption="套索") {
             model.setTools(state.copy(tool=Tool.LASSO))
         }
-        Action(Icons.AutoMirrored.Filled.Undo,"撤销",enabled=pane.history.canUndo) { model.edit { undo() } }
-        Action(Icons.AutoMirrored.Filled.Redo,"重做",enabled=pane.history.canRedo) { model.edit { redo() } }
+        Action(Icons.AutoMirrored.Filled.Undo,"撤销",enabled=pane.history.canUndo,caption="撤销") { model.edit { undo() } }
+        Action(Icons.AutoMirrored.Filled.Redo,"重做",enabled=pane.history.canRedo,caption="重做") { model.edit { redo() } }
         Action(if (state.stylusOnly) Icons.Default.PanTool else Icons.Default.TouchApp,
-            if (state.stylusOnly) "仅手写笔，点击允许手指书写" else "允许手指，点击开启防误触",state.stylusOnly) {
+            if (state.stylusOnly) "仅手写笔，点击允许手指书写" else "允许手指，点击开启防误触",state.stylusOnly,
+            caption=if (state.stylusOnly) "仅笔" else "手指") {
             model.setTools(state.copy(stylusOnly= !state.stylusOnly))
         }
         Box {
-            Action(Icons.Default.Tune,"笔盒停靠") { docking=true }
+            Action(Icons.Default.Tune,"笔盒停靠",caption="停靠") { docking=true }
             DropdownMenu(docking,{docking=false}) {
                 Dock.entries.forEach { target -> DropdownMenuItem({Text("停靠${target.label}")},{move(target);docking=false}) }
             }
