@@ -1,11 +1,73 @@
 package com.inkslate.pdf
 
-data class PdfTileKey(val page: Int,val scaleLevel: Int,val x: Int,val y: Int)
-data class PdfOutlineNode(val title: String,val page: Int,val children: List<PdfOutlineNode> = emptyList())
+import com.inkslate.canvas.PageTemplate
+import com.inkslate.canvas.Vec2
 
-/** M2 boundary. No PDF import or rendering is active in M1. */
-interface PdfEngine : AutoCloseable {
-    val pageCount: Int
-    suspend fun outline(): List<PdfOutlineNode>
-    suspend fun tile(key: PdfTileKey): android.graphics.Bitmap
+data class PdfOutlineNode(
+    val title: String,
+    val sourcePdfPageIndex: Int?,
+    val children: List<PdfOutlineNode> = emptyList()
+)
+
+data class PlannedPage(
+    val pageId: String,
+    val sourcePdfPageIndex: Int?,
+    val width: Float,
+    val height: Float,
+    val template: PageTemplate = PageTemplate.BLANK
+) {
+    init {
+        require(pageId.isNotBlank() && (sourcePdfPageIndex == null || sourcePdfPageIndex >= 0))
+        require(width in 1f..100000f && height in 1f..100000f)
+    }
+}
+
+/** List position is the logical index. File identity and source indices never change. */
+class DocumentPagePlan(input: List<PlannedPage>) {
+    val pages = input.toList()
+    private val logical = mutableMapOf<Int, Int>()
+
+    init {
+        require(pages.isNotEmpty() && pages.distinctBy { it.pageId }.size == pages.size)
+        pages.forEachIndexed { i, p ->
+            p.sourcePdfPageIndex?.let { require(logical.put(it, i) == null) }
+        }
+    }
+
+    fun logicalIndex(source: Int): Int? = logical[source]
+
+    fun insert(at: Int, page: PlannedPage): DocumentPagePlan {
+        require(page.sourcePdfPageIndex == null)
+        return DocumentPagePlan(pages.toMutableList().apply { add(at, page) })
+    }
+
+    fun delete(at: Int) = DocumentPagePlan(pages.toMutableList().apply { removeAt(at) })
+
+    fun move(from: Int, to: Int) = DocumentPagePlan(pages.toMutableList().apply {
+        add(to, removeAt(from))
+    })
+}
+
+/** Effective crop rectangle in unrotated PDF user space. Rotation is clockwise. */
+data class PdfBox(val left: Float, val bottom: Float, val right: Float, val top: Float, val rotation: Int) {
+    init {
+        require(rotation in listOf(0, 90, 180, 270))
+        require(right - left in 1f..100000f && top - bottom in 1f..100000f)
+    }
+    val width get() = if (rotation % 180 == 0) right - left else top - bottom
+    val height get() = if (rotation % 180 == 0) top - bottom else right - left
+
+    fun pdf(p: Vec2) = when (rotation) {
+        0 -> Vec2(left + p.x, top - p.y)
+        90 -> Vec2(left + p.y, bottom + p.x)
+        180 -> Vec2(right - p.x, bottom + p.y)
+        else -> Vec2(right - p.y, top - p.x)
+    }
+
+    fun canvas(p: Vec2) = when (rotation) {
+        0 -> Vec2(p.x - left, top - p.y)
+        90 -> Vec2(p.y - bottom, p.x - left)
+        180 -> Vec2(right - p.x, p.y - bottom)
+        else -> Vec2(top - p.y, right - p.x)
+    }
 }

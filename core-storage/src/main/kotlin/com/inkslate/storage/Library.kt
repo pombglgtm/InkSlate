@@ -42,9 +42,75 @@ abstract class LibraryDao {
     @Query("UPDATE documents SET title=:title WHERE id=:id") abstract suspend fun renameDocument(id: String,title: String)
     @Query("UPDATE pages SET template=:template WHERE id=:id") abstract suspend fun setTemplate(id: String,template: String)
     @Query("DELETE FROM folders WHERE id=:id") abstract suspend fun deleteFolder(id: String)
-    @Query("DELETE FROM documents WHERE id=:id") abstract suspend fun deleteDocument(id: String)
+    @Query("DELETE FROM documents WHERE id=:id") protected abstract suspend fun deleteRow(id: String)
+    @Transaction open suspend fun deleteDocument(id: String) {
+        clearDocument(id)
+        deleteRow(id)
+    }
     @Query("DELETE FROM pages WHERE id=:id AND documentId=:doc") abstract suspend fun deletePage(doc: String,id: String)
     @Query("SELECT id FROM documents") abstract suspend fun documentIds(): List<String>
+
+    @Query("SELECT documentId, COUNT(*) AS total FROM pages GROUP BY documentId")
+    abstract fun counts(): Flow<List<PageCount>>
+
+    @Insert protected abstract suspend fun insertPages(rows: List<PageEntity>)
+    @Update protected abstract suspend fun updatePages(rows: List<PageEntity>)
+    @Query("UPDATE pages SET pageIndex=-1-pageIndex WHERE documentId=:doc")
+    protected abstract suspend fun park(doc: String)
+    @Query("DELETE FROM pdf_text WHERE documentId=:doc AND pageId=:id")
+    protected abstract suspend fun clearText(doc: String, id: String)
+    @Query("DELETE FROM pdf_text WHERE documentId=:doc")
+    protected abstract suspend fun clearDocument(doc: String)
+    @Insert protected abstract suspend fun saveText(text: PdfText)
+
+    @Transaction open suspend fun importPdf(doc: DocumentEntity, rows: List<PageEntity>) {
+        require(rows.isNotEmpty() && rows.withIndex().all { (i, p) ->
+            p.documentId == doc.id && p.pageIndex == i && p.sourcePdfPageIndex == i
+        })
+        insertDocument(doc)
+        insertPages(rows)
+    }
+
+    // Reject stale plans and park every ordinal below zero to avoid UNIQUE collisions.
+    @Transaction open suspend fun applyPlan(doc: String, before: List<PageEntity>, after: List<PageEntity>) {
+        require(pages(doc) == before && after.isNotEmpty())
+        val old = before.associateBy { it.id }
+        val ids = after.map { it.id }.toSet()
+        require(ids.size == after.size)
+        after.forEachIndexed { i, p ->
+            require(p.documentId == doc && p.pageIndex == i)
+            val previous = old[p.id]
+            require(if (previous == null) p.sourcePdfPageIndex == null else previous.copy(pageIndex = i) == p)
+        }
+        park(doc)
+        for (id in old.keys - ids) {
+            deletePage(doc, id)
+            clearText(doc, id)
+        }
+        updatePages(after.filter { it.id in old })
+        insertPages(after.filterNot { it.id in old })
+    }
+
+    @Query("SELECT pageId FROM pdf_text WHERE documentId=:doc")
+    abstract suspend fun indexed(doc: String): List<String>
+
+    @Transaction open suspend fun indexPage(page: PageEntity, content: String) {
+        if (!exists(page.documentId, page.id)) return
+        clearText(page.documentId, page.id)
+        saveText(PdfText(page.documentId, page.id, requireNotNull(page.sourcePdfPageIndex), content, tokens(content)))
+    }
+
+    @Query("""SELECT t.pageId, t.sourcePdfPageIndex,
+        substr(t.content,max(1,instr(lower(t.content),lower(:literal))-25),length(:literal)+64) AS snippet
+        FROM pdf_text AS t JOIN pages AS p ON p.id=t.pageId AND p.documentId=t.documentId
+        WHERE t.documentId=:doc AND t.tokens MATCH :match AND instr(lower(t.content),lower(:literal))>0
+        ORDER BY p.pageIndex""")
+    protected abstract suspend fun hits(doc: String, match: String, literal: String): List<SearchHit>
+
+    open suspend fun search(doc: String, query: String): List<SearchHit> {
+        val text = query.trim().take(128)
+        return if (text.isEmpty()) emptyList() else hits(doc, tokens(text).split(" ").take(12).joinToString(" "), text)
+    }
 
     @Transaction open suspend fun create(doc: DocumentEntity,first: PageEntity) {
         require(first.documentId == doc.id && first.pageIndex == 0)
@@ -54,16 +120,11 @@ abstract class LibraryDao {
     @Transaction open suspend fun deleteTree(folder: String): List<String> {
         val before = documentIds()
         deleteFolder(folder)
-        return before - documentIds().toSet()
-    }
-    @Transaction open suspend fun removePage(doc: String,id: String) {
-        require(pages(doc).size > 1)
-        deletePage(doc,id)
-        // Increasing sparse indices keep the composite UNIQUE constraint valid at every step.
+        return (before - documentIds().toSet()).also { ids -> ids.forEach { clearDocument(it) } }
     }
 }
 
-@Database(entities = [FolderEntity::class,DocumentEntity::class,PageEntity::class], version = 1,exportSchema = true)
+@Database(entities = [FolderEntity::class,DocumentEntity::class,PageEntity::class,PdfText::class], version = 2,exportSchema = true)
 abstract class Library : RoomDatabase() {
     abstract fun dao(): LibraryDao
 }

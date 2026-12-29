@@ -10,6 +10,8 @@ import android.widget.FrameLayout
 import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer
 import androidx.input.motionprediction.MotionEventPredictor
 import com.inkslate.canvas.*
+import com.inkslate.pdf.*
+import kotlinx.coroutines.*
 import kotlin.math.*
 
 /** UI thread owns the gesture. The graphics callback receives immutable segment copies. */
@@ -21,6 +23,44 @@ class InkView(context: Context) : FrameLayout(context) {
     internal fun bind(notebook: NotebookModel,owner: EditorLifecycle) {
         model = notebook
         lifecycle = owner
+    }
+
+    private var pageSource: Any? = null
+    private var strip: PageStrip? = null
+    private var tileJob: Job? = null
+    private var requested: Pair<PdfTiles, List<PdfTileKey>>? = null
+
+    private fun cancelTiles() {
+        requested = null
+        tileJob?.cancel()
+        tileJob = null
+    }
+
+    private fun requestTiles(pdf: PdfTiles?, sheets: List<Sheet>) {
+        if (!surfaceReady || pdf == null) return cancelTiles()
+        val request = pdf to sheets.flatMap { it.keys }
+        if (request == requested) return
+        cancelTiles()
+        requested = request
+        if (request.second.isEmpty()) return
+        tileJob = CoroutineScope(Dispatchers.Main.immediate).launch {
+            fun isCurrent() = requested === request && surfaceReady && model.pdf?.tiles === pdf
+            try {
+                pdf.load(request.second) {
+                    post {
+                        if (isCurrent()) {
+                            frames.invalidate()
+                            if (gesture == null && !framePending) {
+                                framePending = true
+                                postOnAnimation(submitFrame)
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) { if (isCurrent()) model.message = "PDF 页面渲染失败，请重新打开" }
+              catch (_: OutOfMemoryError) { if (isCurrent()) model.message = "内存不足，请降低缩放倍率" }
+        }
     }
 
     private val surface = SurfaceView(context)
@@ -51,6 +91,7 @@ class InkView(context: Context) : FrameLayout(context) {
         }
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             surfaceReady = false
+            cancelTiles()
             finishForStop()
             renderer?.cancel()
             frames.invalidate()
@@ -99,6 +140,7 @@ class InkView(context: Context) : FrameLayout(context) {
     override fun onDetachedFromWindow() {
         finishForStop()
         lifecycle.detach(finishInput)
+        cancelTiles()
         surfaceReady = false
         surface.holder.removeCallback(surfaceEvents)
         removeCallbacks(submitFrame)
@@ -142,9 +184,13 @@ class InkView(context: Context) : FrameLayout(context) {
     }
 
     private fun layoutForBook(): PageLayout {
+        if (pageSource !== model.pages) {
+            pageSource = model.pages
+            strip = PageStrip(model.pages.map { Vec2(it.width, it.height) })
+        }
         val page = model.pages[anchor]
         return PageLayout(Vec2(width.toFloat(),height.toFloat()),Vec2(page.width,page.height),
-            gap,model.continuous,model.pages.lastIndex)
+            gap,model.continuous,model.pages.lastIndex,strip)
     }
     private fun fit() {
         val recreate = reset == -1
@@ -162,17 +208,28 @@ class InkView(context: Context) : FrameLayout(context) {
         val layout = layoutForBook()
         val sheets = mutableListOf<Sheet>()
         val radius = if (model.continuous) 2 else 0
-        for (i in anchor-radius..anchor+radius) {
+        val visiblePages = (anchor-radius..anchor+radius).filter { i ->
+            val page = model.pages.getOrNull(i) ?: return@filter false
+            val local = layout.relative(anchor,i,tr)
+            local.offset.y < height && local.offset.y + page.height * local.scale > 0
+        }
+        val tiles = model.pdf?.tiles
+        val count = visiblePages.count { model.pages[it].sourcePdfPageIndex != null }
+        for (i in visiblePages) {
             val page = model.pages.getOrNull(i) ?: continue
-            val local = tr.pan(Vec2(0f,(i-anchor)*layout.stride(tr)))
+            val local = layout.relative(anchor,i,tr)
             val pane = model.sessionAt(i)
             pane?.viewport = local
             pane?.viewportSize = layout.window
-            if (local.offset.y > height || local.offset.y+page.height*local.scale < 0) continue
+            val pdf = tiles?.takeIf { page.sourcePdfPageIndex != null }
+            val visible = Bounds.of(listOf(local.world(Vec2(0f,0f)),local.world(Vec2(width.toFloat(),height.toFloat()))))
+            val keys = pdf?.keys(requireNotNull(page.sourcePdfPageIndex),page.width,page.height,visible,
+                local.scale,count).orEmpty()
             sheets.add(Sheet(pane,local,page.width,page.height,PageTemplate.valueOf(page.template),
-                if (hideSelection && i == anchor) null else pane?.selectionBounds(),model.isDamaged(i)))
+                if (hideSelection && i == anchor) null else pane?.selectionBounds(),model.isDamaged(i),pdf,keys))
         }
         painter.frame = Frame(sheets,model.dark,model.revision)
+        requestTiles(tiles,sheets)
         frames.invalidate()
         if (commit) {
             removeCallbacks(submitFrame)
@@ -327,7 +384,7 @@ class InkView(context: Context) : FrameLayout(context) {
               catch (_: IllegalStateException) { predictor = null; null }
         }
         renderer?.renderFrontBufferedLayer(Segment(gestureId,sheet.transform,sheet.width,sheet.height,
-            input.preview(forecast),painter.frame.dark))
+            input.preview(forecast),painter.frame.dark && sheet.pdf == null))
     }
 
     private fun navigate(e: MotionEvent,indices: List<Int>,apply: Boolean) {

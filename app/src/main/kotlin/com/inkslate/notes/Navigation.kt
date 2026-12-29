@@ -11,13 +11,22 @@ internal fun templateTicks(visibleStart: Float,visibleEnd: Float,extent: Float):
     return first..last
 }
 
-/** Shared geometry for displayed pages, pointer hit testing and reflow. M1 sheets have one size per book. */
+/** Prefix heights keep mixed portrait/landscape layout independent of document length per frame. */
+internal class PageStrip(val sizes: List<Vec2>) {
+    private val tops = DoubleArray(sizes.size + 1).apply {
+        sizes.forEachIndexed { i, size -> this[i + 1] = this[i] + size.y }
+    }
+    fun distance(from: Int, to: Int) = (tops[to] - tops[from]).toFloat()
+}
+
+/** Shared geometry for displayed pages, pointer hit testing and reflow. */
 internal class PageLayout(
     val window: Vec2,
     val paper: Vec2,
     val gap: Float,
     val continuous: Boolean,
-    private val last: Int
+    private val last: Int,
+    private val strip: PageStrip? = null
 ) {
     private val fitWidth = (window.x-2*gap)/paper.x
     private val fitHeight = (window.y-2*gap)/paper.y
@@ -35,7 +44,7 @@ internal class PageLayout(
     }
 
     fun reflow(index: Int,oldWindow: Vec2,view: ViewportTransform): ViewportTransform {
-        val oldLayout = PageLayout(oldWindow,paper,gap,continuous,last)
+        val oldLayout = PageLayout(oldWindow,paper,gap,continuous,last,strip)
         if (view == oldLayout.fit(index)) return fit(index)
         val focus = view.world(oldWindow*.5f)
         val scale = (view.scale*fitScale/oldLayout.fitScale).coerceIn(minScale,ViewportTransform.MAX)
@@ -44,13 +53,25 @@ internal class PageLayout(
 
     fun stride(view: ViewportTransform) = view.scale*paper.y + gap
 
+    private fun distance(from: Int, to: Int, scale: Float): Float =
+        (strip?.distance(from, to) ?: ((to-from) * paper.y)) * scale + (to-from) * gap
+
+    fun relative(from: Int, to: Int, view: ViewportTransform): ViewportTransform {
+        val width = strip?.sizes?.get(to)?.x ?: paper.x
+        val left = view.offset.x + (paper.x - width) * view.scale / 2
+        val screenWidth = width * view.scale
+        val x = if (screenWidth <= window.x) (window.x - screenWidth)/2
+            else left.coerceIn(window.x - screenWidth, 0f)
+        return view.copy(offset = Vec2(x, view.offset.y + distance(from, to, view.scale)))
+    }
+
     private fun constrain(index: Int,view: ViewportTransform): ViewportTransform {
         val size = paper*view.scale
         fun axis(offset: Float,extent: Float,screen: Float) =
             if (extent <= screen) (screen-extent)/2 else offset.coerceIn(screen-extent,0f)
         val top = if (!continuous) axis(view.offset.y,size.y,window.y) else {
-            val first = gap + index*stride(view)
-            val end = window.y - gap - size.y - (last-index)*stride(view)
+            val first = gap + distance(0, index, view.scale)
+            val end = window.y - distance(index, last+1, view.scale)
             if (end >= first) (first+end)/2 else view.offset.y.coerceIn(end,first)
         }
         return view.copy(offset=Vec2(axis(view.offset.x,size.x,window.x),top))
@@ -60,9 +81,14 @@ internal class PageLayout(
         val scale = (view.scale*factor).coerceIn(minScale,ViewportTransform.MAX)
         val next = constrain(index,view.zoom(scale/view.scale,pivot).pan(delta))
         if (!continuous) return index to next
-        val stride = stride(next)
-        val shift = floor((window.y/2-next.offset.y)/stride).toInt().coerceIn(-index,last-index)
-        return index+shift to next.pan(Vec2(0f,shift*stride))
+        val center = window.y / 2 - next.offset.y
+        var lo = 0
+        var hi = last
+        while (lo < hi) {
+            val mid = (lo + hi + 1) / 2
+            if (distance(index, mid, next.scale) <= center) lo = mid else hi = mid - 1
+        }
+        return lo to relative(index, lo, next)
     }
 }
 

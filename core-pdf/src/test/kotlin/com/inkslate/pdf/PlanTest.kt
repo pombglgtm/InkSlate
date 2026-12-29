@@ -1,0 +1,86 @@
+package com.inkslate.pdf
+
+import com.inkslate.canvas.*
+import org.junit.Assert.*
+import org.junit.Test
+
+class PlanTest {
+    private val originals = List(3) { PlannedPage("p$it", it, 600f, 800f) }
+    private fun blank(id: String) = originals.first().copy(pageId = id, sourcePdfPageIndex = null)
+
+    @Test fun mixedOrderRetainsInkAndOutlineTargets() {
+        val plan = DocumentPagePlan(originals)
+        val inserted = plan.insert(0, blank("front")).insert(2, blank("middle")).insert(5, blank("end"))
+        assertEquals(listOf("front", "p0", "middle", "p1", "p2", "end"), inserted.pages.map { it.pageId })
+        assertEquals(listOf(1, 3, 4), (0..2).map(inserted::logicalIndex))
+        val edited = inserted.move(4, 0).delete(1).delete(3).move(1, 3)
+        assertEquals(listOf("p2", "middle", "end", "p0"), edited.pages.map { it.pageId })
+        assertEquals(listOf(3, null, 0), (0..2).map(edited::logicalIndex))
+        assertEquals(originals, plan.pages)
+        assertSame(originals[2], edited.pages[0])
+    }
+
+    @Test fun rejectsLastPageDeletionAndAliasedIdsOrSources() {
+        val plan = DocumentPagePlan(listOf(blank("first")))
+        assertThrows(IllegalArgumentException::class.java) { plan.delete(0) }
+        assertThrows(IllegalArgumentException::class.java) { plan.insert(0, blank("first")) }
+        assertThrows(IllegalArgumentException::class.java) {
+            DocumentPagePlan(originals + originals.first().copy(pageId = "another"))
+        }
+    }
+
+    @Test fun knownCropCornersAndBothDirectionsForAllRotations() {
+        val corners = listOf(Vec2(10f, 420f), Vec2(210f, 420f), Vec2(210f, 20f), Vec2(10f, 20f))
+        for (i in 0..3) {
+            val box = PdfBox(10f, 20f, 210f, 420f, i*90)
+            assertEquals(if (i % 2 == 0) 200f else 400f, box.width, 0f)
+            val display = Bounds(0f, 0f, box.width, box.height).corners
+            display.forEachIndexed { j, v ->
+                assertEquals(corners[(j + 4 - i) % 4], box.pdf(v))
+                assertEquals(v, box.canvas(box.pdf(v)))
+            }
+            val p = Vec2(64.5f, 93.125f)
+            assertEquals(p, box.pdf(box.canvas(p)))
+            assertEquals(p, box.canvas(box.pdf(p)))
+        }
+    }
+
+    @Test fun visibleTileEdgesAndBudget() {
+        fun region(b: Bounds, cap: Int = 20) = tiles(7, 600f, 800f, b, 2f, 800, cap)
+        assertTrue(region(Bounds(600f, 0f, 650f, 30f)).isEmpty())
+        assertEquals(listOf(PdfTileKey(7, 1200, 1600, 512, 0, false)),
+            region(Bounds(256f, 0f, 512f, 256f)).drop(1))
+        val edge = region(Bounds(511f, 760f, 960f, 880f)).last()
+        assertEquals(176, edge.width)
+        assertEquals(64, edge.height)
+        assertEquals(1, region(Bounds(0f, 0f, 600f, 800f), 1).size)
+        assertTrue(tiles(0, 100000f, 100000f, Bounds(0f, 0f, 100000f, 100000f), 12f, 1024, 8).size <= 9)
+    }
+
+    @Test fun accessOrderedByteLimitAndReplacement() {
+        val lru = ByteLru<Int, String>(6) { it.length.toLong() }
+        lru.put(1, "abc")
+        lru.put(2, "xyz")
+        assertEquals("abc", lru.get(1))
+        lru.put(3, "de")
+        assertNull(lru.get(2))
+        assertEquals(5L, lru.used)
+        lru.put(3, "abcdefgh")
+        assertEquals("de", lru.get(3))
+        lru.put(3, "longer")
+        assertNull(lru.get(1))
+        assertEquals(6L, lru.used)
+    }
+
+    @Test fun pngDownsamplesBeforeAllocatingOrRejectsHugePlans() {
+        val one = pngSize(originals.take(1), 64*MB)
+        assertEquals(3072, one.width)
+        assertEquals(4096, one.height)
+        val strip = pngSize(List(10) { originals.first() }, 32*MB)
+        assertTrue(strip.width in 360..2047)
+        assertTrue(strip.width.toLong() * strip.height * 4 + 5*MB <= 32*MB)
+        assertEquals(strip.height, strip.heights.sum())
+        assertThrows(IllegalArgumentException::class.java) { pngSize(List(1000) { originals.first() }, 64*MB) }
+        assertThrows(IllegalArgumentException::class.java) { pngSize(originals, 2*MB) }
+    }
+}

@@ -2,17 +2,27 @@ package com.inkslate.notes
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import com.inkslate.canvas.*
+import com.inkslate.pdf.*
 import com.inkslate.storage.*
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 class InkApplication : Application() {
-    val library by lazy { Room.databaseBuilder(this,Library::class.java,"library.db").build() }
+    override fun onCreate() {
+        super.onCreate()
+        SourcePdf.initialize(this)
+    }
+    val library by lazy { Room.databaseBuilder(this,Library::class.java,"library.db")
+        .addMigrations(LIBRARY_1_2).build() }
     val store by lazy { PageFiles(AtomicPageFileStore(filesDir),library.dao()::exists) }
 }
 
@@ -26,6 +36,14 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             message = if (e is DamagedPageException) e.message else "保存失败，退出前请重试 · ${e.message}"
         }
     }
+
+    val counts = dao.counts()
+    internal var pdf by mutableStateOf<PdfSession?>(null)
+        private set
+    private val thumbnails = Semaphore(2)
+    var progress by mutableStateOf<String?>(null)
+        private set
+    private var transfer: Job? = null
 
     val folders = dao.folders()
     val notebooks = dao.notebooks()
@@ -73,6 +91,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
     private suspend fun canNavigate() = writer.flushForNavigation().await().canNavigate
     override fun onCleared() {
+        pdf?.close()
         writer.flush().invokeOnCompletion { io.cancel() }
     }
 
@@ -86,6 +105,52 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             finally { busy = false }
         }
     }
+    private fun transfer(block: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        progress = "准备文件"
+        transfer = viewModelScope.launch {
+            try { block() }
+            catch (e: CancellationException) { message = "已取消操作"; throw e }
+            catch (e: Exception) { message = "操作未完成 · ${e.message}" }
+            catch (_: OutOfMemoryError) { message = "内存不足，请分批导出" }
+            catch (_: StackOverflowError) { message = "PDF 页面结构异常" }
+            finally { progress = null; busy = false }
+        }
+    }
+
+    fun cancelTransfer() { transfer?.cancel() }
+
+    fun importPdf(uri: Uri) = transfer {
+        val target = folder
+        val doc = withContext(Dispatchers.IO) { host.importDocument(uri, target) { progress = it } }
+        enter(doc)
+    }
+
+    internal fun export(uri: Uri, kind: Output, documentId: String, selectedId: String) = transfer {
+        check(book?.id == documentId) { "文档已切换" }
+        if (!canNavigate()) return@transfer
+        val rows = if (kind == Output.PAGE) listOf(pages.single { it.id == selectedId }) else pages
+        val latest = sessions.mapValues { it.value.scene }
+        val source = pdf?.source
+        withContext(Dispatchers.IO) {
+            host.exportDocument(uri, kind, source, rows.plan(),
+                { p -> latest[p.pageId] ?: host.readScene(documentId, p) }) { progress = it }
+        }
+        message = "已导出 · ${kind.label}"
+    }
+
+    internal suspend fun thumbnailFor(row: PageEntity): android.graphics.Bitmap {
+        val scene = sessions[row.id]?.scene
+        val tiles = pdf?.tiles
+        return withContext(Dispatchers.IO) {
+            thumbnails.withPermit {
+                val p = row.planned()
+                thumbnail(p, scene ?: host.readScene(row.documentId, p), tiles)
+            }
+        }
+    }
+
     private fun id() = UUID.randomUUID().toString()
     fun newFolder(title: String) = action { dao.insertFolder(FolderEntity(id(),folder,title)) }
     fun rename(id: String,title: String,isFolder: Boolean) = action {
@@ -116,52 +181,75 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             dao.insertPage(page(doc,0))
             pages = dao.pages(doc.id)
         }
+        pdf = if (doc.type == PDF_DOCUMENT)
+            PdfSession(dao, File(host.filesDir, "documents/${doc.id}/source.pdf"), doc.id) else null
         book = doc
-        jump(0)
+        select(0)
     }
     fun leave() = action {
         if (!canNavigate()) return@action
         loader?.cancel()
+        pdf?.close()
+        pdf = null
         sessions.clear()
         damaged.clear()
         book = null
         pages = emptyList()
         immersive = false
     }
-    fun addPage() = action {
-        val doc = book ?: return@action
-        if (!canNavigate()) return@action
-        dao.insertPage(page(doc,pages.last().pageIndex+1))
-        pages = dao.pages(doc.id)
-        jump(pages.lastIndex)
+    fun addPage() {
+        val current = book ?: return
+        insertPage(pages.size, PageTemplate.valueOf(current.defaultTemplate))
     }
-    fun deletePage() = action {
-        val old = pages.getOrNull(index) ?: return@action
-        if (pages.size <= 1 || !canNavigate()) return@action
+
+    fun insertPage(at: Int, template: PageTemplate, referenceIndex: Int = pages.lastIndex) = action {
+        val reference = pages[referenceIndex]
+        val draft = PlannedPage(id(), null, reference.width, reference.height, template)
+        changePages(pages.plan().insert(at, draft), at)
+    }
+
+    fun movePage(from: Int, to: Int) = action {
+        changePages(pages.plan().move(from, to), to)
+    }
+
+    fun deletePage(at: Int = index) = action {
+        if (pages.size <= 1) return@action
+        changePages(pages.plan().delete(at), minOf(at, pages.lastIndex - 1), pages[at].id)
+    }
+
+    private suspend fun changePages(plan: DocumentPagePlan, target: Int, removed: String? = null) {
+        val doc = book?.id ?: return
+        val before = pages
+        if (!canNavigate()) return
         loader?.cancel()
         var cleanupError: Exception? = null
-        withContext(Dispatchers.IO + NonCancellable) {
-            try {
-                host.store.deletePage(old.documentId,old.id) { dao.removePage(old.documentId,old.id) }
+        val after = withContext(Dispatchers.IO + NonCancellable) {
+            val next = plan.pages.mapIndexed { i, p -> p.entity(doc, i) }
+            if (removed == null) dao.applyPlan(doc, before, next)
+            else try {
+                host.store.deletePage(doc, removed) { dao.applyPlan(doc, before, next) }
             } catch (e: Exception) {
-                if (dao.exists(old.documentId,old.id)) throw e
+                if (dao.exists(doc, removed)) throw e
                 cleanupError = e
             }
+            next
         }
-        sessions.remove(old.id)
-        damaged.remove(old.id)
-        pages = dao.pages(old.documentId)
-        jump(index.coerceAtMost(pages.lastIndex))
+        removed?.let { sessions.remove(it); damaged.remove(it) }
+        pages = after
+        select(target)
         cleanupError?.let { message = "页面已删除，文件清理失败 · ${it.message}" }
     }
+
     fun template(template: PageTemplate) = action {
+        if (pages[index].sourcePdfPageIndex != null) return@action
         val page = pages[index]
         dao.setTemplate(page.id,template.name)
         pages = pages.map { if (it.id == page.id) it.copy(template=template.name) else it }
         refresh()
     }
-    fun toggleLayout() { continuous = !continuous; jump(index) }
-    fun jump(i: Int) {
+    fun toggleLayout() { if (!busy) { continuous = !continuous; jump(index) } }
+    fun jump(i: Int) { if (!busy) select(i) }
+    private fun select(i: Int) {
         if (i !in pages.indices) return
         reset++
         focus(i)

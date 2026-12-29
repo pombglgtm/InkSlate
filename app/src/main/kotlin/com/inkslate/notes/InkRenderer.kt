@@ -4,11 +4,13 @@ import android.graphics.*
 import android.util.LruCache
 import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer
 import com.inkslate.canvas.*
+import com.inkslate.pdf.*
 import androidx.core.graphics.withClip
 import kotlin.math.*
 
 internal data class Sheet(val pane: DocumentPaneSession?,val transform: ViewportTransform,
-    val width: Float,val height: Float,val template: PageTemplate,val selected: Bounds?,val damaged: Boolean)
+    val width: Float,val height: Float,val template: PageTemplate,val selected: Bounds?,val damaged: Boolean,
+    val pdf: PdfTiles? = null, val keys: List<PdfTileKey> = emptyList())
 internal data class Frame(val sheets: List<Sheet>,val dark: Boolean,val revision: Int)
 
 internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
@@ -37,7 +39,7 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
         is InkPath.Line -> Shape(line(geometry.vertices,geometry.closed),geometry.closed)
     }
 
-    private fun drawInk(canvas: Canvas,style: InkStyle,shape: Shape,dark: Boolean) {
+    private fun drawInk(canvas: Canvas,style: InkStyle,shape: Shape,dark: Boolean,committed: Boolean = false) {
         val pen = style.pen
         paint.reset()
         paint.isAntiAlias = true
@@ -47,14 +49,30 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
         paint.strokeCap = if (pen.brush == BrushType.HIGHLIGHTER) Paint.Cap.BUTT else Paint.Cap.ROUND
         paint.strokeWidth = pen.width
         paint.style = if (shape.fill) Paint.Style.FILL else Paint.Style.STROKE
+        if (committed && !dark && pen.brush == BrushType.HIGHLIGHTER) paint.blendMode = BlendMode.MULTIPLY
         canvas.drawPath(shape.path,paint)
+    }
+
+    private fun drawPdf(canvas: Canvas, sheet: Sheet, dark: Boolean) {
+        val pdf = sheet.pdf ?: return
+        canvas.drawColor(Color.WHITE)
+        paint.reset()
+        paint.isFilterBitmap = true
+        for (key in sheet.keys) {
+            val bitmap = pdf.peek(key) ?: continue
+            val dx = sheet.width / key.fullWidth
+            val dy = sheet.height / key.fullHeight
+            canvas.drawBitmap(bitmap, null, RectF(key.x * dx, key.y * dy,
+                (key.x + key.width) * dx, (key.y + key.height) * dy), paint)
+        }
+        if (dark) canvas.drawColor(0x2a08111a)
     }
 
     private fun stroke(canvas: Canvas,s: StrokeElement,dark: Boolean) {
         val pen = Preset(s.brushType,s.colorArgb,s.baseWidth)
         val geometry = paths.get(s.id)?.takeIf { it.first === s }?.second
             ?: shape(pen,Brush.part(s.points)).also { paths.put(s.id,s to it) }
-        drawInk(canvas,InkStyle(pen,s.alpha),geometry,dark)
+        drawInk(canvas,InkStyle(pen,s.alpha),geometry,dark,committed=true)
     }
 
     private fun selection(canvas: Canvas,box: Bounds,scale: Float) {
@@ -123,7 +141,8 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
             val tr = sheet.transform
             val visible = Bounds.of(listOf(tr.world(Vec2(0f,0f)),tr.world(Vec2(bufferWidth.toFloat(),bufferHeight.toFloat()))))
             beginPage(canvas,tr,sheet.width,sheet.height)
-            paper(canvas,sheet,visible,snapshot.dark)
+            if (sheet.pdf != null) drawPdf(canvas,sheet,snapshot.dark)
+            else paper(canvas,sheet,visible,snapshot.dark)
             if (sheet.pane == null) {
                 paint.textSize = 22f
                 paint.color = Color.GRAY
@@ -131,7 +150,7 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
             } else {
                 val strokes = sheet.pane.visible(visible).filterIsInstance<StrokeElement>()
                 for (highlight in listOf(true,false)) for (s in strokes)
-                    if ((s.brushType == BrushType.HIGHLIGHTER) == highlight) stroke(canvas,s,snapshot.dark)
+                    if ((s.brushType == BrushType.HIGHLIGHTER) == highlight) stroke(canvas,s,snapshot.dark && sheet.pdf == null)
                 sheet.selected?.let { selection(canvas,it,tr.scale) }
             }
             canvas.restore()

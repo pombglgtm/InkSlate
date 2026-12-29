@@ -46,10 +46,11 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
         if (!full) {
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                 Action(Icons.AutoMirrored.Filled.ArrowBack,"返回书库") { model.leave() }
-                Text(doc.title,Modifier.weight(1f).widthIn(min=48.dp).padding(horizontal=4.dp),
+                Text(doc.title,Modifier.weight(1f).padding(horizontal=4.dp),
                     style=MaterialTheme.typography.titleMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
-                Row(Modifier.fillMaxWidth(.76f).horizontalScroll(rememberScrollState()),
+                Row(Modifier.weight(4f).horizontalScroll(rememberScrollState()),
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
+                    DocumentTools(model,doc)
                     Action(Icons.Default.ChevronLeft,"上一页",enabled=index>0) { model.jump(index-1) }
                     Text("${index+1} / $total",style=MaterialTheme.typography.labelLarge)
                     Action(Icons.Default.ChevronRight,"下一页",enabled=index+1<total) { model.jump(index+1) }
@@ -59,7 +60,7 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                         if (model.continuous) "切换横向翻页" else "切换纵向连续滚动",
                         caption=if (model.continuous) "纵滚" else "横翻") { model.toggleLayout() }
                     Box {
-                        Action(Icons.Default.GridOn,"纸张模板") { showTemplate=true }
+                        Action(Icons.Default.GridOn,"纸张模板",enabled=model.pages[index].sourcePdfPageIndex == null) { showTemplate=true }
                         DropdownMenu(showTemplate,{showTemplate=false}) {
                             PageTemplate.entries.forEach { template ->
                                 DropdownMenuItem({ Text(templateLabels[template.ordinal]) },{

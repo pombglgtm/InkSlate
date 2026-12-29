@@ -1,0 +1,77 @@
+package com.inkslate.pdf
+
+import com.inkslate.canvas.Bounds
+import kotlin.math.*
+
+internal const val TILE = 512
+internal const val MB = 1024L * 1024
+
+/** Pixel origin and full render dimensions distinguish LOD and partial edge tiles. */
+data class PdfTileKey(
+    val page: Int, val fullWidth: Int, val fullHeight: Int,
+    val x: Int, val y: Int, val preview: Boolean
+) {
+    val width get() = if (preview) fullWidth else min(TILE, fullWidth - x)
+    val height get() = if (preview) fullHeight else min(TILE, fullHeight - y)
+}
+
+internal fun tiles(
+    page: Int, w: Float, h: Float, viewport: Bounds, scale: Float, previewSide: Int, maxTiles: Int
+): List<PdfTileKey> {
+    require(page >= 0 && w in 1f..100000f && h in 1f..100000f && scale in .01f..16f)
+    require(previewSide in 1..2048 && maxTiles in 0..64)
+    val l = max(0f, viewport.l)
+    val t = max(0f, viewport.t)
+    val r = min(w, viewport.r)
+    val b = min(h, viewport.b)
+    if (l >= r || t >= b) return emptyList()
+    fun dimension(size: Float, factor: Float) = ceil(size * factor).toInt().coerceAtLeast(1)
+    val fit = previewSide / max(w, h)
+    val preview = PdfTileKey(page, dimension(w, fit), dimension(h, fit), 0, 0, true)
+    // Quantize to half octaves. Reduce resolution under pressure rather than evict
+    // part of the current viewport in an endless repaint loop.
+    var level = 2.0.pow(ceil(log2(scale.toDouble()) * 2) / 2).toFloat()
+    while (level > fit * 1.08f && maxTiles > 0) {
+        val width = dimension(w, level)
+        val height = dimension(h, level)
+        fun span(a: Float, z: Float, extent: Float, pixels: Int): IntRange {
+            val factor = pixels.toDouble() / extent / TILE
+            return floor(a * factor).toInt() until min(ceil(z * factor).toInt(), (pixels + TILE - 1) / TILE)
+        }
+        val xs = span(l, r, w, width)
+        val ys = span(t, b, h, height)
+        if (xs.count().toLong() * ys.count() <= maxTiles) return buildList {
+            add(preview)
+            for (y in ys) for (x in xs) add(PdfTileKey(page, width, height, x*TILE, y*TILE, false))
+        }
+        level *= .70710677f
+    }
+    return listOf(preview)
+}
+
+internal class ByteLru<K, V : Any>(private val capacity: Long, private val bytes: (V) -> Long) {
+    private val entries = LinkedHashMap<K, V>(16, .75f, true)
+    var used = 0L
+        private set
+    init { require(capacity > 0) }
+
+    @Synchronized fun get(key: K): V? = entries[key]
+
+    @Synchronized fun put(key: K, value: V) {
+        val size = bytes(value)
+        if (size !in 1..capacity) return
+        entries.remove(key)?.let { used -= bytes(it) }
+        val oldest = entries.values.iterator()
+        while (used > capacity - size) {
+            used -= bytes(oldest.next())
+            oldest.remove()
+        }
+        entries[key] = value
+        used += size
+    }
+
+    @Synchronized fun clear() {
+        entries.clear()
+        used = 0
+    }
+}

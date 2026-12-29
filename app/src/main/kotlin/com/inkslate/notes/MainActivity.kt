@@ -1,6 +1,8 @@
 package com.inkslate.notes
 
 import android.os.Bundle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -55,6 +57,11 @@ class MainActivity : ComponentActivity() {
                         val doc = model.book
                         if (doc == null) Shelf(model) else Editor(model,doc,editorLifecycle)
                         if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        model.progress?.let { label ->
+                            AlertDialog(onDismissRequest = {}, title = { Text(label) },
+                                text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+                                confirmButton = { TextButton(onClick = model::cancelTransfer) { Text("取消") } })
+                        }
                         model.message?.let { message ->
                             Snackbar(Modifier.align(Alignment.BottomCenter).padding(16.dp),action = {
                                 TextButton(onClick={ model.message=null }) { Text("知道了") }
@@ -96,6 +103,9 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
 @Composable private fun Shelf(model: NotebookModel) {
     val folders by model.folders.collectAsStateWithLifecycle(emptyList())
     val docs by model.notebooks.collectAsStateWithLifecycle(emptyList())
+    val pageCounts by model.counts.collectAsStateWithLifecycle(emptyList())
+    val counts = remember(pageCounts) { pageCounts.associate { it.documentId to it.total } }
+    val picker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let(model::importPdf) }
     val current = folders.find { it.id == model.folder }
     val children = folders.filter { it.parentId == model.folder }.map { Item(it.id,it.title,true) } +
         docs.filter { it.folderId == model.folder }.map { Item(it.id,it.title,false) }
@@ -110,6 +120,10 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
             Spacer(Modifier.width(10.dp))
             Text("InkSlate",style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold)
             Spacer(Modifier.weight(1f))
+            TextButton(onClick = { picker.launch(arrayOf("application/pdf")) }, enabled = !model.busy) {
+                Icon(Icons.Default.PictureAsPdf, null)
+                Text("导入 PDF")
+            }
             Action(if (model.dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") { model.dark = !model.dark }
         }
         Spacer(Modifier.height(24.dp))
@@ -148,7 +162,7 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
                                 Text(item.title,style=MaterialTheme.typography.titleLarge,color=Color.White,
                                     maxLines=2,overflow=TextOverflow.Ellipsis)
                                 Spacer(Modifier.height(16.dp))
-                                Text(doc?.paperSize?.replace("RATIO_16_9","16:9")?.replace("CUSTOM","自定义").orEmpty(),
+                                Text(if (doc?.type == PDF_DOCUMENT) "PDF · ${counts[doc.id] ?: "…"} 页" else doc?.paperSize?.replace("RATIO_16_9","16:9")?.replace("CUSTOM","自定义").orEmpty(),
                                     color=Color.White.copy(alpha=.7f))
                             }
                         }

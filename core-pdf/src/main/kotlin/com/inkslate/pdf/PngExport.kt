@@ -1,0 +1,121 @@
+package com.inkslate.pdf
+
+import android.graphics.*
+import com.inkslate.canvas.*
+import java.io.File
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlin.math.*
+
+internal data class PngSize(val width: Int, val height: Int, val heights: List<Int>)
+
+internal fun pngSize(pages: List<PlannedPage>, budget: Long): PngSize {
+    require(pages.isNotEmpty())
+    // Reserve a reusable tile and room for compression buffers before allocating the image.
+    val pixels = (min(64 * MB, budget) - 5 * MB) / 4
+    val ratios = pages.map { it.height.toDouble() / it.width }
+    val sum = ratios.sum()
+    val width = minOf(if (pages.size == 1) 3072 else 2048,
+        sqrt(pixels.coerceAtLeast(0) / sum).toInt(),
+        ((32768 - pages.size) / sum).toInt())
+    require(width >= 360) { "长图过大，请分批导出或选择当前页" }
+    val heights = ratios.map { max(1, (it * width).toInt()) }
+    val height = heights.sumOf { it.toLong() }
+    require(height in 1..32768 && width * height <= pixels) { "图像超过内存上限，请分批导出" }
+    return PngSize(width, height.toInt(), heights)
+}
+
+private fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: PageScene, width: Int, height: Int) {
+    page.checkScene(scene)
+    canvas.save()
+    canvas.clipRect(0, 0, width, height)
+    canvas.scale(width / page.width, height / page.height)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    if (page.sourcePdfPageIndex == null) {
+        canvas.drawColor(0xfffffefa.toInt())
+        paint.color = 0xffdce4e7.toInt()
+        paint.strokeWidth = 1f
+        page.pattern({ x, y, a, b, red ->
+            if (red) paint.color = 0xffbd7980.toInt()
+            canvas.drawLine(x, y, a, b, paint)
+        }, { x, y -> canvas.drawCircle(x, y, 1.7f, paint) })
+    }
+    for (s in scene.ink()) {
+        val highlight = s.brushType == BrushType.HIGHLIGHTER
+        paint.color = s.colorArgb
+        paint.alpha = (Color.alpha(s.colorArgb) * s.alpha).roundToInt()
+        paint.blendMode = if (highlight) BlendMode.MULTIPLY else BlendMode.SRC_OVER
+        paint.strokeWidth = s.baseWidth
+        paint.strokeCap = if (highlight) Paint.Cap.BUTT else Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        val first = s.points.first()
+        paint.style = Paint.Style.FILL
+        if (s.points.all { it.pos == first.pos }) {
+            canvas.drawCircle(first.x, first.y, Brush.width(s, first) / 2, paint)
+        } else {
+            val ribbon = s.brushType == BrushType.FOUNTAIN_PEN
+            val points = if (ribbon) Brush.ribbon(s) else Brush.smooth(s.points).map { it.pos }
+            val path = Path()
+            path.moveTo(points.first().x, points.first().y)
+            for (i in 1..points.lastIndex) path.lineTo(points[i].x, points[i].y)
+            if (ribbon) path.close() else paint.style = Paint.Style.STROKE
+            canvas.drawPath(path, paint)
+        }
+    }
+    canvas.restore()
+}
+
+suspend fun thumbnail(page: PlannedPage, scene: PageScene, pdf: PdfTiles?): Bitmap {
+    val scale = 256f / max(page.width, page.height)
+    val w = max(1, (page.width * scale).roundToInt())
+    val h = max(1, (page.height * scale).roundToInt())
+    val background = page.sourcePdfPageIndex?.let { requireNotNull(pdf).thumbnail(it, w, h) }
+    val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(result)
+    if (background != null) canvas.drawBitmap(background, 0f, 0f, null)
+    drawAnnotations(canvas, page, scene, w, h)
+    return result
+}
+
+object PngExport {
+    suspend fun write(
+        source: File?, plan: DocumentPagePlan, target: File,
+        scene: suspend (PlannedPage) -> PageScene, progress: (Int) -> Unit = {}
+    ) {
+        require(source == null || source.canonicalFile != target.canonicalFile)
+        val size = pngSize(plan.pages, Runtime.getRuntime().maxMemory() / 5)
+        val output = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
+        var tile: Bitmap? = null
+        try {
+            val canvas = Canvas(output)
+            source?.let(::openRenderer).use { pdf ->
+                plan.pages.forEachIndexed { i, page ->
+                    currentCoroutineContext().ensureActive()
+                    val height = size.heights[i]
+                    page.sourcePdfPageIndex?.let { index ->
+                        val buffer = tile ?: Bitmap.createBitmap(TILE, TILE, Bitmap.Config.ARGB_8888)
+                            .also { tile = it }
+                        requireNotNull(pdf).openPage(index).use { original ->
+                            for (y in 0 until height step TILE) for (x in 0 until size.width step TILE) {
+                                currentCoroutineContext().ensureActive()
+                                original.renderRegion(buffer, size.width, height, x, y)
+                                val area = Rect(0, 0, min(TILE, size.width - x), min(TILE, height - y))
+                                val dest = Rect(area).apply { offset(x, y) }
+                                canvas.drawBitmap(buffer, area, dest, null)
+                            }
+                        }
+                    }
+                    drawAnnotations(canvas, page, scene(page), size.width, height)
+                    canvas.translate(0f, height.toFloat())
+                    progress(i + 1)
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            target.outputStream().use { check(output.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally {
+            // Software-only scratch images never handed to a view or the shared caches.
+            tile?.recycle()
+            output.recycle()
+        }
+    }
+}

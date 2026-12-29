@@ -1,0 +1,209 @@
+package com.inkslate.notes
+
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.inkslate.canvas.PageTemplate
+import com.inkslate.pdf.PdfOutlineNode
+import com.inkslate.storage.*
+import kotlinx.coroutines.*
+
+@Composable internal fun DocumentTools(model: NotebookModel, doc: DocumentEntity) {
+    var panel by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
+    var export by remember { mutableStateOf(false) }
+    var kind by rememberSaveable { mutableStateOf(Output.VECTOR) }
+    var pageId by rememberSaveable { mutableStateOf("") }
+    var documentId by rememberSaveable { mutableStateOf("") }
+    val receive: (Uri?) -> Unit = { uri ->
+        if (uri != null) model.export(uri, kind, documentId, pageId)
+    }
+    val savePdf = rememberLauncherForActivityResult(CreateDocument("application/pdf"), receive)
+    val savePng = rememberLauncherForActivityResult(CreateDocument("image/png"), receive)
+    Action(Icons.Default.GridView, "页面与目录", enabled = !model.busy) { panel = "pages" }
+    if (model.pdf != null) Action(Icons.Default.Search, "搜索原文", enabled = !model.busy) { panel = "search" }
+    Box {
+        Action(Icons.Default.FileUpload, "导出", enabled = !model.busy) { export = true }
+        DropdownMenu(export, { export = false }) {
+            Output.entries.forEach { output ->
+                DropdownMenuItem({ Text(output.label) }, {
+                    export = false
+                    kind = output
+                    pageId = model.pages[model.index].id
+                    documentId = doc.id
+                    val launcher = if (output == Output.VECTOR) savePdf else savePng
+                    launcher.launch(doc.title + output.suffix)
+                })
+            }
+        }
+    }
+    val current = panel ?: return
+    val close = { panel = null }
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Spacer(Modifier.matchParentSize().clickable { close() })
+            Surface(Modifier.widthIn(max = 480.dp).fillMaxSize(), tonalElevation = 3.dp) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(doc.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleLarge)
+                        Action(Icons.Default.Close, "关闭", click = close)
+                    }
+                    val pdf = model.pdf
+                    Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+                        FilterChip(current == "pages", { panel = "pages" }, { Text("页面 · ${model.pages.size}") })
+                        if (pdf != null) {
+                            FilterChip(current == "outline", { panel = "outline" }, { Text("PDF 目录") })
+                            FilterChip(current == "search", { panel = "search" }, { Text("搜索原文") })
+                        }
+                    }
+                    if (current == "pages" || pdf == null) Pages(model, close)
+                    else PdfTools(model, pdf, current, close)
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun Pages(model: NotebookModel, close: () -> Unit) {
+    var deleting by remember { mutableStateOf<Int?>(null) }
+    val rows = model.pages
+    LazyVerticalGrid(GridCells.Adaptive(132.dp), state = rememberLazyGridState(model.index),
+        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        itemsIndexed(rows, key = { _, p -> p.id }) { i, page ->
+            var menu by remember { mutableStateOf(false) }
+            var insertion by remember { mutableStateOf<Int?>(null) }
+            var failed by remember { mutableStateOf(false) }
+            val bitmap by produceState<Bitmap?>(null, page) {
+                delay(75) // Items that scrolled away never enter the renderer queue.
+                try { value = model.thumbnailFor(page) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { failed = true }
+                catch (_: OutOfMemoryError) { failed = true }
+            }
+            Card(onClick = { model.jump(i); close() },
+                colors = CardDefaults.cardColors(containerColor = if (model.index == i)
+                    MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer)) {
+                Box(Modifier.fillMaxWidth().height(152.dp).padding(8.dp), contentAlignment = Alignment.Center) {
+                    bitmap?.let { Image(it.asImageBitmap(), "第 ${i+1} 页", Modifier.fillMaxSize()) }
+                        ?: Text(if (failed) "预览不可用" else "…")
+                }
+                Row(Modifier.padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val tag = page.sourcePdfPageIndex?.let { "PDF ${it+1}" } ?: "笔记"
+                    Text("${i+1} · $tag", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                    Box {
+                        Action(Icons.Default.MoreVert, "管理第 ${i+1} 页") { menu = true }
+                        DropdownMenu(menu, { menu = false; insertion = null }) {
+                            val at = insertion
+                            if (at == null) {
+                                DropdownMenuItem({ Text("在此页前插入") }, { insertion = i })
+                                DropdownMenuItem({ Text("在此页后插入") }, { insertion = i+1 })
+                                DropdownMenuItem({ Text("上移") }, { model.movePage(i, i-1); close() }, enabled = i > 0)
+                                DropdownMenuItem({ Text("下移") }, { model.movePage(i, i+1); close() }, enabled = i < rows.lastIndex)
+                                DropdownMenuItem({ Text("删除") }, { menu = false; deleting = i }, enabled = rows.size > 1)
+                            } else PageTemplate.entries.forEach { template ->
+                                DropdownMenuItem({ Text(templateLabels[template.ordinal]) }, {
+                                    model.insertPage(at, template, i)
+                                    close()
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    deleting?.let { i ->
+        ConfirmDelete("删除第 ${i+1} 页？", { deleting = null }) { model.deletePage(i); close() }
+    }
+}
+
+private fun flatten(nodes: List<PdfOutlineNode>, depth: Int = 0): List<Pair<Int, PdfOutlineNode>> =
+    buildList {
+        for (node in nodes) {
+            add(depth to node)
+            addAll(flatten(node.children, depth + 1))
+        }
+    }
+
+@Composable private fun PdfTools(model: NotebookModel, pdf: PdfSession, panel: String, close: () -> Unit) {
+    val plan = remember(model.pages) { model.pages.plan() }
+    var hint by remember(panel) { mutableStateOf("") }
+    fun jump(source: Int?) {
+        val i = source?.let(plan::logicalIndex)
+        if (i != null) { model.jump(i); close() }
+        else hint = if (source == null) "此书签没有页码" else "原 PDF 第 ${source+1} 页已移除"
+    }
+    if (hint.isNotEmpty()) Text(hint, color = MaterialTheme.colorScheme.error)
+    if (panel == "outline") {
+        val tree = pdf.outline
+        when {
+            pdf.outlineError -> Text("目录读取失败")
+            tree == null -> Text("正在读取目录…")
+            tree.isEmpty() -> Text("此 PDF 没有目录书签")
+            else -> {
+                val nodes = remember(tree) { flatten(tree) }
+                LazyColumn {
+                    items(nodes) { (depth, item) ->
+                        ListItem(modifier = Modifier
+                            .padding(start = (depth.coerceAtMost(5)*14).dp)
+                            .clickable { jump(item.sourcePdfPageIndex) },
+                            trailingContent = { Text(item.sourcePdfPageIndex?.let(plan::logicalIndex)
+                                ?.let { "第 ${it+1} 页" } ?: "—") }) { Text(item.title) }
+                    }
+                }
+            }
+        }
+        return
+    }
+    var query by rememberSaveable { mutableStateOf("") }
+    OutlinedTextField(query, { query = it.take(128) }, Modifier.fillMaxWidth(), singleLine = true,
+        label = { Text("在此 PDF 中查找") })
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(pdf.status, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        if (pdf.indexingNow) TextButton(onClick = pdf::pause) { Text("暂停") }
+        else if (pdf.status != "索引已完成") TextButton(onClick = pdf::resume) { Text("继续索引") }
+    }
+    if (query.isBlank()) return
+    var hits by remember(query) { mutableStateOf<List<SearchHit>?>(null) }
+    LaunchedEffect(pdf, query, pdf.indexingNow) {
+        delay(180)
+        try {
+            // Search while extraction is still progressing, even with many pages per second.
+            do {
+                val active = pdf.indexingNow
+                hits = pdf.search(query)
+                if (active) delay(500)
+            } while (active)
+        }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { hint = "检索失败，请重试" }
+    }
+    val matches = hits
+    if (matches == null) Text("查找中…")
+    else if (matches.isEmpty()) Text("已索引页面中未找到文字，扫描件可能没有文本层")
+    else LazyColumn {
+        items(matches, key = { it.pageId }) { hit ->
+            val i = plan.logicalIndex(hit.sourcePdfPageIndex) ?: return@items
+            ListItem(supportingContent = { Text(hit.snippet, maxLines = 4, overflow = TextOverflow.Ellipsis) },
+                modifier = Modifier.clickable { jump(hit.sourcePdfPageIndex) }) { Text("第 ${i+1} 页") }
+        }
+    }
+}
