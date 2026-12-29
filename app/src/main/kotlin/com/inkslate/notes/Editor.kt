@@ -35,7 +35,8 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
     val full = model.immersive
     val index = model.index
     val total = model.pages.size
-    BackHandler { if (full) model.immersive=false else model.leave() }
+    fun leave() { lifecycle.finishInput(); model.leave() }
+    BackHandler { if (full) model.immersive=false else leave() }
     val toolbox = @Composable {
         if (!full) {
             if (pane != null) Toolbox(model,pane,rev,dock) { dock=it }
@@ -46,20 +47,20 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
     Column(Modifier.fillMaxSize()) {
         if (!full) {
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-                Action(Icons.AutoMirrored.Filled.ArrowBack,"返回书库") { model.leave() }
+                Action(Icons.AutoMirrored.Filled.ArrowBack,"返回书库") { leave() }
                 Text(doc.title,Modifier.weight(1f).padding(horizontal=4.dp),
                     style=MaterialTheme.typography.titleMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
                 Row(Modifier.weight(4f).horizontalScroll(rememberScrollState()),
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
-                    DocumentTools(model,doc,export)
-                    Action(Icons.Default.ChevronLeft,"上一页",enabled=index>0) { model.jump(index-1) }
+                    DocumentTools(model,doc,export,lifecycle::finishInput)
+                    Action(Icons.Default.ChevronLeft,"上一页",enabled=index>0) { lifecycle.finishInput(); model.jump(index-1) }
                     Text("${index+1} / $total",style=MaterialTheme.typography.labelLarge)
-                    Action(Icons.Default.ChevronRight,"下一页",enabled=index+1<total) { model.jump(index+1) }
-                    Action(Icons.AutoMirrored.Filled.NoteAdd,"加页") { model.addPage() }
+                    Action(Icons.Default.ChevronRight,"下一页",enabled=index+1<total) { lifecycle.finishInput(); model.jump(index+1) }
+                    Action(Icons.AutoMirrored.Filled.NoteAdd,"加页") { lifecycle.finishInput(); model.addPage() }
                     Action(Icons.Default.DeleteOutline,"删页",enabled=total>1) { removing=true }
                     Action(if (model.continuous) Icons.Default.SwapVert else Icons.Default.SwapHoriz,
                         if (model.continuous) "切换横向翻页" else "切换纵向连续滚动",
-                        caption=if (model.continuous) "纵滚" else "横翻") { model.toggleLayout() }
+                        caption=if (model.continuous) "纵滚" else "横翻") { lifecycle.finishInput(); model.toggleLayout() }
                     Box {
                         Action(Icons.Default.GridOn,"纸张模板",enabled=model.pages.getOrNull(index)?.sourcePdfPageIndex == null) { showTemplate=true }
                         DropdownMenu(showTemplate,{showTemplate=false}) {
@@ -81,8 +82,10 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
         Row(Modifier.fillMaxWidth().weight(1f)) {
             if (dock == Dock.LEFT) toolbox()
             Box(Modifier.weight(1f).fillMaxHeight()) {
-                AndroidView(factory={InkView(it).apply { bind(model,lifecycle) }},modifier=Modifier.fillMaxSize(),
-                    update={it.update(rev,dark)})
+                key(doc.id) {
+                    AndroidView(factory={InkView(it).apply { bind(model,lifecycle) }},modifier=Modifier.fillMaxSize(),
+                        update={it.update(rev,dark)})
+                }
                 if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
                     color=MaterialTheme.colorScheme.surface.copy(alpha=.82f)) {
                     Action(Icons.Default.FullscreenExit,"退出沉浸") { model.immersive=false }

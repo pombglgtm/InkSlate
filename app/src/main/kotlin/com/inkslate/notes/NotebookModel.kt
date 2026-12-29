@@ -74,6 +74,19 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private val sessions = mutableStateMapOf<String,DocumentPaneSession>()
     private val damaged = mutableStateListOf<String>()
     private var loader: Job? = null
+    private data class Jump(val row: PageEntity, val toggleLayout: Boolean)
+    private var requestedJump: Jump? = null
+    private var scroll: Job? = null
+    private var latestFocus = 0
+    private var editVersion = 0L
+    internal var completedJumps by mutableIntStateOf(0)
+        private set
+    internal var navigationError by mutableStateOf<String?>(null)
+        private set
+    fun clearNavigationError() {
+        if (message == navigationError) message = null
+        navigationError = null
+    }
     private var tools = PenBox(favorites = prefs.getStringSet("favorites",emptySet()).orEmpty().sorted().mapNotNull {
         runCatching {
             val parts = it.split('|')
@@ -216,6 +229,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
     fun leave() = action {
         if (!canNavigate()) return@action
+        scroll?.cancel()
         loader?.cancel()
         pdf?.close()
         pdf = null
@@ -275,23 +289,92 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         pages = pages.map { if (it.id == page.id) it.copy(template=template.name) else it }
         refresh()
     }
-    fun toggleLayout() { if (!busy) { continuous = !continuous; jump(index) } }
-    fun jump(i: Int) { if (!busy) select(i) }
-    private fun select(i: Int) {
-        if (i !in pages.indices) return
-        reset++
-        focus(i)
+    private fun navigationFailed(reason: String) {
+        navigationError = reason
+        message = reason
     }
 
-    // Keep the current page and two neighbours on either side. Read only after prior writes drain.
-    fun focus(i: Int) {
+    // A timeout stops only this observer. PageWriter retains the revision and owns the IO job.
+    private suspend fun savedForJump(): Boolean {
+        val result = withTimeoutOrNull(5000) {
+            // A pen can still finish on an adjacent visible sheet during continuous scrolling.
+            do {
+                val version = editVersion
+                if (!canNavigate()) return@withTimeoutOrNull false
+            } while (version != editVersion)
+            true
+        }
+        if (result != true) navigationFailed(if (result == null) "保存仍在后台进行，请稍后重试"
+            else "保存未完成，已留在当前页，请检查可用空间后重试")
+        return result == true
+    }
+
+    fun toggleLayout() = requestJump(pages.getOrNull(index), true)
+    fun jump(i: Int) = requestJump(pages.getOrNull(i), false)
+    internal fun jump(row: PageEntity) = requestJump(row, false)
+
+    private fun requestJump(row: PageEntity?, toggle: Boolean) {
+        if (row == null || row.documentId != book?.id) return navigationFailed("目标页已失效")
+        if (busy && requestedJump == null) return navigationFailed("正在处理其他操作，请稍后重试")
+        clearNavigationError()
+        requestedJump = Jump(row, toggle)
+        if (busy) return // One save barrier, latest destination wins.
+        val interruptedScroll = scroll?.isActive == true
+        scroll?.cancel()
+        busy = true
+        viewModelScope.launch {
+            try {
+                if (!savedForJump()) return@launch
+                val target = requestedJump ?: return@launch
+                val i = pages.indexOfFirst { it.id == target.row.id && it.documentId == target.row.documentId }
+                if (i < 0) return@launch navigationFailed("目标页已移除")
+                if (target.toggleLayout) continuous = !continuous
+                select(i)
+                completedJumps++
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) { navigationFailed("翻页失败，已保留当前内容，请重试") }
+            finally {
+                if (interruptedScroll && navigationError != null) restoreViewport()
+                requestedJump = null
+                busy = false
+            }
+        }
+    }
+
+    private fun select(i: Int) {
         if (i !in pages.indices) return
+        scroll?.cancel()
+        reset++
+        showPage(i)
+    }
+
+    private fun restoreViewport() {
+        reset++
+        refresh()
+    }
+
+    // Scrolling moves the viewport immediately, but never evicts dirty panes or publishes a
+    // page number before the save completes. An explicit jump supersedes any pending scroll.
+    internal fun focus(i: Int, viewportReset: Int) {
+        if (busy || viewportReset != reset || i !in pages.indices) return
+        latestFocus = i
+        if (scroll?.isActive == true) return
+        scroll = viewModelScope.launch {
+            val saved = savedForJump()
+            ensureActive()
+            if (viewportReset != reset || book == null) return@launch
+            if (!saved) restoreViewport()
+            else showPage(latestFocus)
+        }
+    }
+
+    private fun showPage(i: Int) {
+        loader?.cancel()
         index = i
         active?.tools = tools
-        loader?.cancel()
+        refresh()
         val window = listOf(i,i-1,i+1,i-2,i+2).mapNotNull { pages.getOrNull(it) }
         loader = viewModelScope.launch {
-            if (!canNavigate()) return@launch
             val keep = window.map { it.id }.toSet()
             sessions.keys.toList().filterNot(keep::contains).forEach(sessions::remove)
             for (page in window) {
@@ -303,6 +386,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
                         require(scene.width == page.width && scene.height == page.height)
                         read to DocumentPaneSession(page.documentId,scene) { updated ->
                             writer.dirty(page.documentId,updated)
+                            editVersion++
                         }
                     }
                     when (result.status) {
@@ -320,7 +404,6 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
                 refresh()
             }
         }
-        refresh()
     }
     fun setTools(requested: PenBox) {
         val next = requested.normalized()

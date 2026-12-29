@@ -10,9 +10,10 @@ internal class EditorLifecycle {
     fun detach(finish: () -> Unit) {
         if (finishActive === finish) finishActive = null
     }
+    fun finishInput() { finishActive?.invoke() }
     fun stop(flush: () -> Unit) {
         try {
-            finishActive?.invoke()
+            finishInput()
         } finally {
             flush()
         }

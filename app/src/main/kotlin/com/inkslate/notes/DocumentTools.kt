@@ -46,11 +46,20 @@ import kotlinx.coroutines.*
     }
 }
 
-@Composable internal fun DocumentTools(model: NotebookModel, doc: DocumentEntity, launch: (Output) -> Unit) {
+@Composable internal fun DocumentTools(model: NotebookModel, doc: DocumentEntity,
+    launch: (Output) -> Unit, finishInput: () -> Unit) {
     var panel by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
     var export by remember { mutableStateOf(false) }
-    Action(Icons.Default.GridView, "页面与目录", enabled = !model.busy) { panel = "pages" }
-    if (model.pdf != null) Action(Icons.Default.Search, "搜索原文", enabled = !model.busy) { panel = "search" }
+    Action(Icons.Default.GridView, "页面与目录", enabled = !model.busy) {
+        finishInput()
+        model.clearNavigationError()
+        panel = "pages"
+    }
+    if (model.pdf != null) Action(Icons.Default.Search, "搜索原文", enabled = !model.busy) {
+        finishInput()
+        model.clearNavigationError()
+        panel = "search"
+    }
     Box {
         Action(Icons.Default.FileUpload, "导出", enabled = !model.busy) { export = true }
         DropdownMenu(export, { export = false }) {
@@ -64,6 +73,9 @@ import kotlinx.coroutines.*
     }
     val current = panel ?: return
     val close = { panel = null }
+    // Keep the dialog open on save failure, even if a scroll had to roll back its viewport.
+    val openedAt = rememberSaveable(doc.id) { model.completedJumps }
+    LaunchedEffect(model.completedJumps) { if (openedAt != model.completedJumps) close() }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize().safeDrawingPadding()) {
             Spacer(Modifier.matchParentSize().clickable { close() })
@@ -75,6 +87,8 @@ import kotlinx.coroutines.*
                         Action(Icons.Default.Close, "关闭", click = close)
                     }
                     val pdf = model.pdf
+                    if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    model.navigationError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
                         FilterChip(current == "pages", { panel = "pages" }, { Text("页面 · ${model.pages.size}") })
                         if (pdf != null) {
@@ -83,7 +97,7 @@ import kotlinx.coroutines.*
                         }
                     }
                     if (current == "pages" || pdf == null) Pages(model, close)
-                    else PdfTools(model, pdf, current, close)
+                    else PdfTools(model, pdf, current)
                 }
             }
         }
@@ -106,7 +120,7 @@ import kotlinx.coroutines.*
                 catch (_: Exception) { failed = true }
                 catch (_: OutOfMemoryError) { failed = true }
             }
-            Card(onClick = { model.jump(i); close() },
+            Card(onClick = { model.jump(page) },
                 colors = CardDefaults.cardColors(containerColor = if (model.index == i)
                     MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer)) {
                 Box(Modifier.fillMaxWidth().height(152.dp).padding(8.dp), contentAlignment = Alignment.Center) {
@@ -117,7 +131,7 @@ import kotlinx.coroutines.*
                     val tag = page.sourcePdfPageIndex?.let { "PDF ${it+1}" } ?: "笔记"
                     Text("${i+1} · $tag", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
                     Box {
-                        Action(Icons.Default.MoreVert, "管理第 ${i+1} 页") { menu = true }
+                        Action(Icons.Default.MoreVert, "管理第 ${i+1} 页", enabled = !model.busy) { menu = true }
                         DropdownMenu(menu, { menu = false; insertion = null }) {
                             val at = insertion
                             if (at == null) {
@@ -151,12 +165,13 @@ private fun flatten(nodes: List<PdfOutlineNode>, depth: Int = 0): List<Pair<Int,
         }
     }
 
-@Composable private fun PdfTools(model: NotebookModel, pdf: PdfSession, panel: String, close: () -> Unit) {
-    val plan = remember(model.pages) { model.pages.plan() }
+@Composable private fun PdfTools(model: NotebookModel, pdf: PdfSession, panel: String) {
+    val rows = model.pages
+    val plan = remember(rows) { rows.plan() }
     var hint by remember(panel) { mutableStateOf("") }
     fun jump(source: Int?) {
         val i = source?.let(plan::logicalIndex)
-        if (i != null) { model.jump(i); close() }
+        if (i != null) model.jump(rows[i])
         else hint = if (source == null) "此书签没有页码" else "原 PDF 第 ${source+1} 页已移除"
     }
     if (hint.isNotEmpty()) Text(hint, color = MaterialTheme.colorScheme.error)

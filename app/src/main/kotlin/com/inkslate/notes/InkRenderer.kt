@@ -3,9 +3,12 @@ package com.inkslate.notes
 import android.graphics.*
 import android.util.LruCache
 import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer
+import androidx.graphics.surface.SurfaceControlCompat
 import com.inkslate.canvas.*
 import com.inkslate.pdf.*
 import androidx.core.graphics.withClip
+import java.util.concurrent.CancellationException
+import java.util.concurrent.Executor
 import kotlin.math.*
 
 internal data class Sheet(val pane: DocumentPaneSession?,val transform: ViewportTransform,
@@ -13,8 +16,24 @@ internal data class Sheet(val pane: DocumentPaneSession?,val transform: Viewport
     val pdf: PdfTiles? = null, val keys: List<PdfTileKey> = emptyList())
 internal data class Frame(val sheets: List<Sheet>,val dark: Boolean,val revision: Int)
 
-internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
+internal inline fun guardRender(failed: (Throwable) -> Unit, draw: () -> Unit) {
+    try { draw() }
+    catch (e: CancellationException) { throw e }
+    catch (e: Exception) { failed(e) }
+    catch (e: OutOfMemoryError) { failed(e) }
+    catch (e: StackOverflowError) { failed(e) }
+}
+
+internal class InkRenderer(
+    val presented: (Long) -> Unit = {},
+    private val failed: (String, Throwable) -> Unit = { _, _ -> }
+) : CanvasFrontBufferedRenderer.Callback<Segment> {
     @Volatile var frame = Frame(emptyList(),false,-1)
+    @Volatile var submission = 0L
+    // Both graphics callbacks run on AndroidX's renderer thread. A Surface redraw can also
+    // draw a scene, so latch the ticket at draw time, never from a later UI submission.
+    private val recorded = ArrayDeque<Long>()
+    private val direct = Executor { it.run() }
     val front = FrontGeometry()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private data class Shape(val path: Path,val fill: Boolean)
@@ -60,6 +79,8 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
         paint.isFilterBitmap = true
         for (key in sheet.keys) {
             val bitmap = pdf.peek(key) ?: continue
+            if (bitmap.isRecycled || bitmap.width != key.width || bitmap.height != key.height ||
+                key.fullWidth <= 0 || key.fullHeight <= 0) continue
             val dx = sheet.width / key.fullWidth
             val dy = sheet.height / key.fullHeight
             canvas.drawBitmap(bitmap, null, RectF(key.x * dx, key.y * dy,
@@ -84,26 +105,38 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
         canvas.drawRect(box.l,box.t,box.r,box.b,paint)
     }
 
-    private fun beginPage(canvas: Canvas,tr: ViewportTransform,width: Float,height: Float) {
-        canvas.save()
-        canvas.translate(tr.offset.x,tr.offset.y)
-        canvas.scale(tr.scale,tr.scale)
-        canvas.clipRect(0f,0f,width,height)
+    private inline fun page(canvas: Canvas, bufferWidth: Int, bufferHeight: Int,
+        tr: ViewportTransform, width: Float, height: Float, draw: () -> Unit) {
+        if (bufferWidth <= 0 || bufferHeight <= 0 || width !in 1f..100000f || height !in 1f..100000f) return
+        // Reject offscreen pages before passing large translations to Skia.
+        if (tr.offset.x >= bufferWidth || tr.offset.y >= bufferHeight ||
+            tr.offset.x + width * tr.scale <= 0f || tr.offset.y + height * tr.scale <= 0f) return
+        val depth = canvas.save()
+        try {
+            canvas.translate(tr.offset.x,tr.offset.y)
+            canvas.scale(tr.scale,tr.scale)
+            if (canvas.clipRect(0f,0f,width,height)) draw()
+        } finally {
+            canvas.restoreToCount(depth)
+        }
     }
 
     override fun onDrawFrontBufferedLayer(canvas: Canvas,bufferWidth: Int,bufferHeight: Int,param: Segment) {
-        val plan = front.plan(param) ?: return
-        beginPage(canvas,param.transform,param.width,param.height)
-        val box = plan.dirty
-        canvas.withClip(box.l,box.t,box.r,box.b) {
-            drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR)
-            when (val preview = param.preview) {
-                is Preview.Drag -> selection(this,checkNotNull(plan.selection),param.transform.scale)
-                is Preview.Trace -> for (part in plan.parts)
-                    drawInk(this,preview.style,shape(preview.style.pen,part),param.dark)
+        guardRender({ failed("front", it) }) {
+            val plan = front.plan(param) ?: return
+            page(canvas, bufferWidth, bufferHeight, param.transform, param.width, param.height) {
+                val box = plan.dirty
+                if (box.l >= box.r || box.t >= box.b) return
+                canvas.withClip(box.l,box.t,box.r,box.b) {
+                    drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR)
+                    when (val preview = param.preview) {
+                        is Preview.Drag -> selection(this,checkNotNull(plan.selection),param.transform.scale)
+                        is Preview.Trace -> for (part in plan.parts)
+                            drawInk(this,preview.style,shape(preview.style.pen,part),param.dark)
+                    }
+                }
             }
         }
-        canvas.restore()
     }
 
     private fun paper(canvas: Canvas,sheet: Sheet,visible: Bounds,dark: Boolean) {
@@ -134,26 +167,46 @@ internal class InkRenderer : CanvasFrontBufferedRenderer.Callback<Segment> {
     }
 
     override fun onDrawMultiBufferedLayer(canvas: Canvas,bufferWidth: Int,bufferHeight: Int,params: Collection<Segment>) {
-        front.dropFinished()
-        val snapshot = frame
+        guardRender({ failed("scene", it) }) {
+            recorded.addLast(submission)
+            front.dropFinished()
+            if (bufferWidth > 0 && bufferHeight > 0) drawScene(canvas, bufferWidth, bufferHeight, frame)
+        }
+    }
+
+    override fun onMultiBufferedLayerRenderComplete(
+        frontBufferedLayerSurfaceControl: SurfaceControlCompat,
+        multiBufferedLayerSurfaceControl: SurfaceControlCompat,
+        transaction: SurfaceControlCompat.Transaction
+    ) {
+        val id = recorded.removeFirstOrNull() ?: return
+        if (id == 0L) return
+        guardRender({ failed("transaction", it) }) {
+            transaction.addTransactionCommittedListener(direct, object : SurfaceControlCompat.TransactionCommittedListener {
+                override fun onTransactionCommitted() = presented(id)
+            })
+        }
+    }
+
+    private fun drawScene(canvas: Canvas, bufferWidth: Int, bufferHeight: Int, snapshot: Frame) {
         canvas.drawColor(if (snapshot.dark) 0xff10151b.toInt() else 0xffe4eaed.toInt())
         for (sheet in snapshot.sheets) {
             val tr = sheet.transform
-            val visible = Bounds.of(listOf(tr.world(Vec2(0f,0f)),tr.world(Vec2(bufferWidth.toFloat(),bufferHeight.toFloat()))))
-            beginPage(canvas,tr,sheet.width,sheet.height)
-            if (sheet.pdf != null) drawPdf(canvas,sheet,snapshot.dark)
-            else paper(canvas,sheet,visible,snapshot.dark)
-            if (sheet.pane == null) {
-                paint.textSize = 22f
-                paint.color = Color.GRAY
-                canvas.drawText(if (sheet.damaged) "此页损坏，已保护原件" else "正在读取…",32f,64f,paint)
-            } else {
-                val strokes = sheet.pane.visible(visible).filterIsInstance<StrokeElement>()
-                for (highlight in listOf(true,false)) for (s in strokes)
-                    if ((s.brushType == BrushType.HIGHLIGHTER) == highlight) stroke(canvas,s,snapshot.dark && sheet.pdf == null)
-                sheet.selected?.let { selection(canvas,it,tr.scale) }
+            page(canvas, bufferWidth, bufferHeight, tr, sheet.width, sheet.height) {
+                val visible = Bounds.of(listOf(tr.world(Vec2(0f,0f)),tr.world(Vec2(bufferWidth.toFloat(),bufferHeight.toFloat()))))
+                if (sheet.pdf != null) drawPdf(canvas,sheet,snapshot.dark)
+                else paper(canvas,sheet,visible,snapshot.dark)
+                if (sheet.pane == null) {
+                    paint.textSize = 22f
+                    paint.color = Color.GRAY
+                    canvas.drawText(if (sheet.damaged) "此页损坏，已保护原件" else "正在读取…",32f,64f,paint)
+                } else {
+                    val strokes = sheet.pane.visible(visible).filterIsInstance<StrokeElement>()
+                    for (highlight in listOf(true,false)) for (s in strokes)
+                        if ((s.brushType == BrushType.HIGHLIGHTER) == highlight) stroke(canvas,s,snapshot.dark && sheet.pdf == null)
+                    sheet.selected?.let { selection(canvas,it,tr.scale) }
+                }
             }
-            canvas.restore()
         }
     }
 }

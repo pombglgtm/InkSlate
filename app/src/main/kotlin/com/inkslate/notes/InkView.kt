@@ -6,16 +6,22 @@ import android.graphics.Paint
 import android.os.SystemClock
 import android.view.*
 import android.view.MotionEvent.*
+import android.widget.Button
 import android.widget.FrameLayout
-import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer
+import androidx.core.view.isVisible
 import androidx.input.motionprediction.MotionEventPredictor
 import com.inkslate.canvas.*
 import com.inkslate.pdf.*
-import kotlinx.coroutines.*
+import kotlinx.coroutines.Dispatchers
 import kotlin.math.*
 
 /** UI thread owns the gesture. The graphics callback receives immutable segment copies. */
-class InkView(context: Context) : FrameLayout(context) {
+internal class InkView(context: Context,
+    private val surface: SurfaceView,
+    createBuffers: (SurfaceView, InkRenderer) -> InkBuffers
+) : FrameLayout(context) {
+    constructor(context: Context) : this(context, SurfaceView(context), ::HardwareInkBuffers)
+
     private lateinit var model: NotebookModel
     private lateinit var lifecycle: EditorLifecycle
     private val finishInput = { finishForStop() }
@@ -27,45 +33,25 @@ class InkView(context: Context) : FrameLayout(context) {
 
     private var pageSource: Any? = null
     private var strip: PageStrip? = null
-    private var tileJob: Job? = null
-    private var requested: Pair<PdfTiles, List<PdfTileKey>>? = null
-
-    private fun cancelTiles() {
-        requested = null
-        tileJob?.cancel()
-        tileJob = null
-    }
+    private var requests: TileRequests<PdfTiles>? = null
 
     private fun requestTiles(pdf: PdfTiles?, sheets: List<Sheet>) {
-        if (!surfaceReady || pdf == null) return cancelTiles()
-        val request = pdf to sheets.flatMap { it.keys }
-        if (request == requested) return
-        cancelTiles()
-        requested = request
-        if (request.second.isEmpty()) return
-        tileJob = CoroutineScope(Dispatchers.Main.immediate).launch {
-            fun isCurrent() = requested === request && surfaceReady && model.pdf?.tiles === pdf
-            try {
-                pdf.load(request.second) {
-                    post {
-                        if (isCurrent()) {
-                            frames.invalidate()
-                            if (gesture == null && !framePending) {
-                                framePending = true
-                                postOnAnimation(submitFrame)
-                            }
-                        }
-                    }
-                }
-            } catch (e: CancellationException) { throw e }
-              catch (_: Exception) { if (isCurrent()) model.message = "PDF 页面渲染失败，请重新打开" }
-              catch (_: OutOfMemoryError) { if (isCurrent()) model.message = "内存不足，请降低缩放倍率" }
-        }
+        val tiles = requests ?: return
+        if (!surfaceReady || pdf == null) return tiles.clear()
+        tiles.submit(pdf, sheets.flatMap { it.keys })
     }
 
-    private val surface = SurfaceView(context)
-    private var painter = InkRenderer()
-    private var renderer: CanvasFrontBufferedRenderer<Segment>? = null
+    private val retry = Button(context).apply {
+        visibility = GONE
+        text = "画布暂时不可用，点此重试"
+        setOnClickListener { startSurface(retryRequested = true) }
+    }
+    private val display = InkDisplay(this, { createBuffers(surface, it) }) { paused ->
+        if (paused) {
+            finishForStop()
+            retry.isVisible = true
+        } else model.message = "画布绘制中断，正在恢复"
+    }
     private var predictor: MotionEventPredictor? = null
     private val density = resources.displayMetrics.density
     private val guard = PalmGuard(density)
@@ -74,28 +60,31 @@ class InkView(context: Context) : FrameLayout(context) {
     private var tr = ViewportTransform()
     private var anchor = 0
     private var reset = -1
-    private val frames = FrameInvalidation()
-    private var framePending = false
     private var surfaceReady = false
-    private val submitFrame = Runnable {
-        framePending = false
-        if (gesture == null) submitScene() else frames.invalidate()
+    private fun startSurface(retryRequested: Boolean = false) {
+        if (!surfaceReady || !isAttachedToWindow) return
+        if (!retryRequested && retry.isVisible) return
+        retry.isVisible = false
+        // The AndroidX constructor may immediately draw on a valid Surface.
+        syncViewport()
+        display.start()
     }
     private val surfaceEvents = object : SurfaceHolder.Callback {
-        override fun surfaceCreated(holder: SurfaceHolder) { frames.invalidate() }
+        override fun surfaceCreated(holder: SurfaceHolder) { display.invalidate() }
         override fun surfaceChanged(holder: SurfaceHolder,format: Int,width: Int,height: Int) {
-            surfaceReady = width > 0 && height > 0
-            // AndroidX already owns the buffer recreation. Publish a new scene for that surface.
+            surfaceReady = width > 0 && height > 0 && holder.surface.isValid
             finishForStop()
-            redraw()
+            if (surfaceReady) startSurface() else stopSurface()
         }
-        override fun surfaceDestroyed(holder: SurfaceHolder) {
-            surfaceReady = false
-            cancelTiles()
-            finishForStop()
-            renderer?.cancel()
-            frames.invalidate()
-        }
+        override fun surfaceDestroyed(holder: SurfaceHolder) = stopSurface()
+    }
+
+    private fun stopSurface() {
+        surfaceReady = false
+        retry.isVisible = false
+        requests?.clear()
+        display.stop()
+        finishForStop()
     }
     private var hover: Vec2? = null
     private var ring = false
@@ -112,7 +101,6 @@ class InkView(context: Context) : FrameLayout(context) {
     private var drawSheet: Sheet? = null
     private var gesture: InkGesture? = null
     private val taps = TapSequence(slop)
-    private var gestureId = 0L
     private var lastCenter: Vec2? = null
     private var distance = 0f
     private var panX = 0f
@@ -121,40 +109,42 @@ class InkView(context: Context) : FrameLayout(context) {
     init {
         addView(surface,LayoutParams(-1,-1))
         addView(cursor,LayoutParams(-1,-1))
+        addView(retry, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         isClickable = true
     }
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         lifecycle.attach(finishInput)
-        // A released renderer can finish on its old thread. Do not reuse its Paint or path cache.
-        painter = InkRenderer()
-        renderer = CanvasFrontBufferedRenderer(surface,painter)
+        fun current(pdf: PdfTiles) = surfaceReady && model.pdf?.tiles === pdf && reset == model.reset
+        requests = TileRequests(Dispatchers.Main.immediate, PdfTiles::load,
+            invalidate = { if (current(it)) display.invalidate() },
+            failed = { pdf, e ->
+                if (current(pdf)) model.message = if (e is OutOfMemoryError) "内存不足，请降低缩放倍率"
+                    else "PDF 局部渲染失败，请调整缩放后重试"
+            })
         surfaceReady = surface.holder.surface.isValid
         surface.holder.addCallback(surfaceEvents)
-        if (width > 0 && model.pages.isNotEmpty()) {
-            if (reset != model.reset) fit()
-            redraw()
-        }
+        if (surfaceReady) startSurface()
     }
 
     override fun onDetachedFromWindow() {
-        finishForStop()
+        stopSurface()
+        requests?.close()
+        requests = null
         lifecycle.detach(finishInput)
-        cancelTiles()
-        surfaceReady = false
         surface.holder.removeCallback(surfaceEvents)
-        removeCallbacks(submitFrame)
-        framePending = false
-        renderer?.release(true)
-        renderer = null
-        frames.invalidate()
         super.onDetachedFromWindow()
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (!::model.isInitialized) return
-        if (!hasWindowFocus) finishForStop() else if (frames.pendingRedraw) redraw()
+        if (!hasWindowFocus) finishForStop() else syncViewport()
+    }
+
+    private fun syncViewport() {
+        if (width <= 0 || height <= 0 || model.pages.isEmpty()) return
+        if (reset != model.reset) update(model.revision, model.dark) else redraw()
     }
 
     override fun onSizeChanged(w: Int,h: Int,oldw: Int,oldh: Int) {
@@ -176,8 +166,8 @@ class InkView(context: Context) : FrameLayout(context) {
             redraw()
             return
         }
-        if (frames.request(revision,dark,gesture != null)) redraw()
-        else if (gesture?.validFor(model.active) == false) {
+        if (display.needsScene(revision, dark)) redraw()
+        else if (gesture?.validFor(model.sessionAt(anchor)) == false) {
             guard.cancel(SystemClock.uptimeMillis())
             abort()
         }
@@ -204,7 +194,7 @@ class InkView(context: Context) : FrameLayout(context) {
     }
 
     private fun redraw(commit: Boolean = false,hideSelection: Boolean = false) {
-        if (width <= 0 || anchor !in model.pages.indices) return
+        if (width <= 0 || height <= 0 || anchor !in model.pages.indices || reset != model.reset) return
         val layout = layoutForBook()
         val sheets = mutableListOf<Sheet>()
         val radius = if (model.continuous) 2 else 0
@@ -228,30 +218,11 @@ class InkView(context: Context) : FrameLayout(context) {
             sheets.add(Sheet(pane,local,page.width,page.height,PageTemplate.valueOf(page.template),
                 if (hideSelection && i == anchor) null else pane?.selectionBounds(),model.isDamaged(i),pdf,keys))
         }
-        painter.frame = Frame(sheets,model.dark,model.revision)
+        display.update(Frame(sheets,model.dark,model.revision), commit)
         requestTiles(tiles,sheets)
-        frames.invalidate()
-        if (commit) {
-            removeCallbacks(submitFrame)
-            framePending = false
-            submitScene(commit=true)
-        } else if (!framePending && isAttachedToWindow) {
-            framePending = true
-            postOnAnimation(submitFrame)
-        }
-    }
-
-    private fun submitScene(commit: Boolean = false) {
-        val target = renderer ?: return
-        if (!surfaceReady || !surface.holder.surface.isValid) return
-        val snapshot = painter.frame
-        // Do not add a pen commit for every pan frame. A direct scene request has no active ink.
-        if (commit) target.commit() else target.renderMultiBufferedLayer(emptyList())
-        frames.submitted(snapshot.revision,snapshot.dark)
     }
 
     private fun clearInput() {
-        painter.front.end()
         gesture = null
         drawSheet = null
         predictor = null
@@ -261,28 +232,33 @@ class InkView(context: Context) : FrameLayout(context) {
         gesture?.let {
             it.cancel()
             clearInput()
-            renderer?.cancel()
+            display.end(cancel = true)
         }
         // Async page loads or dark-mode changes may have arrived during a stroke.
         if (restore && ::model.isInitialized && reset == model.reset &&
-            frames.request(model.revision,model.dark,false)) redraw()
+            display.needsScene(model.revision, model.dark)) redraw()
     }
 
     private fun finish(inkOnly: Boolean) {
         val current = gesture ?: return
-        if (model.busy || reset != model.reset || !current.validFor(model.active) || !current.finish(inkOnly)) {
+        if (model.busy || reset != model.reset || !current.validFor(model.sessionAt(anchor)) || !current.finish(inkOnly)) {
             abort()
             return
         }
         // DocumentPaneSession invokes dirty synchronously, before the stop barrier can run.
         clearInput()
+        display.end(cancel = false)
         model.refresh()
         redraw(commit=true)
     }
 
     private fun finishForStop() {
         guard.cancel(SystemClock.uptimeMillis(),windowLost=true)
+        taps.reset(SystemClock.uptimeMillis())
         lastCenter = null
+        distance = 0f
+        panX = 0f
+        pinched = false
         hover = null
         cursor.invalidate()
         finish(inkOnly=true)
@@ -320,9 +296,9 @@ class InkView(context: Context) : FrameLayout(context) {
             if (h < 0) e.eventTime else e.getHistoricalEventTime(h))
     }
     private fun start(e: MotionEvent,i: Int) {
-        if (model.busy || !surfaceReady) return
+        if (model.busy || !surfaceReady || !display.ready) return
         val screen = Vec2(e.getX(i),e.getY(i))
-        val sheet = painter.frame.sheets.firstOrNull {
+        val sheet = display.frame.sheets.firstOrNull {
             it.pane != null && it.transform.world(screen) in Bounds(0f,0f,it.width,it.height)
         } ?: return
         val pane = sheet.pane ?: return
@@ -331,30 +307,31 @@ class InkView(context: Context) : FrameLayout(context) {
         if (target != anchor) {
             anchor = target
             tr = sheet.transform
-            model.focus(target)
+            model.focus(target, reset)
         }
         val tool = if (erasing(e,i)) Tool.ERASER else pane.tools.tool
         val input = InkGesture(pane,tool,sheet.transform.world(screen),density,sheet.transform.scale)
         if (input.dragSelection) {
             // The moving front rectangle replaces the scene rectangle until UP or cancel.
             redraw(commit=true,hideSelection=true)
-            frames.invalidate()
-        } else if (framePending) {
-            removeCallbacks(submitFrame)
-            submitFrame.run()
+            display.invalidate()
         }
         drawSheet = sheet
         gesture = input
-        painter.front.begin(++gestureId)
-        if (tool == Tool.INK && e.pointerCount == 1 && e.actionMasked == ACTION_DOWN)
-            predictor = MotionEventPredictor.newInstance(surface)
+        display.begin()
+        if (tool == Tool.INK && e.pointerCount == 1 && e.actionMasked == ACTION_DOWN) {
+            // Prediction is optional when a display is changing or not yet associated.
+            predictor = try { MotionEventPredictor.newInstance(surface) }
+            catch (_: UnsupportedOperationException) { null }
+            catch (_: IllegalStateException) { null }
+        }
         sample(e,i,false)
     }
 
     private fun sample(e: MotionEvent,i: Int,end: Boolean) {
         val sheet = drawSheet ?: return
         val input = gesture ?: return
-        if (!input.validFor(model.active)) {
+        if (!input.validFor(model.sessionAt(anchor))) {
             guard.cancel(e.eventTime)
             abort()
             return
@@ -383,8 +360,8 @@ class InkView(context: Context) : FrameLayout(context) {
             } catch (_: IllegalArgumentException) { predictor = null; null }
               catch (_: IllegalStateException) { predictor = null; null }
         }
-        renderer?.renderFrontBufferedLayer(Segment(gestureId,sheet.transform,sheet.width,sheet.height,
-            input.preview(forecast),painter.frame.dark && sheet.pdf == null))
+        display.front(Segment(display.gestureId,sheet.transform,sheet.width,sheet.height,
+            input.preview(forecast),display.frame.dark && sheet.pdf == null))
     }
 
     private fun navigate(e: MotionEvent,indices: List<Int>,apply: Boolean) {
@@ -402,7 +379,7 @@ class InkView(context: Context) : FrameLayout(context) {
             panX += delta.x
             if (page != anchor) {
                 anchor = page
-                model.focus(page)
+                model.focus(page, reset)
             }
             redraw()
         }
@@ -415,6 +392,7 @@ class InkView(context: Context) : FrameLayout(context) {
         val action = e.actionMasked
         val i = e.actionIndex
         if (action == ACTION_DOWN) {
+            if (::model.isInitialized && reset != model.reset) syncViewport()
             abort()
             if (guard.penId != null) guard.cancel(e.eventTime)
             parent?.requestDisallowInterceptTouchEvent(true)
