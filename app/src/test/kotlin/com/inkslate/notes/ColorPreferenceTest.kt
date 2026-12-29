@@ -20,6 +20,59 @@ class ColorPreferenceTest {
     private val prefs get() = RuntimeEnvironment.getApplication()
         .getSharedPreferences("pens", Context.MODE_PRIVATE)
 
+    @Test
+    @Config(qualifiers = "w840dp-h1100dp")
+    fun editorBrushesAndLassoShareTheCustomSwatchWithoutChangingTheBrushOrWidth() {
+        val app = RuntimeEnvironment.getApplication() as InkApplication
+        val store = ViewModelStore()
+        try {
+            val model = ViewModelProvider(store, ViewModelProvider.AndroidViewModelFactory(app))[NotebookModel::class.java]
+            model.create("Palette", PaperSize.A4, 840f, 1188f, PageTemplate.BLANK)
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            while (model.busy || model.active == null) {
+                shadowOf(Looper.getMainLooper()).idle()
+                if (System.nanoTime() > end) fail("Timed out creating a notebook")
+                Thread.yield()
+            }
+            val ink = requireNotNull(parseRgb("#1B73AD"))
+            val pane = requireNotNull(model.active)
+            val life = EditorLifecycle()
+            assertEquals(SwatchResult.ADDED, model.palette.add(ink))
+            ComposePanel { Editor(model, requireNotNull(model.book), life) {} }.use { editor ->
+                val brushes = listOf("压感钢笔" to BrushType.FOUNTAIN_PEN, "圆珠笔" to BrushType.BALLPOINT,
+                    "荧光笔" to BrushType.HIGHLIGHTER)
+                for ((label, brush) in brushes) {
+                    editor.click(label)
+                    val preset = pane.tools.preset
+                    assertEquals(brush, preset.brush)
+                    editor.click("颜色与粗细")
+                    editor.click("自定义 #1B73AD")
+                    assertEquals(preset.copy(color = ink), pane.tools.preset)
+                    editor.click("颜色与粗细")
+                    editor.click("海蓝 #225DD4")
+                }
+                val input = InkGesture(pane, Tool.INK, Vec2(50f, 80f), 1f, 1f)
+                input.append(StrokePoint(50f, 80f, 1f, 0f, 0f, 10))
+                input.append(StrokePoint(140f, 90f, 1f, 0f, 0f, 20))
+                assertTrue(input.finish())
+                val before = pane.scene.elements.single() as StrokeElement
+                assertEquals(0xff225dd4.toInt(), before.colorArgb)
+                editor.click("自由套索")
+                model.edit { lasso(Bounds(10f, 20f, 200f, 140f).corners) }
+                editor.idle()
+                editor.click("选区改色")
+                editor.click("自定义 #1B73AD")
+                assertEquals(before.copy(colorArgb = ink), pane.scene.elements.single())
+                assertEquals(Tool.LASSO, pane.tools.tool)
+                editor.click("撤销")
+                assertEquals(before, pane.scene.elements.single())
+            }
+        } finally {
+            store.clear()
+            app.library.close()
+        }
+    }
+
     @Test fun addSelectRemoveAndReloadDoNotEvictFavoritesOrOtherColors() {
         val favorite = "BALLPOINT|-16100284|3.5"
         prefs.edit().putStringSet("favorites", setOf(favorite)).apply()

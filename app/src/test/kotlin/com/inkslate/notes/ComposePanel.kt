@@ -32,7 +32,7 @@ internal class ComposePanel(content: @Composable () -> Unit) : AutoCloseable {
         idle()
     }
 
-    private fun idle() {
+    fun idle() {
         // Robolectric resets the looper between activities. Drive this screen's frame clock
         // locally so a previous test's Choreographer cannot retain a pending update.
         repeat(8) {
@@ -50,6 +50,9 @@ internal class ComposePanel(content: @Composable () -> Unit) : AutoCloseable {
         val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }
         val root = (dialog?.window ?: screen.get().window).decorView as ViewGroup
         val host = root.descendants.filterIsInstance<ViewRootForTest>().first()
+        // A newly selected LazyColumn tab creates its visible items during measurement.
+        host.measureAndLayoutForTest()
+        host.updateSemanticsForTest()
         val configs = nodes(host.semanticsOwner.rootSemanticsNode).map { it.config }
         return configs.firstOrNull(test) ?: error("No matching control in " +
             (dialog?.javaClass?.simpleName ?: "activity") + " among " + configs.map {

@@ -11,6 +11,8 @@ import com.inkslate.storage.*
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
@@ -47,6 +49,9 @@ class NotebookNavigationTest {
         folder.mkdirs()
         PDDocument().use { pdf ->
             repeat(rows.size) { pdf.addPage(PDPage(PDRectangle(600f, 800f))) }
+            pdf.documentCatalog.documentOutline = PDDocumentOutline().apply {
+                addLast(PDOutlineItem().apply { title = "Chapter 3"; setDestination(pdf.getPage(2)) })
+            }
             pdf.save(File(folder, "source.pdf"))
         }
         runBlocking(Dispatchers.IO) { app.library.dao().importPdf(doc, rows) }
@@ -96,6 +101,52 @@ class NotebookNavigationTest {
         model.jump(5)
         await { model.active?.pageId == "p5" }
         assertEquals(5, model.index)
+    }
+
+    @Test
+    @Config(qualifiers = "w840dp-h1100dp")
+    fun pageDialogStaysOnWriteFailureThenThumbnailBookmarkAndToolbarPublishTheRightPage() {
+        model.insertPage(1, PageTemplate.DOTTED, 0)
+        await { !model.busy && model.active != null && model.pdf?.outline != null }
+        assertEquals(1, model.index)
+        assertEquals(2, model.pdf!!.outline!!.single().sourcePdfPageIndex)
+        val life = EditorLifecycle()
+        ComposePanel { Editor(model, doc, life) {} }.use { editor ->
+            editor.label("2 / 9")
+            val draft = requireNotNull(model.active)
+            val obstruction = File(folder, "pages/${draft.pageId}.bin.tmp")
+            assertTrue(obstruction.mkdirs())
+            write()
+            editor.click("页面与目录")
+            editor.click("1 · PDF 1")
+            await { !model.busy && model.navigationError != null }
+            editor.idle()
+            editor.label(requireNotNull(model.navigationError))
+            assertEquals(0, model.completedJumps)
+            assertEquals(1, model.index)
+            assertSame(draft, model.active)
+            assertTrue(obstruction.delete())
+
+            fun expect(source: Int, logical: Int) {
+                await { !model.busy && model.active?.pageId == rows[source].id }
+                editor.idle()
+                editor.label("${logical + 1} / 9")
+                assertEquals(logical, model.index)
+                assertNotNull(model.active?.viewportSize)
+            }
+            // Retry on the original, still-open dialog. The inserted draft shifts source page 3.
+            editor.click("1 · PDF 1")
+            expect(0, 0)
+            assertEquals(draft.scene, runBlocking(Dispatchers.IO) { app.store.read(doc.id, draft.pageId).scene })
+            editor.click("页面与目录")
+            editor.click("PDF 目录")
+            editor.label("第 4 页")
+            editor.click("Chapter 3")
+            expect(2, 3)
+            editor.click("下一页")
+            expect(3, 4)
+            assertEquals(3, model.completedJumps)
+        }
     }
 
     @Test fun latestOutlineTargetWinsAgainstPendingScrollAndStaleFocusAfterReset() {
