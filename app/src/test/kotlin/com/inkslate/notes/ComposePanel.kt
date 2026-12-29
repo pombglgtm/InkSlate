@@ -1,16 +1,20 @@
 package com.inkslate.notes
 
 import android.os.Looper
+import android.os.SystemClock
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
 import androidx.core.view.descendants
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.*
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowDialog
@@ -18,27 +22,39 @@ import org.robolectric.shadows.ShadowDialog
 /** Invoke the same Compose accessibility actions as a user, without a device or screenshot. */
 internal class ComposePanel(content: @Composable () -> Unit) : AutoCloseable {
     private val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+    private val frames = BroadcastFrameClock()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + frames)
+    private val recomposer = Recomposer(scope.coroutineContext)
 
     init {
-        screen.get().setContent { MaterialTheme { content() } }
+        scope.launch { recomposer.runRecomposeAndApplyChanges() }
+        screen.get().setContent(parent = recomposer) { MaterialTheme { content() } }
         idle()
     }
 
     private fun idle() {
-        // Robolectric resets the looper between activities. Deliver real Compose snapshot
-        // writes explicitly before advancing the paused frame clock.
-        Snapshot.sendApplyNotifications()
-        shadowOf(Looper.getMainLooper()).idleFor(120, TimeUnit.MILLISECONDS)
+        // Robolectric resets the looper between activities. Drive this screen's frame clock
+        // locally so a previous test's Choreographer cannot retain a pending update.
+        repeat(8) {
+            Snapshot.sendApplyNotifications()
+            shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
+            frames.sendFrame(SystemClock.uptimeMillis() * 1_000_000)
+        }
     }
 
     private fun nodes(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::nodes)
+
+    fun inkView() = (screen.get().window.decorView as ViewGroup).descendants.filterIsInstance<InkView>().single()
 
     fun find(test: (SemanticsConfiguration) -> Boolean): SemanticsConfiguration {
         val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }
         val root = (dialog?.window ?: screen.get().window).decorView as ViewGroup
         val host = root.descendants.filterIsInstance<ViewRootForTest>().first()
         val configs = nodes(host.semanticsOwner.rootSemanticsNode).map { it.config }
-        return configs.firstOrNull(test) ?: error("No matching control among ${configs.size} nodes")
+        return configs.firstOrNull(test) ?: error("No matching control in " +
+            (dialog?.javaClass?.simpleName ?: "activity") + " among " + configs.map {
+                it.getOrNull(SemanticsProperties.Text) ?: it.getOrNull(SemanticsProperties.ContentDescription)
+            })
     }
 
     fun label(text: String) = find { config ->
@@ -57,7 +73,12 @@ internal class ComposePanel(content: @Composable () -> Unit) : AutoCloseable {
     }
 
     override fun close() {
-        screen.pause().stop().destroy()
-        idle()
+        try {
+            screen.pause().stop().destroy()
+            idle()
+        } finally {
+            recomposer.cancel()
+            scope.cancel()
+        }
     }
 }

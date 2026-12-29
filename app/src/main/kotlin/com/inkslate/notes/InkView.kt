@@ -29,6 +29,7 @@ internal class InkView(context: Context,
     internal fun bind(notebook: NotebookModel,owner: EditorLifecycle) {
         model = notebook
         lifecycle = owner
+        showHover = model.settings.showHover
     }
 
     private var pageSource: Any? = null
@@ -72,7 +73,7 @@ internal class InkView(context: Context,
     private val surfaceEvents = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) { display.invalidate() }
         override fun surfaceChanged(holder: SurfaceHolder,format: Int,width: Int,height: Int) {
-            surfaceReady = width > 0 && height > 0 && holder.surface.isValid
+            surfaceReady = width > 0 && height > 0 && holder.surface?.isValid == true
             finishForStop()
             if (surfaceReady) startSurface() else stopSurface()
         }
@@ -86,6 +87,7 @@ internal class InkView(context: Context,
         display.stop()
         finishForStop()
     }
+    private var showHover = false
     private var hover: Vec2? = null
     private var ring = false
     private val cursor = object : View(context) {
@@ -97,6 +99,11 @@ internal class InkView(context: Context,
         override fun onDraw(canvas: Canvas) {
             hover?.let { canvas.drawCircle(it.x,it.y,(if (ring) 13f else 3f)*density,pen) }
         }
+    }
+    private fun clearHover() {
+        if (hover == null) return
+        hover = null
+        cursor.invalidate()
     }
     private var drawSheet: Sheet? = null
     private var gesture: InkGesture? = null
@@ -122,7 +129,7 @@ internal class InkView(context: Context,
                 if (current(pdf)) model.message = if (e is OutOfMemoryError) "内存不足，请降低缩放倍率"
                     else "PDF 局部渲染失败，请调整缩放后重试"
             })
-        surfaceReady = surface.holder.surface.isValid
+        surfaceReady = surface.holder.surface?.isValid == true
         surface.holder.addCallback(surfaceEvents)
         if (surfaceReady) startSurface()
     }
@@ -157,7 +164,9 @@ internal class InkView(context: Context,
         redraw()
     }
 
-    fun update(revision: Int,dark: Boolean) {
+    fun update(revision: Int, dark: Boolean, hoverEnabled: Boolean = model.settings.showHover) {
+        showHover = hoverEnabled
+        if (!showHover) clearHover()
         if (width == 0 || height == 0 || model.pages.isEmpty()) return
         if (reset != model.reset) {
             guard.cancel(SystemClock.uptimeMillis())
@@ -259,8 +268,7 @@ internal class InkView(context: Context,
         distance = 0f
         panX = 0f
         pinched = false
-        hover = null
-        cursor.invalidate()
+        clearHover()
         finish(inkOnly=true)
     }
 
@@ -271,14 +279,17 @@ internal class InkView(context: Context,
     override fun onHoverEvent(event: MotionEvent): Boolean {
         if (!isPen(event,0)) return super.onHoverEvent(event)
         val active = event.actionMasked != ACTION_HOVER_EXIT
+        // Always update palm rejection and its cooldown, even with the overlay hidden.
         guard.hover(active,event.eventTime)
         if (guard.penId == null) {
             abort()
             lastCenter = null
         }
-        hover = if (active) Vec2(event.x,event.y) else null
-        ring = erasing(event,0)
-        cursor.invalidate()
+        if (showHover && active && guard.penId == null && event.x.isFinite() && event.y.isFinite()) {
+            hover = Vec2(event.x, event.y)
+            ring = erasing(event,0)
+            cursor.invalidate()
+        } else clearHover()
         return true
     }
 
@@ -391,6 +402,8 @@ internal class InkView(context: Context,
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val action = e.actionMasked
         val i = e.actionIndex
+        val down = action == ACTION_DOWN || action == ACTION_POINTER_DOWN
+        if (down && isPen(e, i)) clearHover()
         if (action == ACTION_DOWN) {
             if (::model.isInitialized && reset != model.reset) syncViewport()
             abort()
@@ -408,15 +421,12 @@ internal class InkView(context: Context,
             return true
         }
 
-        val down = action == ACTION_DOWN || action == ACTION_POINTER_DOWN
         val up = action == ACTION_UP || action == ACTION_POINTER_UP
         val cancelled = e.flags and FLAG_CANCELED != 0
         if (down && !cancelled && isPen(e,i)) {
             // A new pen may take over a suppressed palm stream or a provisional finger stroke.
             abort()
             guard.penDown(e.getPointerId(i),e.eventTime)
-            hover = null
-            cursor.invalidate()
             start(e,i)
             return true
         }

@@ -72,6 +72,7 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
                         }
                     }
                     Action(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") { model.dark = !dark }
+                    SettingsAction(model.settings)
                     Action(Icons.Default.Fullscreen,"全屏沉浸") { model.immersive=true }
                 }
             }
@@ -83,7 +84,7 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 key(doc.id) {
                     AndroidView(factory={InkView(it).apply { bind(model,lifecycle) }},modifier=Modifier.fillMaxSize(),
-                        update={it.update(rev,dark)})
+                        update={it.update(rev, dark, model.settings.showHover)})
                 }
                 if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
                     color=MaterialTheme.colorScheme.surface.copy(alpha=.82f)) {

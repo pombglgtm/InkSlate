@@ -1,10 +1,13 @@
 package com.inkslate.notes
 
 import android.app.Activity
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.os.Looper
 import android.view.*
 import android.view.MotionEvent.*
+import androidx.core.view.children
 import java.util.concurrent.TimeUnit
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
@@ -69,25 +72,8 @@ internal class InkViewHarness(model: NotebookModel) : AutoCloseable {
         advance()
     }
 
-    fun event(time: Long, action: Int, pen: Boolean, vararg xy: Pair<Float, Float>) {
-        val props = Array(xy.size) { i -> PointerProperties().apply {
-            id = i
-            toolType = if (pen) TOOL_TYPE_STYLUS else TOOL_TYPE_FINGER
-        } }
-        val coords = Array(xy.size) { i -> PointerCoords().apply {
-            x = xy[i].first
-            y = xy[i].second
-            pressure = .55f
-            touchMajor = 24f
-        } }
-        val event = MotionEvent.obtain(time / 100 * 100, time, action, xy.size, props, coords,
-            0, 0, 1f, 1f, 1, 0, if (pen) InputDevice.SOURCE_STYLUS else InputDevice.SOURCE_TOUCHSCREEN, 0)
-        try {
-            if (action == ACTION_HOVER_ENTER || action == ACTION_HOVER_MOVE || action == ACTION_HOVER_EXIT)
-                view.onHoverEvent(event)
-            else view.onTouchEvent(event)
-        } finally { event.recycle() }
-    }
+    fun event(time: Long, action: Int, pen: Boolean, vararg xy: Pair<Float, Float>) =
+        view.sendPointer(time, action, pen, *xy)
 
     fun stroke(at: Long) {
         event(at, ACTION_DOWN, true, 135f to 155f)
@@ -112,4 +98,38 @@ internal class InkViewHarness(model: NotebookModel) : AutoCloseable {
         target.release()
         texture.release()
     }
+}
+
+internal fun InkView.sendPointer(time: Long, action: Int, pen: Boolean, vararg xy: Pair<Float, Float>) {
+    val props = Array(xy.size) { i -> PointerProperties().apply {
+        id = i
+        toolType = if (pen) TOOL_TYPE_STYLUS else TOOL_TYPE_FINGER
+    } }
+    val coords = Array(xy.size) { i -> PointerCoords().apply {
+        x = xy[i].first
+        y = xy[i].second
+        pressure = .55f
+        touchMajor = 24f
+    } }
+    val event = MotionEvent.obtain(time / 100 * 100, time, action, xy.size, props, coords,
+        0, 0, 1f, 1f, 1, 0, if (pen) InputDevice.SOURCE_STYLUS else InputDevice.SOURCE_TOUCHSCREEN, 0)
+    try {
+        if (action == ACTION_HOVER_ENTER || action == ACTION_HOVER_MOVE || action == ACTION_HOVER_EXIT)
+            onHoverEvent(event)
+        else onTouchEvent(event)
+    } finally { event.recycle() }
+}
+
+internal data class Ring(val x: Float, val y: Float, val radius: Float, val color: Int, val style: Paint.Style)
+
+// Record actual InkView overlay draws without entering a Surface or reading private state.
+internal fun InkView.rings(): List<Ring> {
+    val circles = mutableListOf<Ring>()
+    val target = object : Canvas() {
+        override fun drawCircle(cx: Float, cy: Float, radius: Float, paint: Paint) {
+            circles.add(Ring(cx, cy, radius, paint.color, paint.style))
+        }
+    }
+    children.filter { it !is SurfaceView && it.visibility == View.VISIBLE }.forEach { it.draw(target) }
+    return circles
 }

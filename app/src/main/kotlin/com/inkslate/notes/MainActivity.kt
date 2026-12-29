@@ -101,7 +101,7 @@ private val paperLabels = listOf("A4","B5","16:9","自定义")
 
 private data class Item(val id: String,val title: String,val folder: Boolean)
 
-@Composable private fun Shelf(model: NotebookModel) {
+@Composable internal fun Shelf(model: NotebookModel) {
     val folders by model.folders.collectAsStateWithLifecycle(emptyList())
     val docs by model.notebooks.collectAsStateWithLifecycle(emptyList())
     val pageCounts by model.counts.collectAsStateWithLifecycle(emptyList())
@@ -116,16 +116,23 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
     BackHandler(current != null) { model.folder = current?.parentId }
     Column(Modifier.fillMaxSize().padding(horizontal=if (wide) 44.dp else 16.dp)) {
         Spacer(Modifier.height(24.dp))
-        Row(verticalAlignment=Alignment.CenterVertically) {
-            Icon(Icons.Default.AutoStories,null,tint=MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(10.dp))
-            Text("InkSlate",style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold)
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { picker.launch(arrayOf("application/pdf")) }, enabled = !model.busy) {
-                Icon(Icons.Default.PictureAsPdf, null)
-                Text("导入 PDF")
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val compact = maxWidth < 340.dp
+            val importPdf = { picker.launch(arrayOf("application/pdf")) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.AutoStories, null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(10.dp))
+                Text("InkSlate", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (compact) {
+                    Action(Icons.Default.PictureAsPdf, "导入 PDF", enabled = !model.busy, click = importPdf)
+                } else TextButton(onClick = importPdf, enabled = !model.busy) {
+                    Icon(Icons.Default.PictureAsPdf, null)
+                    Text("导入 PDF")
+                }
+                Action(if (model.dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") { model.dark = !model.dark }
+                SettingsAction(model.settings)
             }
-            Action(if (model.dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") { model.dark = !model.dark }
         }
         Spacer(Modifier.height(24.dp))
         Row(verticalAlignment=Alignment.CenterVertically) {
