@@ -31,6 +31,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private val dao = host.library.dao()
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = host.getSharedPreferences("pens",Context.MODE_PRIVATE)
+    internal val palette = InkPalette(prefs)
     private val writer = PageWriter(io,host.store::save) { e ->
         viewModelScope.launch {
             message = if (e is DamagedPageException) e.message else "保存失败，退出前请重试 · ${e.message}"
@@ -110,6 +111,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
     private suspend fun canNavigate() = writer.flushForNavigation().await().canNavigate
     override fun onCleared() {
+        palette.close()
         pdf?.close()
         writer.flush().invokeOnCompletion { io.cancel() }
     }

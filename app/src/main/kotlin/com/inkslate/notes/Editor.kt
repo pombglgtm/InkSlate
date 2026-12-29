@@ -22,7 +22,6 @@ import com.inkslate.canvas.*
 import com.inkslate.storage.DocumentEntity
 
 private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT("左边"),RIGHT("右边") }
-private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff8043a4,0xffffbf25,0xff83db75,0xffed70b0).map(Long::toInt)
 
 @Composable internal fun Editor(model: NotebookModel,doc: DocumentEntity,lifecycle: EditorLifecycle,
     export: (Output) -> Unit) {
@@ -99,9 +98,11 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                             Action(Icons.Default.ZoomIn,"放大") { model.edit { transform(scale=1.1f) } }
                             Action(Icons.AutoMirrored.Filled.RotateRight,"旋转 15 度") { model.edit { transform(radians=.2617994f) } }
                             Box {
-                                var show by remember { mutableStateOf(false) }
+                                var show by rememberSaveable { mutableStateOf(false) }
                                 Action(Icons.Default.Palette,"选区改色") { show=true }
-                                DropdownMenu(show,{show=false}) { Swatches { model.edit { transform(color=it) }; show=false } }
+                                if (show) InkColorPicker("选区改色", pane.selectedInkColor(), model.palette,
+                                    dismiss = { show = false },
+                                    pick = { color -> model.edit { transform(color = color) } })
                             }
                             Action(Icons.Default.ContentCopy,"复制") { model.edit { transform(delta=Vec2(24f,24f),duplicate=true) } }
                             Action(Icons.Default.Delete,"删除选区") { model.edit { deleteSelection() } }
@@ -116,52 +117,38 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
     if (removing) ConfirmDelete("删除第 ${index+1} 页？",{removing=false}) { model.deletePage() }
 }
 
-@Composable private fun Swatches(pick: (Int)->Unit) {
-    Column {
-        palette.chunked(4).forEach { row ->
-            Row { row.forEach { color ->
-                IconButton(onClick={pick(color)}) {
-                    Box(Modifier.size(26.dp).background(Color(color),CircleShape).semantics {
-                        contentDescription = "颜色 ${palette.indexOf(color)+1}"
-                    })
-                }
-            } }
-        }
-    }
-}
-
 @Composable private fun Toolbox(model: NotebookModel,pane: DocumentPaneSession,revision: Int,dock: Dock,move: (Dock)->Unit) {
     val state = remember(pane,revision) { pane.tools }
     val preset = state.preset
     fun use(p: Preset) = model.setTools(state.copy(tool=Tool.INK,preset=p))
-    var paletteOpen by remember { mutableStateOf(false) }
+    var paletteOpen by rememberSaveable { mutableStateOf(false) }
     var docking by remember { mutableStateOf(false) }
     var favorites by remember { mutableStateOf(false) }
     val contents = @Composable {
         Action(Icons.Default.Create,"压感钢笔",state.tool==Tool.INK && preset.brush==BrushType.FOUNTAIN_PEN,caption="钢笔") {
-            use(if (preset.brush==BrushType.FOUNTAIN_PEN) preset else Preset(BrushType.FOUNTAIN_PEN,if (preset.brush==BrushType.HIGHLIGHTER) palette[0] else preset.color,4f))
+            use(if (preset.brush==BrushType.FOUNTAIN_PEN) preset else Preset(BrushType.FOUNTAIN_PEN,if (preset.brush==BrushType.HIGHLIGHTER) Preset().color else preset.color,4f))
         }
         Action(Icons.Default.Draw,"圆珠笔",state.tool==Tool.INK && preset.brush==BrushType.BALLPOINT,caption="圆珠笔") {
-            use(if (preset.brush==BrushType.BALLPOINT) preset else Preset(BrushType.BALLPOINT,if (preset.brush==BrushType.HIGHLIGHTER) palette[0] else preset.color,2.5f))
+            use(if (preset.brush==BrushType.BALLPOINT) preset else Preset(BrushType.BALLPOINT,if (preset.brush==BrushType.HIGHLIGHTER) Preset().color else preset.color,2.5f))
         }
         Action(Icons.Default.Brush,"荧光笔",state.tool==Tool.INK && preset.brush==BrushType.HIGHLIGHTER,caption="荧光笔") {
-            use(if (preset.brush==BrushType.HIGHLIGHTER) preset else Preset(BrushType.HIGHLIGHTER,palette[5],22f))
+            use(if (preset.brush==BrushType.HIGHLIGHTER) preset else Preset(BrushType.HIGHLIGHTER,HIGHLIGHT_YELLOW,22f))
         }
         Box {
             IconButton(onClick={paletteOpen=true}) {
                 Box(Modifier.size(24.dp).background(Color(preset.color),CircleShape)
                     .border(2.dp,MaterialTheme.colorScheme.outline,CircleShape).semantics { contentDescription="颜色与粗细" })
             }
-            DropdownMenu(paletteOpen,{paletteOpen=false}) {
-                Swatches { use(preset.copy(color=it)) }
-                Text("粗细  ${widthLabel(preset.width)}",Modifier.padding(horizontal=14.dp))
+            if (paletteOpen) InkColorPicker("颜色与粗细", preset.color, model.palette,
+                dismiss = { paletteOpen = false }, pick = { model.setTools(state.withInkColor(it)) }) {
+                Text("粗细  ${widthLabel(preset.width)}")
                 val slider = rememberSliderState(value=preset.width,steps=93,trackRange=1f..48f)
                 Slider(slider,{
                     val width = quantizeWidth(it)
                     slider.value = width
                     if (width != preset.width) use(preset.copy(width=width))
                 },
-                    modifier=Modifier.width(200.dp).padding(horizontal=10.dp))
+                    modifier=Modifier.fillMaxWidth())
             }
         }
         Box {

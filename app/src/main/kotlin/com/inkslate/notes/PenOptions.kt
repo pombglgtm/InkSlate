@@ -2,6 +2,9 @@ package com.inkslate.notes
 
 import com.inkslate.canvas.Preset
 import com.inkslate.canvas.PenBox
+import com.inkslate.canvas.DocumentPaneSession
+import com.inkslate.canvas.StrokeElement
+import com.inkslate.canvas.Tool
 import kotlin.math.roundToInt
 
 internal fun quantizeWidth(value: Float): Float {
@@ -12,6 +15,10 @@ internal fun quantizeWidth(value: Float): Float {
 internal fun widthLabel(value: Float): String = quantizeWidth(value).toString().removeSuffix(".0")
 
 internal fun Preset.quantized() = copy(width=quantizeWidth(width))
+internal fun PenBox.withInkColor(color: Int) = copy(tool = Tool.INK, preset = preset.copy(color = color))
+internal fun DocumentPaneSession.selectedInkColor() =
+    (scene.elements.firstOrNull { it is StrokeElement && it.id in selected } as? StrokeElement)
+        ?.colorArgb ?: tools.preset.color
 internal fun PenBox.normalized() = copy(
     preset=preset.quantized(),favorites=favorites.map { it.quantized() }.distinct()
 )
