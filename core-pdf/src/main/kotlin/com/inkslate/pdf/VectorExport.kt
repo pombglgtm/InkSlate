@@ -1,18 +1,18 @@
 package com.inkslate.pdf
 
+import android.graphics.Bitmap
 import com.inkslate.canvas.*
 import com.tom_roush.pdfbox.cos.*
 import com.tom_roush.pdfbox.pdmodel.*
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream.AppendMode
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
 import java.io.File
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlin.math.ceil
-
-internal fun PageScene.ink() = elements.filterIsInstance<StrokeElement>()
-    .sortedWith(compareBy({ it.brushType != BrushType.HIGHLIGHTER }, { it.zIndex }))
 
 internal fun PlannedPage.checkScene(scene: PageScene) {
     require(pageId == scene.pageId && width == scene.width && height == scene.height)
@@ -49,8 +49,10 @@ object VectorExport {
         val contents = dict.getDictionaryObject(COSName.CONTENTS)
         if (contents is COSArray) dict.setItem(COSName.CONTENTS, COSArray().apply { addAll(contents) })
         val resources = original.resources?.let { COSDictionary(it.cosObject) } ?: COSDictionary()
-        (resources.getDictionaryObject(COSName.EXT_G_STATE) as? COSDictionary)?.let {
-            resources.setItem(COSName.EXT_G_STATE, COSDictionary(it))
+        for (key in listOf(COSName.EXT_G_STATE,COSName.XOBJECT,COSName.PROPERTIES)) {
+            (resources.getDictionaryObject(key) as? COSDictionary)?.let {
+                resources.setItem(key, COSDictionary(it))
+            }
         }
         return PDPage(dict).also {
             it.mediaBox = original.mediaBox
@@ -63,12 +65,14 @@ object VectorExport {
     suspend fun write(
         source: File?, plan: DocumentPagePlan, target: File,
         scene: suspend (PlannedPage) -> PageScene,
+        loadImage: (String) -> Bitmap = { error("缺少图片资源") },
         progress: (Int) -> Unit = {}
     ) {
         require(source == null || source.canonicalFile != target.canonicalFile)
         source?.let { PDDocument.load(it, memory()) }.use { input ->
             PDDocument(memory()).use { output ->
                 output.version = maxOf(1.7f, input?.version ?: 0f)
+                val assets = mutableMapOf<String,PDImageXObject>()
                 plan.pages.forEachIndexed { i, p ->
                     currentCoroutineContext().ensureActive()
                     val page = p.sourcePdfPageIndex?.let { retain(requireNotNull(input).getPage(it)) }
@@ -78,14 +82,27 @@ object VectorExport {
                     require(box.width == p.width && box.height == p.height)
                     val current = scene(p)
                     p.checkScene(current)
-                    val strokes = current.ink()
-                    if (strokes.isNotEmpty() || p.sourcePdfPageIndex == null) {
+                    val elements = current.renderList()
+                    if (elements.isNotEmpty() || p.sourcePdfPageIndex == null) {
                         PDPageContentStream(output, page, AppendMode.APPEND, true, true).use { stream ->
                             val layer = VectorLayer(stream, box)
                             if (p.sourcePdfPageIndex == null) layer.paper(p)
-                            for (s in strokes) {
+                            val rich = RichVector(output,stream,box)
+                            for (s in elements) {
                                 currentCoroutineContext().ensureActive()
-                                layer.stroke(s)
+                                when (s) {
+                                    is StrokeElement -> layer.stroke(s)
+                                    is ShapeElement -> layer.shape(s)
+                                    is TextElement -> {
+                                        layer.begin(s.colorArgb,1f)
+                                        rich.text(s)
+                                        stream.restoreGraphicsState()
+                                    }
+                                    is ImageElement -> rich.image(s,assets.getOrPut(s.assetName) {
+                                        LosslessFactory.createFromImage(output,loadImage(s.assetName))
+                                    })
+                                    is ExcerptCardElement -> Unit
+                                }
                             }
                         }
                     }
@@ -142,9 +159,8 @@ private class VectorLayer(private val stream: PDPageContentStream, private val b
         }, { x, y -> circle(Vec2(x, y), 1.7f) })
     }
 
-    fun stroke(s: StrokeElement) = with(stream) {
-        val highlight = s.brushType == BrushType.HIGHLIGHTER
-        val alpha = (s.colorArgb ushr 24) / 255f * s.alpha
+    fun begin(argb: Int,opacity: Float,highlight: Boolean = false) = with(stream) {
+        val alpha = (argb ushr 24) / 255f * opacity
         val state = states.getOrPut(alpha to highlight) {
             PDExtendedGraphicsState().apply {
                 strokingAlphaConstant = alpha
@@ -154,7 +170,22 @@ private class VectorLayer(private val stream: PDPageContentStream, private val b
         }
         saveGraphicsState()
         setGraphicsStateParameters(state)
-        color(s.colorArgb)
+        color(argb)
+    }
+
+    fun shape(s: ShapeElement) = with(stream) {
+        begin(s.colorArgb,s.alpha)
+        setLineWidth(s.lineWidth)
+        setLineCapStyle(1)
+        setLineJoinStyle(1)
+        if (s.brushType == BrushType.DASHED) setLineDashPattern(dashPattern(s.lineWidth),0f)
+        for (segment in s.figure.paths()) path(segment,false)
+        restoreGraphicsState()
+    }
+
+    fun stroke(s: StrokeElement) = with(stream) {
+        val highlight = s.brushType == BrushType.HIGHLIGHTER
+        begin(s.colorArgb,s.alpha,highlight)
         val first = s.points.first()
         when {
             s.points.all { it.x == first.x && it.y == first.y } ->
@@ -164,6 +195,7 @@ private class VectorLayer(private val stream: PDPageContentStream, private val b
                 setLineCapStyle(if (highlight) 0 else 1)
                 setLineJoinStyle(1)
                 setLineWidth(s.baseWidth)
+                if (s.brushType == BrushType.DASHED) setLineDashPattern(dashPattern(s.baseWidth),0f)
                 path(Brush.smooth(s.points).map { it.pos }, false)
             }
         }

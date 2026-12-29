@@ -31,9 +31,10 @@ data class PdfTileKey(
 }
 
 internal fun tiles(
-    page: Int, w: Float, h: Float, viewport: Bounds, scale: Float, previewSide: Int, maxTiles: Int
+    page: Int, w: Float, h: Float, viewport: Bounds, scale: Float, previewSide: Int, maxTiles: Int,
+    dock: Boolean = false
 ): List<PdfTileKey> {
-    require(page >= 0 && w in 1f..100000f && h in 1f..100000f && scale in .01f..16f)
+    require(page >= 0 && w in 1f..100000f && h in 1f..100000f && scale in .01f..(if (dock) 48f else 16f))
     require(previewSide in 1..MAX_PREVIEW_SIDE && maxTiles in 0..64)
     val l = max(0f, viewport.l)
     val t = max(0f, viewport.t)

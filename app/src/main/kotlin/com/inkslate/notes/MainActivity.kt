@@ -44,13 +44,7 @@ class MainActivity : ComponentActivity() {
             val dark = model.dark
             val colors = if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
             val full = model.immersive
-            LaunchedEffect(full,dark) {
-                val bars = WindowCompat.getInsetsController(window,window.decorView)
-                bars.isAppearanceLightStatusBars = !dark
-                bars.isAppearanceLightNavigationBars = !dark
-                bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (full) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
-            }
+            LaunchedEffect(full,dark) { applyBars(full,dark) }
             MaterialTheme(colorScheme=colors) {
                 Surface(Modifier.fillMaxSize()) {
                     Box(if (full) Modifier.fillMaxSize() else Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -72,6 +66,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+    internal fun applyBars(full: Boolean,dark: Boolean) {
+        val bars = WindowCompat.getInsetsController(window,window.decorView)
+        bars.isAppearanceLightStatusBars = !dark
+        bars.isAppearanceLightNavigationBars = !dark
+        bars.systemBarsBehavior = if (full) WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            else WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+        if (full) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
+    }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && model.immersive) applyBars(true,model.dark)
     }
     override fun onStop() {
         try {
@@ -170,7 +176,11 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
                                 Text(item.title,style=MaterialTheme.typography.titleLarge,color=Color.White,
                                     maxLines=2,overflow=TextOverflow.Ellipsis)
                                 Spacer(Modifier.height(16.dp))
-                                Text(if (doc?.type == PDF_DOCUMENT) "PDF · ${counts[doc.id] ?: "…"} 页" else doc?.paperSize?.replace("RATIO_16_9","16:9")?.replace("CUSTOM","自定义").orEmpty(),
+                                Text(when (doc?.type) {
+                                    PDF_DOCUMENT -> "PDF · ${counts[doc.id] ?: "…"} 页"
+                                    INFINITE_CANVAS -> "无限画布"
+                                    else -> doc?.paperSize?.replace("RATIO_16_9","16:9")?.replace("CUSTOM","自定义").orEmpty()
+                                },
                                     color=Color.White.copy(alpha=.7f))
                             }
                         }
@@ -197,7 +207,8 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
         var template by rememberSaveable { mutableStateOf(PageTemplate.BLANK) }
         var width by rememberSaveable { mutableStateOf("900") }
         var height by rememberSaveable { mutableStateOf("1200") }
-        val custom = paper == PaperSize.CUSTOM
+        var infinite by rememberSaveable { mutableStateOf(false) }
+        val custom = !infinite && paper == PaperSize.CUSTOM
         val w = if (custom) width.toIntOrNull() ?: 0 else paper.width
         val h = if (custom) height.toIntOrNull() ?: 0 else paper.height
         AlertDialog(onDismissRequest={edit=null},title={Text(if (!create) "重命名" else if (item.folder) "新建文件夹" else "新建笔记本")},
@@ -205,8 +216,16 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
                 Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(title,{title=it.take(80)},label={Text("名称")},singleLine=true)
                     if (create && !item.folder) {
-                        Text("纸张")
                         Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                            FilterChip(!infinite,{infinite=false},{Text("分页笔记本")})
+                            FilterChip(infinite,{
+                                infinite=true
+                                if (template==PageTemplate.CORNELL) template=PageTemplate.DOTTED
+                            },{Text("无限画布")})
+                        }
+                        if (infinite) Text("向任意方向书写，导出时自动适配内容。",style=MaterialTheme.typography.bodySmall)
+                        else Text("纸张")
+                        if (!infinite) Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                             PaperSize.entries.forEach {
                                 FilterChip(paper==it,{paper=it},{Text(paperLabels[it.ordinal])})
                             }
@@ -217,7 +236,7 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
                         }
                         Text("模板")
                         Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                            PageTemplate.entries.forEach {
+                            PageTemplate.entries.filterNot { infinite && it==PageTemplate.CORNELL }.forEach {
                                 FilterChip(template==it,{template=it},{Text(templateLabels[it.ordinal])})
                             }
                         }
@@ -228,7 +247,7 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
                     when {
                         !create -> model.rename(item.id,title.trim(),item.folder)
                         item.folder -> model.newFolder(title.trim())
-                        else -> model.create(title.trim(),paper,w.toFloat(),h.toFloat(),template)
+                        else -> model.create(title.trim(),paper,w.toFloat(),h.toFloat(),template,infinite)
                     }
                     edit=null
                 }) {Text("确定")}

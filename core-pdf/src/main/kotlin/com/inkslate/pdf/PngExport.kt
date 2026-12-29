@@ -25,7 +25,8 @@ internal fun pngSize(pages: List<PlannedPage>, budget: Long): PngSize {
     return PngSize(width, height.toInt(), heights)
 }
 
-private fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: PageScene, width: Int, height: Int) {
+private suspend fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: PageScene, width: Int, height: Int,
+                                    loadImage: (String) -> Bitmap?) {
     page.checkScene(scene)
     canvas.save()
     canvas.clipRect(0, 0, width, height)
@@ -40,12 +41,21 @@ private fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: PageScene,
             canvas.drawLine(x, y, a, b, paint)
         }, { x, y -> canvas.drawCircle(x, y, 1.7f, paint) })
     }
-    for (s in scene.ink()) {
+    for (s in scene.renderList()) {
+        currentCoroutineContext().ensureActive()
+        when (s) {
+            is TextElement -> { RichDrawing.text(canvas,s); continue }
+            is ShapeElement -> { RichDrawing.shape(canvas,s); continue }
+            is ImageElement -> { RichDrawing.image(canvas,s,loadImage(s.assetName)); continue }
+            is ExcerptCardElement -> continue
+            is StrokeElement -> Unit
+        }
         val highlight = s.brushType == BrushType.HIGHLIGHTER
         paint.color = s.colorArgb
         paint.alpha = (Color.alpha(s.colorArgb) * s.alpha).roundToInt()
         paint.blendMode = if (highlight) BlendMode.MULTIPLY else BlendMode.SRC_OVER
         paint.strokeWidth = s.baseWidth
+        paint.pathEffect = if (s.brushType == BrushType.DASHED) DashPathEffect(dashPattern(s.baseWidth),0f) else null
         paint.strokeCap = if (highlight) Paint.Cap.BUTT else Paint.Cap.ROUND
         paint.strokeJoin = Paint.Join.ROUND
         val first = s.points.first()
@@ -65,7 +75,8 @@ private fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: PageScene,
     canvas.restore()
 }
 
-suspend fun thumbnail(page: PlannedPage, scene: PageScene, pdf: PdfTiles?): Bitmap {
+suspend fun thumbnail(page: PlannedPage, scene: PageScene, pdf: PdfTiles?,
+                      loadImage: (String) -> Bitmap? = { null }): Bitmap {
     val scale = 256f / max(page.width, page.height)
     val w = max(1, (page.width * scale).roundToInt())
     val h = max(1, (page.height * scale).roundToInt())
@@ -73,14 +84,15 @@ suspend fun thumbnail(page: PlannedPage, scene: PageScene, pdf: PdfTiles?): Bitm
     val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(result)
     if (background != null) canvas.drawBitmap(background, 0f, 0f, null)
-    drawAnnotations(canvas, page, scene, w, h)
+    drawAnnotations(canvas, page, scene, w, h, loadImage)
     return result
 }
 
 object PngExport {
     suspend fun write(
         source: File?, plan: DocumentPagePlan, target: File,
-        scene: suspend (PlannedPage) -> PageScene, progress: (Int) -> Unit = {}
+        scene: suspend (PlannedPage) -> PageScene,
+        loadImage: (String) -> Bitmap = { error("缺少图片资源") }, progress: (Int) -> Unit = {}
     ) {
         require(source == null || source.canonicalFile != target.canonicalFile)
         val size = pngSize(plan.pages, Runtime.getRuntime().maxMemory() / 5)
@@ -105,7 +117,7 @@ object PngExport {
                             }
                         }
                     }
-                    drawAnnotations(canvas, page, scene(page), size.width, height)
+                    drawAnnotations(canvas, page, scene(page), size.width, height, loadImage)
                     canvas.translate(0f, height.toFloat())
                     progress(i + 1)
                 }

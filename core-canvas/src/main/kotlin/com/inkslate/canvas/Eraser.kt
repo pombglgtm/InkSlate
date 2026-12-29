@@ -81,6 +81,31 @@ object Eraser {
     fun erase(s: StrokeElement,path: List<Vec2>,radius: Float,mode: EraseMode) =
         erase(s,Sweep(path,radius),mode)
 
+    /** A miss keeps the editable figure. A split leaves ordinary ink segments, so a
+     * later endpoint edit can never recreate an erased part of a closed contour. */
+    internal fun erase(shape: ShapeElement,sweep: Sweep,mode: EraseMode): List<SceneElement> {
+        val fragments = mutableListOf<StrokeElement>()
+        var hit = false
+        for (line in shape.figure.paths()) {
+            if (line.any { !it.writable() }) return listOf(shape)
+            val pen = if (shape.brushType == BrushType.DASHED) BrushType.DASHED else BrushType.BALLPOINT
+            val stroke = StrokeElement(UUID.randomUUID().toString(),pen,shape.colorArgb,shape.lineWidth,
+                shape.alpha,line.map { StrokePoint(it.x,it.y,.5f,0f,0f,0) },shape.zIndex)
+            val pieces = erase(stroke,sweep,mode)
+            if (pieces.singleOrNull() !== stroke) {
+                if (mode == EraseMode.STROKE) return emptyList()
+                hit = true
+            }
+            fragments.addAll(pieces)
+        }
+        if (!hit) return listOf(shape)
+        // Repeated vertices keep polygon corners sharp through the quadratic ink smoother.
+        return fragments.map { s ->
+            if (shape.figure.round || s.points.size < 3) s
+            else s.copy(points=s.points.flatMap { p -> List(4) { p } })
+        }
+    }
+
     internal fun erase(s: StrokeElement,sweep: Sweep,mode: EraseMode): List<StrokeElement> {
         val nearby = sweep.near(s.bounds)
         if (nearby.isEmpty()) return listOf(s)

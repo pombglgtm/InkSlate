@@ -24,7 +24,7 @@ class InkApplication : Application() {
     }
     val library by lazy { Room.databaseBuilder(this,Library::class.java,"library.db")
         .addMigrations(LIBRARY_1_2).build() }
-    val store by lazy { PageFiles(AtomicPageFileStore(filesDir),library.dao()::exists) }
+    val store by lazy { PageFiles(AtomicPageFileStore(filesDir),library.dao()) }
 }
 
 class NotebookModel(app: Application) : AndroidViewModel(app) {
@@ -36,13 +36,20 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     internal val settings = InkSettings(prefs)
     private val writer = PageWriter(io,host.store::save) { e ->
         viewModelScope.launch {
-            message = if (e is DamagedPageException) e.message else "保存失败，退出前请重试 · ${e.message}"
+            // drain() notifies observers before completing its save barrier. For a jump,
+            // publish the error in savedForJump's final UI turn, when retry is actionable.
+            // A durable rescue copy can navigate and still needs its own warning.
+            if (e is DamagedPageException) message = e.message
+            else if (requestedJump == null) message = "保存失败，退出前请重试 · ${e.message}"
         }
     }
 
     val counts = dao.counts()
     internal var pdf by mutableStateOf<PdfSession?>(null)
         private set
+    internal var rich by mutableStateOf<RichSession?>(null)
+        private set
+    val infinite get() = book?.type == INFINITE_CANVAS
     private val thumbnails = Semaphore(2)
     var progress by mutableStateOf<String?>(null)
         private set
@@ -77,7 +84,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private val sessions = mutableStateMapOf<String,DocumentPaneSession>()
     private val damaged = mutableStateListOf<String>()
     private var loader: Job? = null
-    private data class Jump(val row: PageEntity, val toggleLayout: Boolean)
+    private data class Jump(val row: PageEntity, val toggleLayout: Boolean,val textIndex: Int? = null)
     private var requestedJump: Jump? = null
     private var scroll: Job? = null
     private var latestFocus = 0
@@ -116,6 +123,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         settings.close()
         palette.close()
         pdf?.close()
+        rich?.close()
         writer.flush().invokeOnCompletion { io.cancel() }
     }
 
@@ -151,6 +159,42 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         enter(doc)
     }
 
+    internal fun insertImage(documentId: String,pageId: String,uri: Uri) = transfer {
+        val pane = active
+        val current = rich
+        check(pane != null && current != null && pane.documentId == documentId && pane.pageId == pageId) {
+            "图片目标页面已切换，请重新选择"
+        }
+        progress = "正在处理图片"
+        val image = current.assets.import { checkNotNull(host.contentResolver.openInputStream(uri)) }
+        check(active === pane && rich === current) { "图片目标已失效" }
+        val window = pane.viewportSize ?: Vec2(pane.scene.width,pane.scene.height)
+        val maxW = window.x*.62f/pane.viewport.scale
+        val maxH = window.y*.62f/pane.viewport.scale
+        val ratio = minOf(1f,maxW/image.width,maxH/image.height,
+            if (infinite) 1f else minOf(pane.scene.width/image.width,pane.scene.height/image.height))
+        val w = image.width*ratio
+        val h = image.height*ratio
+        val origin = pane.center(infinite)-Vec2(w,h)*.5f
+        val item = ImageElement(id(),pane.place(origin,w,h,infinite),-1,pane.nextLayer(),image.name)
+        pane.add(item)
+        selectElement(pane,item.id)
+    }
+
+    internal suspend fun search(query: String): List<SearchHit> {
+        val doc = book?.id ?: return emptyList()
+        val session = rich ?: return emptyList()
+        if (query.isBlank()) return emptyList()
+        if (!canNavigate()) error("页面尚未保存")
+        if (!session.reconciled) {
+            val ids = pages.map { it.id }
+            withContext(Dispatchers.IO) { host.store.reconcileNotes(doc,ids) }
+            session.reconciled = true
+        }
+        val matches = dao.search(doc,query)
+        return if (rich === session) matches else emptyList()
+    }
+
     internal fun export(request: ExportRequest, uri: Uri) {
         if (uri == exporting) return // A duplicate result cannot own an in-flight destination.
         val occupied = busy
@@ -167,9 +211,11 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             } else pages
             val latest = sessions.mapValues { it.value.scene }
             val source = pdf?.source
+            val assets = rich?.assets
+            val board = infinite
             val generate: suspend (File) -> Unit = { stage ->
                 generateExport(stage, request.kind, source, rows.plan(),
-                    { p -> latest[p.pageId] ?: host.readScene(request.documentId, p) }) { progress = it }
+                    { p -> latest[p.pageId] ?: host.readScene(request.documentId, p) },assets,board) { progress = it }
             }
             generate
         }) { failure ->
@@ -188,10 +234,18 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     internal suspend fun thumbnailFor(row: PageEntity): android.graphics.Bitmap {
         val scene = sessions[row.id]?.scene
         val tiles = pdf?.tiles
+        val assets = rich?.assets
+        val board = infinite
         return withContext(Dispatchers.IO) {
             thumbnails.withPermit {
                 val p = row.planned()
-                thumbnail(p, scene ?: host.readScene(row.documentId, p), tiles)
+                val current = scene ?: host.readScene(row.documentId,p)
+                val sheet = if (board) InfiniteCanvas.export(current) ?: current else current
+                thumbnail(p.copy(width=sheet.width,height=sheet.height),sheet,tiles) {
+                    try { assets?.read(it,256) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                }
             }
         }
     }
@@ -214,24 +268,38 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
     private fun page(doc: DocumentEntity,number: Int) =
         PageEntity(id(),doc.id,number,doc.width,doc.height,doc.defaultTemplate)
-    fun create(title: String,paper: PaperSize,w: Float,h: Float,template: PageTemplate) = action {
-        val doc = DocumentEntity(id(),folder,title,paper.name,w,h,template.name)
+    fun create(title: String,paper: PaperSize,w: Float,h: Float,template: PageTemplate,infinite: Boolean=false) = action {
+        val doc = DocumentEntity(id(),folder,title,paper.name,w,h,template.name,
+            if (infinite) INFINITE_CANVAS else PAGED_NOTEBOOK)
         dao.create(doc,page(doc,0))
         enter(doc)
     }
     fun open(doc: DocumentEntity) = action { enter(doc) }
     private suspend fun enter(doc: DocumentEntity) {
+        if (book != null && !canNavigate()) return
+        scroll?.cancel()
+        loader?.cancel()
+        sessions.clear()
+        damaged.clear()
         pages = dao.pages(doc.id)
         if (pages.isEmpty()) {
             dao.insertPage(page(doc,0))
             pages = dao.pages(doc.id)
         }
         pdf?.close()
+        rich?.close()
+        rich = RichSession(ImageAssets(host.filesDir,doc.id)) { failed ->
+            if (book?.id == doc.id) {
+                if (failed) message = "图片未能加载，请选中图片后点重试"
+                refresh()
+            }
+        }
         pdf = if (doc.type == PDF_DOCUMENT) {
             val memory = PdfMemory(host.getSystemService(ActivityManager::class.java)?.memoryClass ?: 128)
             PdfSession(dao, File(host.filesDir, "documents/${doc.id}/source.pdf"), doc.id, memory)
         } else null
         book = doc
+        if (infinite) continuous = false
         select(0)
     }
     fun leave() = action {
@@ -240,6 +308,9 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         loader?.cancel()
         pdf?.close()
         pdf = null
+        if (infinite) continuous = true
+        rich?.close()
+        rich = null
         sessions.clear()
         damaged.clear()
         book = null
@@ -252,12 +323,14 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun insertPage(at: Int, template: PageTemplate, referenceIndex: Int = pages.lastIndex) = action {
+        if (infinite) return@action
         val reference = pages[referenceIndex]
         val draft = PlannedPage(id(), null, reference.width, reference.height, template)
         changePages(pages.plan().insert(at, draft), at)
     }
 
     fun movePage(from: Int, to: Int) = action {
+        if (infinite) return@action
         changePages(pages.plan().move(from, to), to)
     }
 
@@ -316,15 +389,23 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         return result == true
     }
 
-    fun toggleLayout() = requestJump(pages.getOrNull(index), true)
+    fun toggleLayout() { if (!infinite) requestJump(pages.getOrNull(index),true) }
     fun jump(i: Int) = requestJump(pages.getOrNull(i), false)
     internal fun jump(row: PageEntity) = requestJump(row, false)
+    internal fun jump(hit: SearchHit) = requestJump(pages.find { it.id == hit.pageId },false,hit.textIndex)
+    internal fun boardView(view: BoardView) {
+        if (!infinite || busy) return
+        rich?.boardView = view
+        rich?.focusText = null
+        reset++
+        refresh()
+    }
 
-    private fun requestJump(row: PageEntity?, toggle: Boolean) {
+    private fun requestJump(row: PageEntity?, toggle: Boolean,textIndex: Int? = null) {
         if (row == null || row.documentId != book?.id) return navigationFailed("目标页已失效")
         if (busy && requestedJump == null) return navigationFailed("正在处理其他操作，请稍后重试")
         clearNavigationError()
-        requestedJump = Jump(row, toggle)
+        requestedJump = Jump(row,toggle,textIndex)
         if (busy) return // One save barrier, latest destination wins.
         val interruptedScroll = scroll?.isActive == true
         scroll?.cancel()
@@ -337,6 +418,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
                 if (i < 0) return@launch navigationFailed("目标页已移除")
                 if (target.toggleLayout) continuous = !continuous
                 select(i)
+                rich?.focusText = target.textIndex?.let { target.row.id to it }
                 completedJumps++
             } catch (e: CancellationException) { throw e }
               catch (_: Exception) { navigationFailed("翻页失败，已保留当前内容，请重试") }
@@ -350,6 +432,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
 
     private fun select(i: Int) {
         if (i !in pages.indices) return
+        rich?.resetPage()
         scroll?.cancel()
         reset++
         showPage(i)
@@ -377,6 +460,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
 
     private fun showPage(i: Int) {
         loader?.cancel()
+        if (i != index) rich?.resetPage(visiblePage=pages[i].id)
         index = i
         active?.tools = tools
         refresh()
@@ -413,6 +497,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun setTools(requested: PenBox) {
+        rich?.placingText = false
+        rich?.crop = null
         val next = requested.normalized()
         if (next.favorites != tools.favorites) {
             val encoded = next.favorites.map { "${it.brush}|${it.color}|${it.width}" }.toSet()
@@ -423,6 +509,10 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
     fun edit(change: DocumentPaneSession.() -> Unit) {
-        if (!busy) active?.let { it.change(); refresh() }
+        if (!busy) active?.let {
+            it.change()
+            if (it.selectedBox() !is ImageElement) rich?.crop = null
+            refresh()
+        }
     }
 }

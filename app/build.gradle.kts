@@ -11,8 +11,8 @@ android {
         minSdk = 33
         targetSdk = 35
         applicationId = "com.inkslate.notes"
-        versionCode = 2
-        versionName = "0.2.0-m2"
+        versionCode = 3
+        versionName = "0.3.0-m3"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
@@ -22,6 +22,7 @@ android {
     testOptions {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
+            it.systemProperty("inkslate.samples", it.name)
             it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
         }
     }

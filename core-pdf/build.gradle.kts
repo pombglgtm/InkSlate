@@ -25,4 +25,5 @@ dependencies {
     implementation(libs.pdfbox)
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
+    testImplementation(libs.pdfbox.test)
 }

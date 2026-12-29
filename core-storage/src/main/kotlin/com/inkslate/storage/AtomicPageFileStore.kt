@@ -29,6 +29,15 @@ class AtomicPageFileStore internal constructor(
     private fun doc(document: String) = File(root,"documents/${safe(document)}")
     private fun file(document: String,page: String) = File(doc(document),"pages/${safe(page)}.bin")
 
+    internal fun storedPages(document: String): Set<String> {
+        val directory = File(doc(document),"pages")
+        if (!directory.exists()) return emptySet()
+        val pattern = Regex("([A-Za-z0-9_-]{1,120})[.]bin(?:[.]recovery[.]bin)?(?:[.]bak)?")
+        return (directory.list() ?: throw IOException("无法读取页面目录")).mapNotNullTo(mutableSetOf()) {
+            pattern.matchEntire(it)?.groupValues?.get(1)
+        }
+    }
+
     private fun valid(file: File, page: String): PageScene? {
         if (!file.isFile || file.length() !in 17L..PageCodec.MAX_BYTES.toLong()) return null
         return try {

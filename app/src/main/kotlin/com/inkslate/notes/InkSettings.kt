@@ -25,9 +25,11 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
     private companion object {
         const val HOVER = "showStylusHover"
         const val QUALITY = "pdfQuality"
+        const val HOLD = "holdToShape"
     }
 
     private fun readHover() = prefs.all[HOVER] as? Boolean ?: false
+    private fun readHold() = prefs.all[HOLD] as? Boolean ?: true
     private fun readQuality(): PdfQuality {
         val name = prefs.all[QUALITY]
         return PdfQuality.entries.firstOrNull { it.name == name } ?: PdfQuality.HIGH
@@ -37,10 +39,13 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
         private set
     var pdfQuality by mutableStateOf(readQuality())
         private set
+    var holdToShape by mutableStateOf(readHold())
+        private set
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == HOVER || key == null) showHover = readHover()
         if (key == QUALITY || key == null) pdfQuality = readQuality()
+        if (key == HOLD || key == null) holdToShape = readHold()
     }
 
     init { prefs.registerOnSharedPreferenceChangeListener(listener) }
@@ -54,6 +59,11 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
     fun changeQuality(value: PdfQuality) {
         prefs.edit { putString(QUALITY, value.name) }
         pdfQuality = value
+    }
+
+    fun changeHold(enabled: Boolean) {
+        prefs.edit { putBoolean(HOLD,enabled) }
+        holdToShape = enabled
     }
 }
 
@@ -76,6 +86,16 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(checked = settings.showHover, onCheckedChange = null)
+                }
+                Row(Modifier.fillMaxWidth()
+                    .toggleable(settings.holdToShape,role = Role.Checkbox,onValueChange = settings::changeHold)
+                    .padding(vertical = 10.dp),verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("一笔成形",style = MaterialTheme.typography.titleMedium)
+                        Text("画完停笔 0.4 秒，自动规整图形。",style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Checkbox(checked = settings.holdToShape,onCheckedChange = null)
                 }
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 Text("PDF 渲染清晰度", style = MaterialTheme.typography.labelLarge,

@@ -50,7 +50,7 @@ class DocumentPaneSession(
     val history = CanvasHistory()
     private val index = SpatialIndex().apply { rebuild(initial.elements) }
     private val byId = initial.elements.associateByTo(mutableMapOf()) { it.id }
-    var scene = initial
+    @Volatile var scene = initial
         private set
     var viewport = ViewportTransform()
     var viewportSize: Vec2? = null
@@ -63,7 +63,7 @@ class DocumentPaneSession(
         private set
 
     @Synchronized fun visible(box: Bounds): List<SceneElement> =
-        index.queryRect(box).mapNotNull(byId::get).sortedBy { it.zIndex }
+        index.queryRect(box).mapNotNull(byId::get).sortedWith(sceneOrder)
 
     private fun applyEdit(edit: Edit) {
         val next = scene.elements.toMutableList()
@@ -106,12 +106,18 @@ class DocumentPaneSession(
     @Synchronized fun erase(path: List<Vec2>, radius: Float, mode: EraseMode) {
         if (path.isEmpty()) return
         val sweep = Eraser.Sweep(path,radius)
-        replace(sweep.candidates(index)) { if (it is StrokeElement) Eraser.erase(it,sweep,mode) else listOf(it) }
+        replace(sweep.candidates(index)) {
+            when (it) {
+                is StrokeElement -> Eraser.erase(it,sweep,mode)
+                is ShapeElement -> Eraser.erase(it,sweep,mode)
+                else -> listOf(it)
+            }
+        }
     }
     @Synchronized fun lasso(polygon: List<Vec2>) {
         selected = index.queryPolygon(polygon).filterTo(mutableSetOf()) { id ->
             val item = byId.getValue(id)
-            item !is StrokeElement || intersectsPolygon(item.points.map { it.pos },polygon)
+            item.intersects(polygon)
         }
     }
     @Synchronized fun selectionBounds() = selected.takeIf { it.isNotEmpty() }?.let { ids ->
@@ -121,53 +127,72 @@ class DocumentPaneSession(
     @Synchronized fun deleteSelection() = replace(selected) { emptyList() }
 
     private fun SceneElement.atLayer(layer: Int): SceneElement = when (this) {
-        is StrokeElement -> copy(zIndex=layer)
+        is StrokeElement -> copy(zIndex=layer,underlay=false)
         is ShapeElement -> copy(zIndex=layer)
         is TextElement -> copy(zIndex=layer)
         is ImageElement -> copy(zIndex=layer)
         is ExcerptCardElement -> copy(zIndex=layer)
     }
+    @Synchronized fun selectOnly(id: String) { selected = if (id in byId) setOf(id) else emptySet() }
+    @Synchronized fun selectedBox() = selected.singleOrNull()?.let { byId[it] as? BoxElement }
+    @Synchronized fun element(id: String) = byId[id]
+    @Synchronized fun updateElement(next: SceneElement) {
+        if (byId[next.id]?.javaClass == next.javaClass) replace(setOf(next.id)) { listOf(next) }
+    }
+    @Synchronized fun copySelection(): PaneSelection? {
+        val center = selectionBounds()?.center ?: return null
+        return PaneSelection(documentId,scene.elements.filter { it.id in selected }.sortedWith(sceneOrder),center)
+    }
+    @Synchronized fun paste(clip: PaneSelection, target: Vec2): Boolean {
+        if (documentId != clip.owner) return false
+        val delta = target-clip.center
+        if (clip.elements.any { !it.bounds.canMove(clip.center,delta,1f,0f) }) return false
+        insertCopies(clip.elements.map { it.moved(clip.center,delta,1f,0f,null,true) })
+        return true
+    }
+
+    @Synchronized fun reorder(step: LayerStep) {
+        if (selected.isEmpty()) return
+        val ordered = scene.elements.sortedWith(sceneOrder)
+        val changed = ordered.toMutableList()
+        fun raise(i: Int,j: Int) {
+            if (changed[i].id in selected && changed[j].id !in selected)
+                java.util.Collections.swap(changed,i,j)
+        }
+        when (step) {
+            LayerStep.UP -> for (i in changed.lastIndex-1 downTo 0) raise(i,i+1)
+            LayerStep.DOWN -> for (i in 1..changed.lastIndex) raise(i,i-1)
+            LayerStep.FRONT -> changed.sortBy { it.id in selected }
+            LayerStep.BACK -> changed.sortBy { it.id !in selected }
+        }
+        if (changed == ordered) return
+        val layers = changed.mapIndexed { i,e -> e.id to i }.toMap()
+        replace(byId.keys) { listOf(it.atLayer(layers.getValue(it.id))) }
+    }
+
+    private fun insertCopies(sources: List<SceneElement>) {
+        val maxZ = scene.elements.maxOfOrNull { it.zIndex } ?: -1
+        val compact = maxZ >= Int.MAX_VALUE - sources.size
+        val originals = if (compact) scene.elements.withIndex().toList() else emptyList()
+        val rebased = originals.sortedWith { a,b -> sceneOrder.compare(a.value,b.value) }.mapIndexed { layer,item ->
+            IndexedValue(item.index,item.value.atLayer(layer))
+        }.sortedBy { it.index }
+        val top = if (compact) scene.elements.lastIndex else maxZ
+        val copies = sources.mapIndexed { i,e -> IndexedValue(scene.elements.size+i,e.atLayer(top+1+i)) }
+        record(Edit(originals,rebased+copies))
+        selected = copies.mapTo(mutableSetOf()) { it.value.id }
+    }
     @Synchronized fun transform(
         delta: Vec2 = Vec2(0f,0f), scale: Float = 1f, radians: Float = 0f,
         color: Int? = null, duplicate: Boolean = false
     ) {
-        val center = selectionBounds()?.center ?: return
+        val bounds = selectionBounds() ?: return
+        val center = bounds.center
         require(scale in .05f..20f && radians.isFinite())
-        fun move(p: Vec2): Vec2 {
-            val v = (p-center)*scale
-            return center + v*cos(radians) + v.normal()*sin(radians) + delta
-        }
-        fun changed(e: SceneElement): SceneElement {
-            val id = if (duplicate) UUID.randomUUID().toString() else e.id
-            if (e is StrokeElement) return e.copy(id = id, colorArgb = color ?: e.colorArgb,
-                baseWidth = (e.baseWidth*scale).coerceIn(.01f,1024f), points = e.points.map { it.at(move(it.pos)) })
-            e as BoxElement
-            val box = Bounds.of(e.bounds.corners.map(::move))
-            val tint = color ?: e.colorArgb
-            val angle = e.rotation+radians
-            return when (e) {
-                is ShapeElement -> e.copy(id=id,bounds=box,colorArgb=tint,rotation=angle)
-                is TextElement -> e.copy(id=id,bounds=box,colorArgb=tint,rotation=angle)
-                is ImageElement -> e.copy(id=id,bounds=box,colorArgb=tint,rotation=angle)
-                is ExcerptCardElement -> e.copy(id=id,bounds=box,colorArgb=tint,rotation=angle)
-            }
-        }
-        if (duplicate) {
-            // Stable sorting preserves the original list order when split pieces share a layer.
-            val sources = scene.elements.filter { it.id in selected }.sortedBy { it.zIndex }
-            val maxZ = scene.elements.maxOf { it.zIndex }
-            val compact = maxZ >= Int.MAX_VALUE - sources.size
-            val originals = if (compact) scene.elements.withIndex().toList() else emptyList()
-            val rebased = originals.sortedBy { it.value.zIndex }.mapIndexed { layer,item ->
-                IndexedValue(item.index,item.value.atLayer(layer))
-            }.sortedBy { it.index }
-            val top = if (compact) scene.elements.lastIndex else maxZ
-            val copies = sources.mapIndexed { i,e ->
-                IndexedValue(scene.elements.size+i,changed(e).atLayer(top+1+i))
-            }
-            record(Edit(originals,rebased+copies))
-            selected = copies.mapTo(mutableSetOf()) { it.value.id }
-        } else replace(selected) { listOf(changed(it)) }
+        if (!bounds.canMove(center,delta,scale,radians)) return
+        fun changed(e: SceneElement) = e.moved(center,delta,scale,radians,color,duplicate)
+        if (duplicate) insertCopies(scene.elements.filter { it.id in selected }.sortedWith(sceneOrder).map(::changed))
+        else replace(selected) { listOf(changed(it)) }
     }
     @Synchronized fun undo() { if (history.undo()) { selected = emptySet(); dirty(scene) } }
     @Synchronized fun redo() { if (history.redo()) { selected = emptySet(); dirty(scene) } }

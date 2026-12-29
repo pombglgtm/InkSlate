@@ -28,8 +28,11 @@ data class Bounds(val l: Float, val t: Float, val r: Float, val b: Float) {
     }
 }
 
-data class ViewportTransform(val scale: Float = 1f, val offset: Vec2 = Vec2(0f,0f)) {
-    init { require(scale in MIN..MAX) }
+data class ViewportTransform(
+    val scale: Float = 1f, val offset: Vec2 = Vec2(0f,0f),
+    private val extended: Boolean = false
+) {
+    init { require(if (extended) scale in 1e-8f..48f else scale in MIN..MAX) }
     fun screen(world: Vec2) = world * scale + offset
     fun world(screen: Vec2) = (screen - offset) * (1f / scale)
     fun pan(delta: Vec2) = copy(offset = offset + delta)
@@ -46,6 +49,8 @@ enum class PaperSize(val width: Int, val height: Int) {
 enum class PageTemplate { BLANK, RULED, DOTTED, GRID, CORNELL }
 @Serializable enum class BrushType { FOUNTAIN_PEN, BALLPOINT, HIGHLIGHTER, DASHED, LASER }
 
+const val WORLD_LIMIT = 1e7f
+
 @Serializable
 data class StrokePoint(
     val x: Float, val y: Float, @SerialName("p") val pressure: Float,
@@ -53,7 +58,7 @@ data class StrokePoint(
     @SerialName("t") val timestampMs: Long
 ) {
     init {
-        require(abs(x) <= 1e7f && abs(y) <= 1e7f && pressure.isFinite() &&
+        require(abs(x) <= WORLD_LIMIT && abs(y) <= WORLD_LIMIT && pressure.isFinite() &&
             pressure >= 0 && tiltX.isFinite() && tiltY.isFinite() && timestampMs >= 0)
     }
     val pos get() = Vec2(x, y)
@@ -76,7 +81,8 @@ data class StrokePoint(
 @Serializable @SerialName("s")
 data class StrokeElement(
     override val id: String, val brushType: BrushType, val colorArgb: Int, val baseWidth: Float,
-    val alpha: Float, val points: List<StrokePoint>, override val zIndex: Int
+    val alpha: Float, val points: List<StrokePoint>, override val zIndex: Int,
+    val underlay: Boolean = brushType == BrushType.HIGHLIGHTER
 ) : SceneElement {
     init { require(points.isNotEmpty() && baseWidth in .01f..1024f && alpha in 0f..1f) }
     @Transient override val bounds = Bounds(points.minOf { it.x },points.minOf { it.y },
@@ -84,15 +90,76 @@ data class StrokeElement(
 }
 @Serializable sealed interface BoxElement : SceneElement {
     val colorArgb: Int
+    /** M1/M2 stored radians. Keep this unit and the wire names unchanged. */
     val rotation: Float
+    val rotationDeg get() = Math.toDegrees(rotation.toDouble()).toFloat()
+    val frame: Bounds get() = bounds
+    val x get() = frame.l
+    val y get() = frame.t
+    val width get() = frame.width
+    val height get() = frame.height
 }
-@Serializable data class ShapeElement(override val id: String, override val bounds: Bounds,
+
+@Serializable data class ShapeElement(
+    override val id: String, @SerialName("bounds") override val frame: Bounds,
     override val colorArgb: Int, override val zIndex: Int, override val rotation: Float = 0f,
-    val kind: String = "rectangle") : BoxElement
-@Serializable data class TextElement(override val id: String, override val bounds: Bounds,
-    override val colorArgb: Int, override val zIndex: Int, val text: String, override val rotation: Float = 0f) : BoxElement
-@Serializable data class ImageElement(override val id: String, override val bounds: Bounds,
-    override val colorArgb: Int, override val zIndex: Int, val assetId: String, override val rotation: Float = 0f) : BoxElement
+    val kind: String = "rectangle", val geometry: ShapeGeometry? = null,
+    val brushType: BrushType = BrushType.BALLPOINT, val lineWidth: Float = 2f, val alpha: Float = 1f
+) : BoxElement {
+    init { require(lineWidth in .01f..1024f && alpha in 0f..1f) }
+    @Transient val figure = geometry ?: ShapeGeometry(ShapeKind.RECTANGLE, frame.corners.map {
+        frame.center + (it-frame.center).rotate(rotation)
+    })
+    @Transient override val bounds = figure.bounds.expand(lineWidth/2)
+}
+
+fun ShapeGeometry.element(id: String, pen: Preset, alpha: Float, zIndex: Int) =
+    ShapeElement(id, bounds, pen.color, zIndex, kind=kind.name, geometry=this,
+        brushType=pen.brush, lineWidth=pen.width, alpha=alpha)
+
+@Serializable data class TextElement(
+    override val id: String, @SerialName("bounds") override val frame: Bounds,
+    override val colorArgb: Int, override val zIndex: Int,
+    @SerialName("text") val markdownText: String, override val rotation: Float = 0f,
+    val fontSize: Float = 20f
+) : BoxElement {
+    init { require(fontSize in .1f..2048f) }
+    @Transient override val bounds = Bounds.of(frame.corners.map { toWorld(it) })
+}
+
+@Serializable data class ImageElement(
+    override val id: String, @SerialName("bounds") override val frame: Bounds,
+    override val colorArgb: Int, override val zIndex: Int,
+    @SerialName("assetId") val assetName: String, override val rotation: Float = 0f,
+    val cropRect: Bounds? = null, val cropPolygon: List<Vec2>? = null
+) : BoxElement {
+    init {
+        require(cropRect == null || cropPolygon == null)
+        if (cropPolygon != null) require(cropPolygon.size in 3..4096)
+        if (cropRect != null) require(cropRect.width > 0f && cropRect.height > 0f)
+        require(mask.all { it.x in 0f..1f && it.y in 0f..1f })
+    }
+    val mask get() = cropPolygon ?: (cropRect ?: Bounds(0f,0f,1f,1f)).corners
+    @Transient val outline = mask.map { toWorld(Vec2(x+width*it.x,y+height*it.y)) }
+    @Transient override val bounds = Bounds.of(outline)
+    fun normalized(world: Vec2): Vec2 {
+        val p = toLocal(world)
+        return Vec2(((p.x-x)/width.coerceAtLeast(.001f)).coerceIn(0f,1f),
+            ((p.y-y)/height.coerceAtLeast(.001f)).coerceIn(0f,1f))
+    }
+}
+
+fun BoxElement.toWorld(point: Vec2) = frame.center+(point-frame.center).rotate(rotation)
+fun BoxElement.toLocal(world: Vec2) = frame.center+(world-frame.center).rotate(-rotation)
+
+fun BoxElement.hit(world: Vec2, slop: Float = 0f): Boolean = when (this) {
+    is ImageElement -> inside(world,outline)
+    is ShapeElement -> figure.paths().any { line ->
+        line.zipWithNext().any { (a,b) -> world.distanceToLine(a,b) <= lineWidth/2 + slop }
+    }
+    else -> toLocal(world) in frame
+}
+
 @Serializable data class ExcerptCardElement(override val id: String, override val bounds: Bounds,
     override val colorArgb: Int, override val zIndex: Int, val excerptId: String, override val rotation: Float = 0f) : BoxElement
 
@@ -105,4 +172,5 @@ data class StrokeElement(
         val ids = HashSet<String>()
         require(elements.all { it.id.isNotBlank() && ids.add(it.id) && (it !is BoxElement || it.rotation.isFinite()) })
     }
+    @Transient val images = elements.filterIsInstance<ImageElement>()
 }

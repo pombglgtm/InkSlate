@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.inkslate.canvas.PageTemplate
+import com.inkslate.canvas.contentBounds
 import com.inkslate.pdf.PdfOutlineNode
 import com.inkslate.storage.*
 import kotlinx.coroutines.*
@@ -50,12 +51,12 @@ import kotlinx.coroutines.*
     launch: (Output) -> Unit, finishInput: () -> Unit) {
     var panel by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
     var export by remember { mutableStateOf(false) }
-    Action(Icons.Default.GridView, "页面与目录", enabled = !model.busy) {
+    if (!model.infinite) Action(Icons.Default.GridView, "页面与目录", enabled = !model.busy) {
         finishInput()
         model.clearNavigationError()
         panel = "pages"
     }
-    if (model.pdf != null) Action(Icons.Default.Search, "搜索原文", enabled = !model.busy) {
+    Action(Icons.Default.Search, "文档搜索", enabled = !model.busy) {
         finishInput()
         model.clearNavigationError()
         panel = "search"
@@ -63,10 +64,15 @@ import kotlinx.coroutines.*
     Box {
         Action(Icons.Default.FileUpload, "导出", enabled = !model.busy) { export = true }
         DropdownMenu(export, { export = false }) {
-            Output.entries.forEach { output ->
-                DropdownMenuItem({ Text(output.label) }, {
+            Output.entries.filterNot { model.infinite && it == Output.STRIP }.forEach { output ->
+                val label = if (!model.infinite) output.label else
+                    if (output == Output.VECTOR) "按内容导出 PDF" else "按内容导出 PNG"
+                DropdownMenuItem({ Text(label) }, {
                     export = false
-                    launch(output)
+                    finishInput()
+                    if (model.infinite && model.active?.scene?.contentBounds() == null)
+                        model.message = "画布为空，请先添加内容"
+                    else launch(output)
                 })
             }
         }
@@ -90,14 +96,15 @@ import kotlinx.coroutines.*
                     if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     model.navigationError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-                        FilterChip(current == "pages", { panel = "pages" }, { Text("页面 · ${model.pages.size}") })
+                        if (!model.infinite) FilterChip(current == "pages", { panel = "pages" }, { Text("页面 · ${model.pages.size}") })
                         if (pdf != null) {
                             FilterChip(current == "outline", { panel = "outline" }, { Text("PDF 目录") })
-                            FilterChip(current == "search", { panel = "search" }, { Text("搜索原文") })
                         }
+                        FilterChip(current == "search", { panel = "search" },
+                            { Text(if (pdf == null) "搜索文本框" else "搜索原文与文本框") })
                     }
-                    if (current == "pages" || pdf == null) Pages(model, close)
-                    else PdfTools(model, pdf, current)
+                    if (current == "pages") Pages(model, close)
+                    else SearchAndOutline(model,pdf,current)
                 }
             }
         }
@@ -165,7 +172,7 @@ private fun flatten(nodes: List<PdfOutlineNode>, depth: Int = 0): List<Pair<Int,
         }
     }
 
-@Composable private fun PdfTools(model: NotebookModel, pdf: PdfSession, panel: String) {
+@Composable private fun SearchAndOutline(model: NotebookModel, pdf: PdfSession?, panel: String) {
     val rows = model.pages
     val plan = remember(rows) { rows.plan() }
     var hint by remember(panel) { mutableStateOf("") }
@@ -175,7 +182,7 @@ private fun flatten(nodes: List<PdfOutlineNode>, depth: Int = 0): List<Pair<Int,
         else hint = if (source == null) "此书签没有页码" else "原 PDF 第 ${source+1} 页已移除"
     }
     if (hint.isNotEmpty()) Text(hint, color = MaterialTheme.colorScheme.error)
-    if (panel == "outline") {
+    if (panel == "outline" && pdf != null) {
         val tree = pdf.outline
         when {
             pdf.outlineError -> Text("目录读取失败")
@@ -198,35 +205,41 @@ private fun flatten(nodes: List<PdfOutlineNode>, depth: Int = 0): List<Pair<Int,
     }
     var query by rememberSaveable { mutableStateOf("") }
     OutlinedTextField(query, { query = it.take(128) }, Modifier.fillMaxWidth(), singleLine = true,
-        label = { Text("在此 PDF 中查找") })
-    Row(verticalAlignment = Alignment.CenterVertically) {
+        label = { Text("在此文档中查找") })
+    if (pdf != null) Row(verticalAlignment = Alignment.CenterVertically) {
         Text(pdf.status, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
         if (pdf.indexingNow) TextButton(onClick = pdf::pause) { Text("暂停") }
         else if (pdf.status != "索引已完成") TextButton(onClick = pdf::resume) { Text("继续索引") }
     }
     if (query.isBlank()) return
-    var hits by remember(query) { mutableStateOf<List<SearchHit>?>(null) }
-    LaunchedEffect(pdf, query, pdf.indexingNow) {
+    var hits by remember(query,model.revision) { mutableStateOf<List<SearchHit>?>(null) }
+    LaunchedEffect(pdf, query, pdf?.indexingNow, model.revision) {
+        hint = ""
         delay(180)
         try {
             // Search while extraction is still progressing, even with many pages per second.
             do {
-                val active = pdf.indexingNow
-                hits = pdf.search(query)
+                val active = pdf?.indexingNow == true
+                hits = model.search(query)
                 if (active) delay(500)
             } while (active)
         }
         catch (e: CancellationException) { throw e }
-        catch (_: Exception) { hint = "检索失败，请重试" }
+        catch (_: Exception) { hint = "检索失败，请检查页面保存状态后重试" }
     }
     val matches = hits
-    if (matches == null) Text("查找中…")
-    else if (matches.isEmpty()) Text("已索引页面中未找到文字，扫描件可能没有文本层")
+    val ordinals = remember(rows) { rows.withIndex().associate { it.value.id to it.index } }
+    if (matches == null) {
+        if (hint.isEmpty()) Text("查找中…")
+    } else if (matches.isEmpty()) Text(if (pdf == null) "没有匹配的文本框" else "已索引页面中未找到文字，扫描件可能没有文本层")
     else LazyColumn {
-        items(matches, key = { it.pageId }) { hit ->
-            val i = plan.logicalIndex(hit.sourcePdfPageIndex) ?: return@items
+        items(matches, key = { "${it.pageId}/${it.sourcePdfPageIndex}" }) { hit ->
+            val i = ordinals[hit.pageId] ?: return@items
+            val page = if (model.infinite) "无限画布" else "第 ${i+1} 页"
             ListItem(supportingContent = { Text(hit.snippet, maxLines = 4, overflow = TextOverflow.Ellipsis) },
-                modifier = Modifier.clickable { jump(hit.sourcePdfPageIndex) }) { Text("第 ${i+1} 页") }
+                modifier = Modifier.clickable { model.jump(hit) }) {
+                Text(if (hit.textIndex == null) "$page · PDF 原文" else "$page · 文本框")
+            }
         }
     }
 }

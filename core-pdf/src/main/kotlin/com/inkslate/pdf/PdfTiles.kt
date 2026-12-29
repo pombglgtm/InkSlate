@@ -70,6 +70,9 @@ internal class PdfRenderQueue {
     }
 }
 
+/** Identity only. No references to a View, Activity or its lifecycle. */
+class PdfWindow(val dock: Boolean = false)
+
 /** One renderer, queue and cache set per open document. The UI never waits for PDFium. */
 class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
     private val queue = PdfRenderQueue()
@@ -78,6 +81,8 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
     private var quality = PdfQuality.HIGH
     private var generation = 0L
     private var pressure = 0
+    private val single = PdfWindow()
+    private val windows = mutableMapOf<PdfWindow,Set<PdfRasterKey>>()
     private var wanted: Set<PdfRasterKey> = emptySet()
     private fun cache(bytes: Long) = ByteLru<PdfRasterKey, Bitmap>(max(1, bytes)) { it.allocationByteCount.toLong() }
     private val previews = cache(memory.previews)
@@ -90,7 +95,7 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
         quality = value
         generation++
         pressure = 0
-        wanted = emptySet()
+        resetWindows()
         detail.clear()
     }
 
@@ -99,20 +104,32 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
         if (closed || pressure >= 2) return false
         pressure++
         generation++
-        wanted = emptySet()
+        resetWindows()
         previews.clear()
         detail.clear()
         thumbs.clear()
         return true
     }
 
-    @Synchronized fun plan(pages: List<PdfViewport>, width: Int, height: Int): List<PdfRasterKey> {
+    private fun resetWindows() {
+        windows.clear()
+        wanted = emptySet()
+    }
+
+    @Synchronized fun release(owner: PdfWindow) {
+        if (windows.remove(owner) != null) wanted = windows.values.flatten().toSet()
+    }
+
+    @Synchronized fun plan(pages: List<PdfViewport>, width: Int, height: Int,
+                           owner: PdfWindow = single, split: Boolean = false): List<PdfRasterKey> {
         if (closed) return emptyList()
-        val keys = memory.plan(pages, width, height, quality, generation, pressure)
-        wanted = keys.toSet()
+        val thirds = when { owner.dock -> 1; split -> 2; else -> 3 }
+        val keys = memory.plan(pages, width, height, quality, generation, pressure, thirds)
+        windows[owner] = keys.toSet()
+        wanted = if (windows.size == 1) windows.getValue(owner) else windows.values.flatten().toSet()
         // Touch retained visible entries before inserting anything. A stale neighbour is
         // always evicted before a main-page hit, even when only part of a plan is new.
-        keys.forEach { cache(it).get(it) }
+        wanted.forEach { cache(it).get(it) }
         return keys
     }
 
@@ -207,7 +224,11 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
         return withContext(Dispatchers.IO) {
             queue.page(thumbnail = true) {
                 check(!closed)
-                thumbs.get(key) ?: openPage(index).use { checkNotNull(render(it, key, thumbs)) }
+                thumbs.get(key) ?: openPage(index).use {
+                    val result = render(it,key,thumbs)
+                    currentCoroutineContext().ensureActive()
+                    checkNotNull(result)
+                }
             }
         }
     }
@@ -216,7 +237,7 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
     @Synchronized override fun close() {
         if (closed) return
         closed = true
-        wanted = emptySet()
+        resetWindows()
         previews.clear()
         detail.clear()
         thumbs.clear()

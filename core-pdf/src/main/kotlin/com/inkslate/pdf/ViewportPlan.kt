@@ -115,13 +115,14 @@ class PdfMemory(memoryClassMb: Int, maxMemory: Long = Runtime.getRuntime().maxMe
 
     /** Input is the active page followed by its closest neighbours. Never divide by page count. */
     fun plan(pages: List<PdfViewport>, width: Int, height: Int, quality: PdfQuality,
-             generation: Long = 0, pressure: Int = 0): List<PdfRasterKey> {
+             generation: Long = 0, pressure: Int = 0, thirds: Int = 3): List<PdfRasterKey> {
+        require(thirds in 1..3)
         if (width <= 0 || height <= 0 || pages.isEmpty()) return emptyList()
         val visible = pages.take(5).mapNotNull { view -> view.clip(width, height)?.let { view to it } }
         val result = mutableListOf<PdfRasterKey>()
-        var available = detail
-        var previewBytes = previews
-        val reserve = min(4 * MB, previews / (2 * max(1, visible.size)))
+        var available = detail * thirds / 3
+        var previewBytes = previews * thirds / 3
+        val reserve = min(4 * MB, previewBytes / (2 * max(1, visible.size)))
         for ((i, item) in visible.withIndex()) {
             val (view, rect) = item
             val allowance = min(inFlight, previewBytes - reserve * (visible.lastIndex - i))
@@ -141,7 +142,7 @@ class PdfMemory(memoryClassMb: Int, maxMemory: Long = Runtime.getRuntime().maxMe
                 val tr = view.transform
                 val crop = Bounds.of(listOf(tr.world(Vec2(0f, 0f)), tr.world(Vec2(width.toFloat(), height.toFloat()))))
                 val fallback = tiles(view.page, view.width, view.height, crop, tr.scale,
-                    max(base.width, base.height), min(64L, available / MB).toInt()).drop(1)
+                    max(base.width, base.height), min(64L, available / MB).toInt(), dock = thirds == 1).drop(1)
                 for (key in fallback) {
                     result.add(key.copy(generation = generation))
                     available -= key.bytes

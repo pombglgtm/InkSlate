@@ -13,7 +13,9 @@ import kotlin.math.*
 
 internal data class Sheet(val pane: DocumentPaneSession?,val transform: ViewportTransform,
     val width: Float,val height: Float,val template: PageTemplate,val selected: Bounds?,val damaged: Boolean,
-    val pdf: PdfTiles? = null, val keys: List<PdfRasterKey> = emptyList())
+    val pdf: PdfTiles? = null, val keys: List<PdfRasterKey> = emptyList(),
+    val infinite: Boolean = false, val images: SceneImages? = null, val selectedBox: BoxElement? = null,
+    val hiddenId: String? = null,val crop: CropMode? = null)
 internal data class Frame(val sheets: List<Sheet>,val dark: Boolean,val revision: Int)
 
 internal inline fun guardRender(failed: (Throwable) -> Unit, draw: () -> Unit) {
@@ -68,6 +70,7 @@ internal class InkRenderer(
         paint.strokeCap = if (pen.brush == BrushType.HIGHLIGHTER) Paint.Cap.BUTT else Paint.Cap.ROUND
         paint.strokeWidth = pen.width
         paint.style = if (shape.fill) Paint.Style.FILL else Paint.Style.STROKE
+        if (pen.brush == BrushType.DASHED) paint.pathEffect = DashPathEffect(dashPattern(pen.width),0f)
         if (committed && !dark && pen.brush == BrushType.HIGHLIGHTER) paint.blendMode = BlendMode.MULTIPLY
         canvas.drawPath(shape.path,paint)
     }
@@ -138,17 +141,58 @@ internal class InkRenderer(
         canvas.drawRect(box.l,box.t,box.r,box.b,paint)
     }
 
+    private fun content(canvas: Canvas,item: BoxElement,dark: Boolean,images: SceneImages?,uncropped: Boolean) {
+        when (item) {
+            is TextElement -> RichDrawing.text(canvas,item,inkColor(item.colorArgb,dark))
+            is ShapeElement -> RichDrawing.shape(canvas,item,inkColor(item.colorArgb,dark))
+            is ImageElement -> RichDrawing.image(canvas,
+                if (uncropped) item.copy(cropRect=null,cropPolygon=null) else item,images?.get(item.assetName))
+            is ExcerptCardElement -> Unit
+        }
+    }
+
+    private fun controls(canvas: Canvas,item: BoxElement,scale: Float,crop: CropMode?,trace: List<Vec2> = emptyList()) {
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.color = 0xff247be2.toInt()
+        paint.strokeWidth = 2f/scale
+        paint.style = Paint.Style.STROKE
+        val handles = if (item is ImageElement && crop != null) {
+            val nodes = item.cropHandles()
+            val mask = if (crop == CropMode.RECTANGLE) nodes.take(4) else trace.ifEmpty { item.outline }
+            val path = line(mask,trace.isEmpty()).apply { fillType = Path.FillType.EVEN_ODD }
+            if (mask.size >= 3) {
+                val saved = canvas.save()
+                try {
+                    canvas.clipPath(line(item.handles(),true))
+                    canvas.clipOutPath(path)
+                    canvas.drawColor(0x660a1735)
+                } finally { canvas.restoreToCount(saved) }
+            }
+            canvas.drawPath(path,paint)
+            if (crop == CropMode.RECTANGLE) nodes else emptyList()
+        } else item.handles()
+        for (point in handles) {
+            paint.style = Paint.Style.FILL
+            paint.color = Color.WHITE
+            canvas.drawCircle(point.x,point.y,6f/scale,paint)
+            paint.color = 0xff247be2.toInt()
+            paint.style = Paint.Style.STROKE
+            canvas.drawCircle(point.x,point.y,6f/scale,paint)
+        }
+    }
+
     private inline fun page(canvas: Canvas, bufferWidth: Int, bufferHeight: Int,
-        tr: ViewportTransform, width: Float, height: Float, draw: () -> Unit) {
+        tr: ViewportTransform, width: Float, height: Float, infinite: Boolean, draw: () -> Unit) {
         if (bufferWidth <= 0 || bufferHeight <= 0 || width !in 1f..100000f || height !in 1f..100000f) return
         // Reject offscreen pages before passing large translations to Skia.
-        if (tr.offset.x >= bufferWidth || tr.offset.y >= bufferHeight ||
-            tr.offset.x + width * tr.scale <= 0f || tr.offset.y + height * tr.scale <= 0f) return
+        if (!infinite && (tr.offset.x >= bufferWidth || tr.offset.y >= bufferHeight ||
+            tr.offset.x + width * tr.scale <= 0f || tr.offset.y + height * tr.scale <= 0f)) return
         val depth = canvas.save()
         try {
             canvas.translate(tr.offset.x,tr.offset.y)
             canvas.scale(tr.scale,tr.scale)
-            if (canvas.clipRect(0f,0f,width,height)) draw()
+            if (infinite || canvas.clipRect(0f,0f,width,height)) draw()
         } finally {
             canvas.restoreToCount(depth)
         }
@@ -157,12 +201,16 @@ internal class InkRenderer(
     override fun onDrawFrontBufferedLayer(canvas: Canvas,bufferWidth: Int,bufferHeight: Int,param: Segment) {
         guardRender({ failed("front", it) }) {
             val plan = front.plan(param) ?: return
-            page(canvas, bufferWidth, bufferHeight, param.transform, param.width, param.height) {
+            page(canvas, bufferWidth, bufferHeight, param.transform, param.width, param.height,param.infinite) {
                 val box = plan.dirty
                 if (box.l >= box.r || box.t >= box.b) return
                 canvas.withClip(box.l,box.t,box.r,box.b) {
                     drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR)
                     when (val preview = param.preview) {
+                        is Preview.Object -> {
+                            content(this,preview.element,param.dark,param.images,preview.crop != null)
+                            if (preview.editing) controls(this,preview.element,param.transform.scale,preview.crop,preview.outline)
+                        }
                         is Preview.Drag -> selection(this,checkNotNull(plan.selection),param.transform.scale)
                         is Preview.Trace -> for (part in plan.parts)
                             drawInk(this,preview.style,shape(preview.style.pen,part),param.dark)
@@ -177,6 +225,28 @@ internal class InkRenderer(
         paint.reset()
         paint.color = if (dark) 0xff3c4953.toInt() else 0xffdce4e7.toInt()
         paint.strokeWidth = 1f
+        if (sheet.infinite) {
+            val scale = sheet.transform.scale
+            val grid = InfiniteCanvas.grid(sheet.transform,Vec2(visible.width*scale,visible.height*scale))
+            val gap = grid.spacing
+            paint.strokeWidth = max(1f,.85f/scale)
+            if (sheet.template == PageTemplate.DOTTED) {
+                val dots = FloatArray(grid.columns.count()*grid.rows.count()*2)
+                var n = 0
+                for (x in grid.columns) for (y in grid.rows) {
+                    dots[n++] = x*gap
+                    dots[n++] = y*gap
+                }
+                paint.strokeCap = Paint.Cap.ROUND
+                paint.strokeWidth = max(3.4f,2f/scale)
+                canvas.drawPoints(dots,paint)
+            } else if (sheet.template != PageTemplate.BLANK) {
+                for (y in grid.rows) canvas.drawLine(visible.l,y*gap,visible.r,y*gap,paint)
+                if (sheet.template == PageTemplate.GRID)
+                    for (x in grid.columns) canvas.drawLine(x*gap,visible.t,x*gap,visible.b,paint)
+            }
+            return
+        }
         val columns = templateTicks(visible.l,visible.r,sheet.width)
         val rows = templateTicks(visible.t,visible.b,sheet.height)
         when (sheet.template) {
@@ -226,7 +296,7 @@ internal class InkRenderer(
         for (sheet in snapshot.sheets) {
             val tr = sheet.transform
             if (sheet.pdf != null) drawPdf(canvas, sheet, snapshot.dark)
-            page(canvas, bufferWidth, bufferHeight, tr, sheet.width, sheet.height) {
+            page(canvas, bufferWidth, bufferHeight, tr, sheet.width, sheet.height,sheet.infinite) {
                 val visible = Bounds.of(listOf(tr.world(Vec2(0f,0f)),tr.world(Vec2(bufferWidth.toFloat(),bufferHeight.toFloat()))))
                 if (sheet.pdf == null) paper(canvas,sheet,visible,snapshot.dark)
                 if (sheet.pane == null) {
@@ -234,10 +304,17 @@ internal class InkRenderer(
                     paint.color = Color.GRAY
                     canvas.drawText(if (sheet.damaged) "此页损坏，已保护原件" else "正在读取…",32f,64f,paint)
                 } else {
-                    val strokes = sheet.pane.visible(visible).filterIsInstance<StrokeElement>()
-                    for (highlight in listOf(true,false)) for (s in strokes)
-                        if ((s.brushType == BrushType.HIGHLIGHTER) == highlight) stroke(canvas,s,snapshot.dark && sheet.pdf == null)
+                    val dark = snapshot.dark && sheet.pdf == null
+                    for (s in sheet.pane.visible(visible)) {
+                        if (s.id == sheet.hiddenId) continue
+                        when (s) {
+                            is StrokeElement -> if (s.brushType != BrushType.LASER) stroke(canvas,s,dark)
+                            is BoxElement -> content(canvas,s,dark,sheet.images,
+                                sheet.crop != null && s.id == sheet.selectedBox?.id)
+                        }
+                    }
                     sheet.selected?.let { selection(canvas,it,tr.scale) }
+                    sheet.selectedBox?.let { controls(canvas,it,tr.scale,sheet.crop) }
                 }
             }
         }

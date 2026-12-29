@@ -21,7 +21,7 @@ internal fun Preset.path(part: Brush.Part): InkPath {
 /** A render command contains values only. In particular it cannot observe a later UI edit. */
 internal data class Segment(
     val gesture: Long, val transform: ViewportTransform, val width: Float, val height: Float,
-    val preview: Preview, val dark: Boolean
+    val preview: Preview, val dark: Boolean, val infinite: Boolean = false, val images: SceneImages? = null
 )
 
 internal data class FrontPlan(
@@ -74,6 +74,17 @@ internal class FrontGeometry {
         fun advance(packet: Segment): FrontPlan? {
             val tr = packet.transform
             val preview = packet.preview
+            if (preview is Preview.Object) {
+                if (preview.sequence <= consumed) return null
+                consumed = preview.sequence
+                val image = preview.element as? ImageElement
+                val extent = if (image == null) preview.element.bounds else Bounds.of(image.handles())
+                val current = extent.expand(16f/tr.scale)
+                val dirty = current.union(previous).union(realBounds).snapOut(tr)
+                realBounds = null
+                previous = current
+                return FrontPlan(dirty)
+            }
             if (preview is Preview.Drag) {
                 if (preview.sequence <= consumed) return null
                 consumed = preview.sequence
@@ -85,7 +96,8 @@ internal class FrontGeometry {
             }
             preview as Preview.Trace
             val style = preview.style
-            val translucent = style.alpha < 1f || (style.pen.color ushr 24) < 255
+            val translucent = style.alpha < 1f || (style.pen.color ushr 24) < 255 ||
+                style.pen.brush == BrushType.DASHED // uninterrupted phase through incremental blocks
             // Round joins, both cap types and the widest pressure/tilt ribbon fit within 0.7w.
             val margin = style.pen.width*.7f + 3f/tr.scale
             fun bounds(p: List<StrokePoint>) =
@@ -95,7 +107,7 @@ internal class FrontGeometry {
             val updates = preview.batch.after(consumed)
             if (window.isEmpty() && updates.isEmpty()) return null
             consumed = preview.batch.sequence
-            if (translucent && updates.isNotEmpty())
+            if (updates.isNotEmpty())
                 realBounds = bounds(updates).union(realBounds)
 
             var damage = previous

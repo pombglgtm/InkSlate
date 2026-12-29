@@ -91,12 +91,33 @@ abstract class LibraryDao {
         insertPages(after.filterNot { it.id in old })
     }
 
-    @Query("SELECT pageId FROM pdf_text WHERE documentId=:doc")
+    // Only PDF source rows use non-negative source indices. A note row is a
+    // derived index of a text box, never part of the PageEntity mapping.
+    @Query("SELECT pageId FROM pdf_text WHERE documentId=:doc AND sourcePdfPageIndex>=0")
     abstract suspend fun indexed(doc: String): List<String>
+    @Query("""SELECT DISTINCT pageId FROM pdf_text
+        WHERE tokens MATCH 'inkslatenote' AND documentId=:doc AND sourcePdfPageIndex<0""")
+    abstract suspend fun annotationPages(doc: String): List<String>
+
+    @Query("DELETE FROM pdf_text WHERE documentId=:doc AND pageId=:id AND sourcePdfPageIndex>=0")
+    protected abstract suspend fun clearSource(doc: String,id: String)
+    @Query("""DELETE FROM pdf_text
+        WHERE tokens MATCH 'inkslatenote' AND documentId=:doc AND pageId=:id AND sourcePdfPageIndex<0""")
+    protected abstract suspend fun clearNotes(doc: String,id: String)
+    @Query("""SELECT content FROM pdf_text WHERE tokens MATCH 'inkslatenote'
+        AND documentId=:doc AND pageId=:id AND sourcePdfPageIndex<0
+        ORDER BY sourcePdfPageIndex DESC""")
+    protected abstract suspend fun notes(doc: String,id: String): List<String>
+
+    @Transaction open suspend fun indexNotes(doc: String,id: String,texts: List<String>) {
+        if (notes(doc,id) == texts || !exists(doc,id)) return
+        clearNotes(doc,id)
+        texts.forEachIndexed { i, text -> saveText(PdfText(doc,id,-1-i,text,"inkslatenote "+tokens(text))) }
+    }
 
     @Transaction open suspend fun indexPage(page: PageEntity, content: String) {
         if (!exists(page.documentId, page.id)) return
-        clearText(page.documentId, page.id)
+        clearSource(page.documentId, page.id)
         saveText(PdfText(page.documentId, page.id, requireNotNull(page.sourcePdfPageIndex), content, tokens(content)))
     }
 
@@ -104,7 +125,7 @@ abstract class LibraryDao {
         substr(t.content,max(1,instr(lower(t.content),lower(:literal))-25),length(:literal)+64) AS snippet
         FROM pdf_text AS t JOIN pages AS p ON p.id=t.pageId AND p.documentId=t.documentId
         WHERE t.documentId=:doc AND t.tokens MATCH :match AND instr(lower(t.content),lower(:literal))>0
-        ORDER BY p.pageIndex""")
+        ORDER BY p.pageIndex, t.sourcePdfPageIndex DESC""")
     protected abstract suspend fun hits(doc: String, match: String, literal: String): List<SearchHit>
 
     open suspend fun search(doc: String, query: String): List<SearchHit> {

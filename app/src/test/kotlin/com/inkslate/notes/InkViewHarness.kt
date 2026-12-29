@@ -37,7 +37,8 @@ class TestInkTransaction {
 }
 
 /** Real InkView, events and Android lifecycle, with a controllable replacement for the GPU. */
-internal class InkViewHarness(model: NotebookModel, start: Boolean = true) : AutoCloseable {
+internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock: Boolean = false,
+                              val lifecycle: EditorLifecycle = EditorLifecycle()) : AutoCloseable {
     private val screen = Robolectric.buildActivity(Activity::class.java).setup()
     private val texture = SurfaceTexture(0)
     private var target = Surface(texture)
@@ -53,10 +54,8 @@ internal class InkViewHarness(model: NotebookModel, start: Boolean = true) : Aut
     val view = InkView(screen.get(), surface) { child, painter ->
         Buffers(painter, child.width, child.height).also(history::add)
     }
-    val lifecycle = EditorLifecycle()
-
     init {
-        view.bind(model, lifecycle)
+        view.bind(model, lifecycle,dock)
         screen.get().setContentView(view)
         if (start) {
             advance()

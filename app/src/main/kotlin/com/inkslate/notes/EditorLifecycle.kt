@@ -6,11 +6,30 @@ package com.inkslate.notes
  */
 internal class EditorLifecycle {
     private var finishActive: (() -> Unit)? = null
+    private var main: InkView? = null
+    private var dock: InkView? = null
+    private var finishDock: (() -> Unit)? = null
+    fun bind(view: InkView,lower: Boolean,finish: () -> Unit) {
+        if (lower) { dock = view; finishDock = finish }
+        else { main = view; attach(finish) }
+    }
+    fun unbind(view: InkView) {
+        if (dock === view) { dock = null; finishDock = null }
+        if (main === view) main = null
+    }
+    fun peer(view: InkView): InkView? = when (view) {
+        main -> dock
+        dock -> main
+        else -> null
+    }
     fun attach(finish: () -> Unit) { finishActive = finish }
     fun detach(finish: () -> Unit) {
         if (finishActive === finish) finishActive = null
     }
-    fun finishInput() { finishActive?.invoke() }
+    fun finishInput() {
+        try { finishDock?.invoke() }
+        finally { finishActive?.invoke() }
+    }
     fun stop(flush: () -> Unit) {
         try {
             finishInput()

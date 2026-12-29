@@ -14,6 +14,8 @@ import java.util.UUID
 import kotlinx.coroutines.*
 
 internal const val PDF_DOCUMENT = "PDF_DOCUMENT"
+internal const val PAGED_NOTEBOOK = "PAGED_NOTEBOOK"
+internal const val INFINITE_CANVAS = "INFINITE_CANVAS"
 
 internal fun PageEntity.planned() =
     PlannedPage(id, sourcePdfPageIndex, width, height, PageTemplate.valueOf(template))
@@ -126,10 +128,19 @@ internal fun InkApplication.createdDocument(uri: Uri, kind: Output) = CreatedDoc
 
 internal suspend fun generateExport(
     stage: File, kind: Output, source: File?, plan: DocumentPagePlan,
-    scene: suspend (PlannedPage) -> PageScene, progress: (String) -> Unit
+    scene: suspend (PlannedPage) -> PageScene,
+    assets: ImageAssets? = null, infinite: Boolean = false, progress: (String) -> Unit
 ) {
-    val onPage = { n: Int -> progress("正在导出 $n / ${plan.pages.size}") }
-    if (kind == Output.VECTOR) VectorExport.write(source, plan, stage, scene, onPage)
-    else PngExport.write(source, plan, stage, scene, onPage)
+    val board = if (infinite) {
+        require(source == null)
+        checkNotNull(InfiniteCanvas.export(scene(plan.pages.single()))) { "画布为空，请先添加内容" }
+    } else null
+    val sheets = if (board == null) plan else DocumentPagePlan(listOf(
+        plan.pages.single().copy(width=board.width,height=board.height)))
+    val current: suspend (PlannedPage) -> PageScene = { board ?: scene(it) }
+    val onPage = { n: Int -> progress("正在导出 $n / ${sheets.pages.size}") }
+    val image = { name: String -> checkNotNull(assets) { "缺少图片资源" }.read(name) }
+    if (kind == Output.VECTOR) VectorExport.write(source, sheets, stage, current, image, onPage)
+    else PngExport.write(source, sheets, stage, current, image, onPage)
     progress("正在写入文件")
 }

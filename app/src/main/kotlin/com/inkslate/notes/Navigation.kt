@@ -53,6 +53,8 @@ internal class PageLayout(
 
     fun stride(view: ViewportTransform) = view.scale*paper.y + gap
 
+    fun centered(index: Int,view: ViewportTransform) = constrain(index,view)
+
     private fun distance(from: Int, to: Int, scale: Float): Float =
         (strip?.distance(from, to) ?: ((to-from) * paper.y)) * scale + (to-from) * gap
 

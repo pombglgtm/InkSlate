@@ -16,7 +16,9 @@ data class PdfText(
 )
 
 data class PageCount(val documentId: String, val total: Int)
-data class SearchHit(val pageId: String, val sourcePdfPageIndex: Int, val snippet: String)
+data class SearchHit(val pageId: String, val sourcePdfPageIndex: Int, val snippet: String) {
+    val textIndex get() = if (sourcePdfPageIndex < 0) -1-sourcePdfPageIndex else null
+}
 
 // Safe FTS candidates even for punctuation, operators and unsegmented Chinese. SQLite
 // verifies the literal contiguous substring after the token intersection.
