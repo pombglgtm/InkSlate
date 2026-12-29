@@ -8,15 +8,39 @@ import android.os.Looper
 import android.view.*
 import android.view.MotionEvent.*
 import androidx.core.view.children
+import androidx.graphics.surface.SurfaceControlCompat
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.RealObject
+
+/** Only replace the platform compositor. AndroidX and InkRenderer still latch and consume tickets. */
+@Implements(SurfaceControl.Transaction::class)
+class TestInkTransaction {
+    @RealObject private lateinit var transaction: SurfaceControl.Transaction
+    private val listeners = mutableListOf<Runnable>()
+
+    @Implementation fun addTransactionCommittedListener(
+        executor: Executor, listener: SurfaceControl.TransactionCommittedListener
+    ): SurfaceControl.Transaction {
+        listeners.add(Runnable { executor.execute { listener.onTransactionCommitted() } })
+        return transaction
+    }
+
+    @Implementation fun apply() {
+        listeners.forEach { it.run() }
+        listeners.clear()
+    }
+}
 
 /** Real InkView, events and Android lifecycle, with a controllable replacement for the GPU. */
-internal class InkViewHarness(model: NotebookModel) : AutoCloseable {
+internal class InkViewHarness(model: NotebookModel, start: Boolean = true) : AutoCloseable {
     private val screen = Robolectric.buildActivity(Activity::class.java).setup()
     private val texture = SurfaceTexture(0)
-    private val target = Surface(texture)
+    private var target = Surface(texture)
     private val surface = object : SurfaceView(screen.get()) {
         private val delegate = super.getHolder()
         private val forwarding = object : SurfaceHolder by delegate {
@@ -26,23 +50,27 @@ internal class InkViewHarness(model: NotebookModel) : AutoCloseable {
     }
     val history = mutableListOf<Buffers>()
     val current get() = history.last()
-    val view = InkView(screen.get(), surface) { _, painter -> Buffers(painter).also(history::add) }
+    val view = InkView(screen.get(), surface) { child, painter ->
+        Buffers(painter, child.width, child.height).also(history::add)
+    }
     val lifecycle = EditorLifecycle()
 
     init {
         view.bind(model, lifecycle)
         screen.get().setContentView(view)
-        advance()
-        view.layout(0, 0, 800, 1080)
-        advance()
+        if (start) {
+            advance()
+            resize(800, 1080)
+        }
     }
 
-    class Buffers(val painter: InkRenderer) : InkBuffers {
+    class Buffers(val painter: InkRenderer, val width: Int, val height: Int) : InkBuffers {
         val tickets = mutableListOf<Long>()
         val commits = mutableListOf<Boolean>()
         val previews = mutableListOf<Segment>()
         val frames = mutableListOf<Frame>()
         var released = false
+        var inkAtRelease: Int? = null
         var fail = false
         override fun front(segment: Segment) {
             check(!released)
@@ -56,11 +84,43 @@ internal class InkViewHarness(model: NotebookModel) : AutoCloseable {
             if (fail) throw IllegalStateException("synthetic submit error")
         }
         override fun cancel() = Unit
-        override fun release() { released = true }
+        override fun release() {
+            check(!released)
+            inkAtRelease = painter.frame.sheets.firstOrNull()?.pane?.scene?.elements?.size
+            released = true
+        }
         fun present() = painter.presented(tickets.last())
+
+        fun record() = painter.onDrawMultiBufferedLayer(Canvas(), width, height, emptyList())
+
+        fun presentRecorded() {
+            val control = SurfaceControlCompat.Builder().setName("test ink").build()
+            try {
+                SurfaceControlCompat.Transaction().use { transaction ->
+                    painter.onMultiBufferedLayerRenderComplete(control, control, transaction)
+                    transaction.commit()
+                }
+            } finally { control.release() }
+        }
     }
 
     fun advance(ms: Long = 40L) = shadowOf(Looper.getMainLooper()).idleFor(ms, TimeUnit.MILLISECONDS)
+
+    fun resize(width: Int, height: Int) {
+        fun exact(value: Int) = View.MeasureSpec.makeMeasureSpec(value, View.MeasureSpec.EXACTLY)
+        view.measure(exact(width), exact(height))
+        view.layout(0, 0, width, height)
+        surfaceChanged(width, height)
+    }
+
+    fun surfaceChanged(width: Int, height: Int, valid: Boolean = true) {
+        if (!valid) target.release() else if (!target.isValid) target = Surface(texture)
+        if (width > 0 && height > 0) surface.layout(0, 0, width, height)
+        shadowOf(surface).fakeSurfaceHolder.callbacks.toList().forEach {
+            it.surfaceChanged(surface.holder, 1, width, height)
+        }
+        advance()
+    }
 
     fun recreateSurface() {
         val callbacks = shadowOf(surface).fakeSurfaceHolder.callbacks.toList()

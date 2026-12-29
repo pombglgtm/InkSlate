@@ -55,13 +55,14 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
                     Action(Icons.Default.ChevronLeft,"上一页",enabled=index>0) { lifecycle.finishInput(); model.jump(index-1) }
                     Text("${index+1} / $total",style=MaterialTheme.typography.labelLarge)
                     Action(Icons.Default.ChevronRight,"下一页",enabled=index+1<total) { lifecycle.finishInput(); model.jump(index+1) }
-                    Action(Icons.AutoMirrored.Filled.NoteAdd,"加页") { lifecycle.finishInput(); model.addPage() }
-                    Action(Icons.Default.DeleteOutline,"删页",enabled=total>1) { removing=true }
+                    Action(Icons.AutoMirrored.Filled.NoteAdd,"加页",enabled=!model.busy) { lifecycle.finishInput(); model.addPage() }
+                    Action(Icons.Default.DeleteOutline,"删页",enabled=!model.busy && total>1) { removing=true }
                     Action(if (model.continuous) Icons.Default.SwapVert else Icons.Default.SwapHoriz,
                         if (model.continuous) "切换横向翻页" else "切换纵向连续滚动",
                         caption=if (model.continuous) "纵滚" else "横翻") { lifecycle.finishInput(); model.toggleLayout() }
                     Box {
-                        Action(Icons.Default.GridOn,"纸张模板",enabled=model.pages.getOrNull(index)?.sourcePdfPageIndex == null) { showTemplate=true }
+                        Action(Icons.Default.GridOn,"纸张模板",
+                            enabled=!model.busy && model.pages.getOrNull(index)?.sourcePdfPageIndex == null) { showTemplate=true }
                         DropdownMenu(showTemplate,{showTemplate=false}) {
                             PageTemplate.entries.forEach { template ->
                                 DropdownMenuItem({ Text(templateLabels[template.ordinal]) },{

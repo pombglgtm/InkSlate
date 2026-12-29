@@ -62,6 +62,24 @@ internal class InkView(context: Context,
     private var anchor = 0
     private var reset = -1
     private var surfaceReady = false
+    private var surfaceWidth = 0
+    private var surfaceHeight = 0
+
+    private fun bindSurface(holder: SurfaceHolder, width: Int, height: Int) {
+        val valid = width > 0 && height > 0 && holder.surface?.isValid == true
+        if (!valid) return stopSurface()
+        if (display.ready) {
+            if (width == surfaceWidth && height == surfaceHeight) return
+            // Our callback runs first. Retire AndroidX before it swaps controls and can
+            // drop the old draw's completion, leaving a ticket in this renderer's FIFO.
+            stopSurface()
+        }
+        surfaceReady = true
+        surfaceWidth = width
+        surfaceHeight = height
+        startSurface()
+    }
+
     private fun startSurface(retryRequested: Boolean = false) {
         if (!surfaceReady || !isAttachedToWindow) return
         if (!retryRequested && retry.isVisible) return
@@ -72,18 +90,18 @@ internal class InkView(context: Context,
     }
     private val surfaceEvents = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) { display.invalidate() }
-        override fun surfaceChanged(holder: SurfaceHolder,format: Int,width: Int,height: Int) {
-            surfaceReady = width > 0 && height > 0 && holder.surface?.isValid == true
-            finishForStop()
-            if (surfaceReady) startSurface() else stopSurface()
-        }
+        override fun surfaceChanged(holder: SurfaceHolder,format: Int,width: Int,height: Int) =
+            bindSurface(holder, width, height)
         override fun surfaceDestroyed(holder: SurfaceHolder) = stopSurface()
     }
 
     private fun stopSurface() {
         surfaceReady = false
+        surfaceWidth = 0
+        surfaceHeight = 0
         retry.isVisible = false
         requests?.clear()
+        // Finishing ink updates the page and queues a save. Never commit it to old buffers.
         display.stop()
         finishForStop()
     }
@@ -129,9 +147,8 @@ internal class InkView(context: Context,
                 if (current(pdf)) model.message = if (e is OutOfMemoryError) "内存不足，请降低缩放倍率"
                     else "PDF 局部渲染失败，请调整缩放后重试"
             })
-        surfaceReady = surface.holder.surface?.isValid == true
         surface.holder.addCallback(surfaceEvents)
-        if (surfaceReady) startSurface()
+        bindSurface(surface.holder, surface.width, surface.height)
     }
 
     override fun onDetachedFromWindow() {
@@ -156,8 +173,11 @@ internal class InkView(context: Context,
 
     override fun onSizeChanged(w: Int,h: Int,oldw: Int,oldh: Int) {
         super.onSizeChanged(w,h,oldw,oldh)
-        if (!::model.isInitialized || w == 0 || h == 0 || model.pages.isEmpty()) return
-        finishForStop()
+        if (!::model.isInitialized) return
+        // This parent may resize before its MATCH_PARENT SurfaceView dispatches surfaceChanged.
+        if (display.ready && (w != surfaceWidth || h != surfaceHeight)) stopSurface()
+        else finishForStop()
+        if (w <= 0 || h <= 0 || model.pages.isEmpty()) return
         if (oldw > 0 && oldh > 0 && reset == model.reset && anchor in model.pages.indices) {
             tr = layoutForBook().reflow(anchor,Vec2(oldw.toFloat(),oldh.toFloat()),tr)
         } else fit()

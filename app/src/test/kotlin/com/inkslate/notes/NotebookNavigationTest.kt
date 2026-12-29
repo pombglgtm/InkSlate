@@ -3,9 +3,11 @@ package com.inkslate.notes
 import android.os.Looper
 import android.view.MotionEvent.*
 import android.widget.Button
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.core.view.children
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.room.withTransaction
 import com.inkslate.canvas.*
 import com.inkslate.storage.*
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -101,6 +103,54 @@ class NotebookNavigationTest {
         model.jump(5)
         await { model.active?.pageId == "p5" }
         assertEquals(5, model.index)
+    }
+
+    @Test
+    @Config(qualifiers = "w840dp-h1100dp")
+    fun busyPageActionsDisableTogetherAndRestoreOnlyAvailableCommands() {
+        model.insertPage(1, PageTemplate.DOTTED, 0)
+        await { !model.busy && model.active != null }
+        fun ComposePanel.expect(add: Boolean, remove: Boolean, paper: Boolean) {
+            idle()
+            for ((name, enabled) in listOf("加页" to add, "删页" to remove, "纸张模板" to paper))
+                assertEquals(name, enabled, SemanticsProperties.Disabled !in label(name))
+        }
+        val life = EditorLifecycle()
+        ComposePanel { Editor(model, doc, life) {} }.use { editor ->
+            editor.expect(true, true, true)
+            // Keep a real write queued while the editor recomposes, independent of host speed.
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            runBlocking {
+                val lock = launch(Dispatchers.IO) {
+                    app.library.withTransaction {
+                        entered.complete(Unit)
+                        release.await()
+                    }
+                }
+                try {
+                    withTimeout(5000) { entered.await() }
+                    model.rename(doc.id, "renamed", false)
+                    editor.expect(false, false, false)
+                    assertTrue(model.busy)
+                } finally {
+                    release.complete(Unit)
+                    lock.join()
+                }
+            }
+            await { !model.busy }
+            editor.expect(true, true, true)
+            editor.click("下一页")
+            await { !model.busy && model.index == 2 }
+            editor.expect(true, true, false)
+        }
+        model.leave()
+        await { !model.busy && model.book == null }
+        model.create("Single", PaperSize.A4, 600f, 800f, PageTemplate.BLANK)
+        await { !model.busy && model.active != null }
+        ComposePanel { Editor(model, model.book!!, life) {} }.use {
+            it.expect(true, false, true)
+        }
     }
 
     @Test
@@ -251,6 +301,152 @@ class NotebookNavigationTest {
             model.jump(5)
             await { model.active?.pageId == "p5" }
             assertEquals(2, runBlocking(Dispatchers.IO) { app.store.read(doc.id, "p0").scene!!.elements.size })
+        }
+    }
+
+    @Test fun resizeZeroAtAttachAndInvalidHolderWaitForANonzeroValidSurface() {
+        InkViewHarness(model, start = false).use { h ->
+            assertTrue("no renderer before measurement", h.history.isEmpty())
+            h.resize(800, 1080)
+            assertEquals(1, h.history.size)
+            assertEquals(800 to 1080, h.current.width to h.current.height)
+            for ((w, height, valid) in listOf(Triple(0, 0, true), Triple(800, 0, true),
+                Triple(0, 1080, true), Triple(800, 1080, false))) {
+                val old = h.current
+                val count = h.history.size
+                h.surfaceChanged(w, height, valid)
+                assertTrue(old.released)
+                h.advance(3100)
+                assertEquals(count, h.history.size)
+                h.surfaceChanged(800, 1080)
+                assertEquals(count + 1, h.history.size)
+                assertEquals(1, h.current.tickets.size)
+                assertFalse(h.current.released)
+            }
+        }
+    }
+
+    @Test fun resizeSameSizeNotificationLeavesAnActiveStrokeAlone() {
+        InkViewHarness(model).use { h ->
+            val old = h.current
+            h.event(1000, ACTION_DOWN, true, 160f to 200f)
+            h.surfaceChanged(800, 1080)
+            assertSame(old, h.current)
+            assertFalse(old.released)
+            assertTrue("still writing", model.active!!.scene.elements.isEmpty())
+            h.event(1020, ACTION_UP, true, 170f to 210f)
+            val stroke = model.active!!.scene.elements.single() as StrokeElement
+            assertEquals(listOf(1000L, 1020L), stroke.points.map { it.timestampMs })
+        }
+    }
+
+    @Test fun resizeParentLayoutRetiresIdleBuffersBeforeFinishingTheStroke() {
+        InkViewHarness(model).use { h ->
+            val old = h.current
+            old.present()
+            h.advance()
+            h.event(1000, ACTION_DOWN, true, 160f to 200f)
+            h.event(1010, ACTION_MOVE, true, 170f to 210f)
+            h.resize(720, 980)
+            assertFalse("no commit to the outgoing Surface", old.commits.contains(true))
+            assertTrue(old.released)
+            assertEquals(0, old.inkAtRelease)
+            assertEquals(2, h.history.size)
+            assertEquals(720 to 980, h.current.width to h.current.height)
+            assertEquals(listOf(false), h.current.commits)
+            val pane = model.active!!
+            assertEquals(Vec2(720f, 980f), pane.viewportSize)
+            assertEquals(pane.viewport, h.current.frames.single().sheets.first { it.pane === pane }.transform)
+            assertEquals(1, pane.scene.elements.size)
+        }
+    }
+
+    @Test fun resizeDragAcrossOldCommitDeadlinesNeverSpendsTheRecoveryBudget() {
+        InkViewHarness(model).use { h ->
+            h.current.present()
+            h.advance()
+            h.stroke(1000)
+            assertTrue(h.current.commits.last())
+            h.event(1100, ACTION_DOWN, true, 152f to 180f)
+            // The first transaction is an ink commit. Never deliver any retired completion.
+            repeat(8) { i ->
+                val old = h.current
+                old.record()
+                h.advance(1600)
+                assertFalse("another generation's timeout fired", old.released)
+                h.resize(790 - 10 * i, 1070 - 10 * i)
+                assertTrue(old.released)
+                assertEquals(i + 2, h.history.size)
+                assertEquals(listOf(false), h.current.commits)
+            }
+            h.current.present()
+            h.advance(3100)
+            assertEquals(9, h.history.size)
+            assertFalse(h.current.released)
+            assertFalse(h.view.children.filterIsInstance<Button>().single().isShown)
+            val scene = model.active!!.scene
+            assertEquals(listOf(listOf(1000L, 1010L, 1020L), listOf(1100L)),
+                scene.elements.map { (it as StrokeElement).points.map { p -> p.timestampMs } })
+            assertEquals(FlushResult.SAVED, model.flushBlocking())
+            assertEquals(scene, runBlocking(Dispatchers.IO) { app.store.read(doc.id, "p0").scene })
+        }
+    }
+
+    @Test
+    @Config(shadows = [TestInkTransaction::class])
+    fun resizeWithoutDestroyDiscardsUnconfirmedDrawsAndAcknowledgesFirstZoomAndInk() {
+        InkViewHarness(model).use { h ->
+            val pane = model.active!!
+            h.event(1000, ACTION_DOWN, true, 160f to 200f)
+            h.event(1010, ACTION_MOVE, true, 170f to 210f)
+            assertTrue(h.current.previews.isNotEmpty())
+            // Only the holder changes. Leave the scene drawn, with no completion or destruction.
+            for ((w, height) in listOf(780 to 1080, 780 to 980, 760 to 940, 800 to 1080)) {
+                val old = h.current
+                old.record()
+                h.surfaceChanged(w, height)
+                assertTrue("retire a drawn but unconfirmed renderer on resize", old.released)
+                assertNotSame(old.painter, h.current.painter)
+                assertEquals(w to height, h.current.width to h.current.height)
+                assertEquals(listOf(false), h.current.commits)
+                assertEquals(1, pane.scene.elements.size)
+            }
+            assertEquals(5, h.history.size)
+            assertEquals(0, h.history.first().inkAtRelease)
+            h.event(1020, ACTION_UP, true, 180f to 212f)
+            val stroke = pane.scene.elements.single() as StrokeElement
+            assertEquals(listOf(1000L, 1010L), stroke.points.map { it.timestampMs })
+            assertEquals(FlushResult.SAVED, model.flushBlocking())
+            fun saved() = runBlocking(Dispatchers.IO) { app.store.read(doc.id, "p0").scene }
+            assertEquals(pane.scene, saved())
+
+            val fresh = h.current
+            fresh.record()
+            val scale = pane.viewport.scale
+            h.pinch(1800)
+            h.history.dropLast(1).reversed().forEach { it.presentRecorded() }
+            h.advance()
+            assertEquals("old confirmations cannot release the new flight", 1, fresh.frames.size)
+            fresh.presentRecorded()
+            h.advance()
+            assertEquals(2, fresh.frames.size)
+            val zoom = fresh.frames.last().sheets.first { it.pane === pane }.transform
+            assertTrue(zoom.scale > scale * 2)
+            assertEquals(pane.viewport, zoom)
+            fresh.record()
+            fresh.presentRecorded()
+            h.advance()
+            h.stroke(2500)
+            assertEquals(listOf(false, false, true), fresh.commits)
+            fresh.record()
+            fresh.presentRecorded()
+            h.advance(3100)
+            assertEquals("no stale timeout or rebuild", 5, h.history.size)
+            assertFalse(fresh.released)
+            assertFalse(h.view.children.filterIsInstance<Button>().single().isShown)
+            assertEquals(2, pane.scene.elements.size)
+            assertEquals(FlushResult.SAVED, model.flushBlocking())
+            assertEquals(pane.scene, saved())
         }
     }
 
