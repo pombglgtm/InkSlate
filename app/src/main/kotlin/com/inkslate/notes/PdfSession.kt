@@ -1,6 +1,8 @@
 package com.inkslate.notes
 
+import android.content.ContentResolver
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.compose.runtime.*
 import com.inkslate.canvas.*
@@ -100,40 +102,33 @@ internal suspend fun InkApplication.importDocument(
     }
 }
 
-internal enum class Output(val label: String, val suffix: String) {
-    VECTOR("批注 PDF · 保留原文", ".pdf"), PAGE("当前页 PNG", ".png"), STRIP("全部页面长图 PNG", "-长图.png")
-}
-
 internal suspend fun InkApplication.readScene(doc: String, page: PlannedPage): PageScene {
     val read = store.read(doc, page.pageId)
     check(read.status != LoadStatus.DAMAGED) { "页面损坏，已停止导出" }
     return read.scene ?: PageScene(page.pageId, page.width, page.height)
 }
 
-internal suspend fun InkApplication.exportDocument(
-    uri: Uri, kind: Output, source: File?, plan: DocumentPagePlan,
+internal fun InkApplication.createdDocument(uri: Uri, kind: Output) = CreatedDocument(
+    newStage = { File.createTempFile("export-", kind.suffix, cacheDir) },
+    open = { contentResolver.openOutputStream(uri, "wt") },
+    delete = { DocumentsContract.deleteDocument(contentResolver, uri) },
+    protectedTarget = {
+        // Only CreateDocument grants ownership. Reject a provider that returns existing content.
+        uri.scheme != ContentResolver.SCHEME_CONTENT || try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+                val column = it.getColumnIndex(OpenableColumns.SIZE)
+                column >= 0 && it.moveToFirst() && !it.isNull(column) && it.getLong(column) > 0
+            } == true
+        } catch (_: Exception) { false } // Some write-only providers expose no size.
+    }
+)
+
+internal suspend fun generateExport(
+    stage: File, kind: Output, source: File?, plan: DocumentPagePlan,
     scene: suspend (PlannedPage) -> PageScene, progress: (String) -> Unit
 ) {
-    val stage = File.createTempFile("export-", kind.suffix, cacheDir)
-    try {
-        val onPage = { n: Int -> progress("正在导出 $n / ${plan.pages.size}") }
-        if (kind == Output.VECTOR) VectorExport.write(source, plan, stage, scene, onPage)
-        else PngExport.write(source, plan, stage, scene, onPage)
-        currentCoroutineContext().ensureActive()
-        progress("正在写入文件")
-        // Only open the destination once the complete document has been produced.
-        check(stage.length() > 0)
-        requireNotNull(contentResolver.openOutputStream(uri, "wt")).use { output ->
-            stage.inputStream().use { input ->
-                val buffer = ByteArray(65536)
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    output.write(buffer, 0, count)
-                }
-                output.flush()
-            }
-        }
-    } finally { stage.delete() }
+    val onPage = { n: Int -> progress("正在导出 $n / ${plan.pages.size}") }
+    if (kind == Output.VECTOR) VectorExport.write(source, plan, stage, scene, onPage)
+    else PngExport.write(source, plan, stage, scene, onPage)
+    progress("正在写入文件")
 }

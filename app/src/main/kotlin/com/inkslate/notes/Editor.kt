@@ -24,7 +24,8 @@ import com.inkslate.storage.DocumentEntity
 private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT("左边"),RIGHT("右边") }
 private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff8043a4,0xffffbf25,0xff83db75,0xffed70b0).map(Long::toInt)
 
-@Composable internal fun Editor(model: NotebookModel,doc: DocumentEntity,lifecycle: EditorLifecycle) {
+@Composable internal fun Editor(model: NotebookModel,doc: DocumentEntity,lifecycle: EditorLifecycle,
+    export: (Output) -> Unit) {
     var dock by rememberSaveable { mutableStateOf(Dock.TOP) }
     var removing by remember { mutableStateOf(false) }
     var showTemplate by remember { mutableStateOf(false) }
@@ -50,7 +51,7 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                     style=MaterialTheme.typography.titleMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
                 Row(Modifier.weight(4f).horizontalScroll(rememberScrollState()),
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
-                    DocumentTools(model,doc)
+                    DocumentTools(model,doc,export)
                     Action(Icons.Default.ChevronLeft,"上一页",enabled=index>0) { model.jump(index-1) }
                     Text("${index+1} / $total",style=MaterialTheme.typography.labelLarge)
                     Action(Icons.Default.ChevronRight,"下一页",enabled=index+1<total) { model.jump(index+1) }
@@ -60,7 +61,7 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                         if (model.continuous) "切换横向翻页" else "切换纵向连续滚动",
                         caption=if (model.continuous) "纵滚" else "横翻") { model.toggleLayout() }
                     Box {
-                        Action(Icons.Default.GridOn,"纸张模板",enabled=model.pages[index].sourcePdfPageIndex == null) { showTemplate=true }
+                        Action(Icons.Default.GridOn,"纸张模板",enabled=model.pages.getOrNull(index)?.sourcePdfPageIndex == null) { showTemplate=true }
                         DropdownMenu(showTemplate,{showTemplate=false}) {
                             PageTemplate.entries.forEach { template ->
                                 DropdownMenuItem({ Text(templateLabels[template.ordinal]) },{

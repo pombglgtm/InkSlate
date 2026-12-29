@@ -10,7 +10,11 @@ import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import java.io.*
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.IdentityHashMap
 import kotlinx.coroutines.*
@@ -30,6 +34,22 @@ internal fun PDPage.box(): PdfBox = cropBox.let {
 
 internal fun memory() = MemoryUsageSetting.setupMixed(4L * 1024 * 1024)
 
+/** Called only inside a newly acquired private directory, after syncing and closing the copy. */
+internal fun publishSource(tmp: Path, source: Path, atomicMove: (Path, Path) -> Unit = { from, to ->
+    Files.move(from, to, StandardCopyOption.ATOMIC_MOVE)
+}) {
+    if (!Files.notExists(source, LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(source.toString())
+    try {
+        atomicMove(tmp, source)
+        return
+    } catch (_: AtomicMoveNotSupportedException) {
+        // Same-directory move below. Never replace an existing source.
+    } catch (_: UnsupportedOperationException) {
+        // The file system does not implement ATOMIC_MOVE.
+    }
+    Files.move(tmp, source)
+}
+
 object SourcePdf {
     @Synchronized fun initialize(context: Context) {
         if (!PDFBoxResourceLoader.isReady()) PDFBoxResourceLoader.init(context.applicationContext)
@@ -48,9 +68,12 @@ object SourcePdf {
         Files.createDirectories(directory.parentFile!!.toPath())
         if (!directory.mkdir()) throw PdfException(PdfFailure.IO)
         var committed = false
+        var ownedCopy: File? = null
         var failure = PdfFailure.IO
         try {
             progress("正在复制 PDF")
+            Files.createFile(tmp.toPath())
+            ownedCopy = tmp
             input().use { stream ->
                 tmp.outputStream().use { out ->
                     val buffer = ByteArray(65536)
@@ -64,7 +87,9 @@ object SourcePdf {
                     out.fd.sync()
                 }
             }
-            Files.move(tmp.toPath(), source.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            ensureActive()
+            publishSource(tmp.toPath(), source.toPath())
+            ownedCopy = source
             failure = PdfFailure.INVALID
             val boxes = PDDocument.load(source, memory()).use { pdf ->
                 if (pdf.isEncrypted) throw PdfException(PdfFailure.ENCRYPTED)
@@ -98,8 +123,7 @@ object SourcePdf {
             throw PdfException(failure, e)
         } finally {
             if (!committed) {
-                tmp.delete()
-                source.delete()
+                ownedCopy?.delete()
                 directory.delete()
             }
         }

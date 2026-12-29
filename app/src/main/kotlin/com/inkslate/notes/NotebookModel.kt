@@ -44,6 +44,12 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     var progress by mutableStateOf<String?>(null)
         private set
     private var transfer: Job? = null
+    private var exporting: Uri? = null
+    private val exportFailures = mutableStateListOf<String>()
+    val notice get() = exportFailures.firstOrNull() ?: message
+    fun dismissNotice() {
+        if (exportFailures.isNotEmpty()) exportFailures.removeAt(0) else message = null
+    }
 
     val folders = dao.folders()
     val notebooks = dao.notebooks()
@@ -127,17 +133,38 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         enter(doc)
     }
 
-    internal fun export(uri: Uri, kind: Output, documentId: String, selectedId: String) = transfer {
-        check(book?.id == documentId) { "文档已切换" }
-        if (!canNavigate()) return@transfer
-        val rows = if (kind == Output.PAGE) listOf(pages.single { it.id == selectedId }) else pages
-        val latest = sessions.mapValues { it.value.scene }
-        val source = pdf?.source
-        withContext(Dispatchers.IO) {
-            host.exportDocument(uri, kind, source, rows.plan(),
-                { p -> latest[p.pageId] ?: host.readScene(documentId, p) }) { progress = it }
+    internal fun export(request: ExportRequest, uri: Uri) {
+        if (uri == exporting) return // A duplicate result cannot own an in-flight destination.
+        val occupied = busy
+        if (!occupied) {
+            busy = true
+            exporting = uri
+            message = null
+            progress = "准备文件"
         }
-        message = "已导出 · ${kind.label}"
+        val job = viewModelScope.launchExport(host.createdDocument(uri, request.kind), prepare = {
+            request.validate(occupied, book?.id, ::canNavigate)
+            val rows = if (request.kind == Output.PAGE) {
+                listOf(checkNotNull(pages.find { it.id == request.pageId }) { "页面已删除" })
+            } else pages
+            val latest = sessions.mapValues { it.value.scene }
+            val source = pdf?.source
+            val generate: suspend (File) -> Unit = { stage ->
+                generateExport(stage, request.kind, source, rows.plan(),
+                    { p -> latest[p.pageId] ?: host.readScene(request.documentId, p) }) { progress = it }
+            }
+            generate
+        }) { failure ->
+            if (failure != null) exportFailures.add(failure.message)
+            else message = "已导出 · ${request.kind.label}"
+            if (!occupied) {
+                exporting = null
+                progress = null
+                busy = false
+            }
+        }
+        // A rejected request only owns its new URI, never the running transfer's cancel button.
+        if (!occupied) transfer = job
     }
 
     internal suspend fun thumbnailFor(row: PageEntity): android.graphics.Bitmap {
@@ -181,6 +208,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             dao.insertPage(page(doc,0))
             pages = dao.pages(doc.id)
         }
+        pdf?.close()
         pdf = if (doc.type == PDF_DOCUMENT)
             PdfSession(dao, File(host.filesDir, "documents/${doc.id}/source.pdf"), doc.id) else null
         book = doc
@@ -241,8 +269,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun template(template: PageTemplate) = action {
-        if (pages[index].sourcePdfPageIndex != null) return@action
-        val page = pages[index]
+        val page = pages.getOrNull(index) ?: return@action
+        if (page.sourcePdfPageIndex != null) return@action
         dao.setTemplate(page.id,template.name)
         pages = pages.map { if (it.id == page.id) it.copy(template=template.name) else it }
         refresh()

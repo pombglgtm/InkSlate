@@ -26,17 +26,29 @@ import com.inkslate.pdf.PdfOutlineNode
 import com.inkslate.storage.*
 import kotlinx.coroutines.*
 
-@Composable internal fun DocumentTools(model: NotebookModel, doc: DocumentEntity) {
-    var panel by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
-    var export by remember { mutableStateOf(false) }
-    var kind by rememberSaveable { mutableStateOf(Output.VECTOR) }
-    var pageId by rememberSaveable { mutableStateOf("") }
-    var documentId by rememberSaveable { mutableStateOf("") }
-    val receive: (Uri?) -> Unit = { uri ->
-        if (uri != null) model.export(uri, kind, documentId, pageId)
-    }
+/** Keep the result registered when the editor disappears or the activity is recreated. */
+@Composable internal fun rememberExportLauncher(model: NotebookModel): (Output) -> Unit {
+    val picker = rememberSaveable { ExportPicker() }
+    val receive: (Uri?) -> Unit = { uri -> picker.receive(uri, model::export) }
     val savePdf = rememberLauncherForActivityResult(CreateDocument("application/pdf"), receive)
     val savePng = rememberLauncherForActivityResult(CreateDocument("image/png"), receive)
+    return launch@{ output ->
+        val doc = model.book ?: return@launch
+        val page = model.pages.getOrNull(model.index) ?: return@launch
+        if (!picker.begin(ExportRequest(output, doc.id, page.id))) return@launch
+        try {
+            val launcher = if (output == Output.VECTOR) savePdf else savePng
+            launcher.launch(doc.title + output.suffix)
+        } catch (_: Exception) {
+            receive(null)
+            model.message = "无法打开文件选择器"
+        }
+    }
+}
+
+@Composable internal fun DocumentTools(model: NotebookModel, doc: DocumentEntity, launch: (Output) -> Unit) {
+    var panel by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
+    var export by remember { mutableStateOf(false) }
     Action(Icons.Default.GridView, "页面与目录", enabled = !model.busy) { panel = "pages" }
     if (model.pdf != null) Action(Icons.Default.Search, "搜索原文", enabled = !model.busy) { panel = "search" }
     Box {
@@ -45,11 +57,7 @@ import kotlinx.coroutines.*
             Output.entries.forEach { output ->
                 DropdownMenuItem({ Text(output.label) }, {
                     export = false
-                    kind = output
-                    pageId = model.pages[model.index].id
-                    documentId = doc.id
-                    val launcher = if (output == Output.VECTOR) savePdf else savePng
-                    launcher.launch(doc.title + output.suffix)
+                    launch(output)
                 })
             }
         }

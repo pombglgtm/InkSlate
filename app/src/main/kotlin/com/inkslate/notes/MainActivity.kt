@@ -55,16 +55,17 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     Box(if (full) Modifier.fillMaxSize() else Modifier.fillMaxSize().safeDrawingPadding()) {
                         val doc = model.book
-                        if (doc == null) Shelf(model) else Editor(model,doc,editorLifecycle)
+                        val export = rememberExportLauncher(model)
+                        if (doc == null) Shelf(model) else Editor(model,doc,editorLifecycle,export)
                         if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         model.progress?.let { label ->
                             AlertDialog(onDismissRequest = {}, title = { Text(label) },
                                 text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
                                 confirmButton = { TextButton(onClick = model::cancelTransfer) { Text("取消") } })
                         }
-                        model.message?.let { message ->
+                        model.notice?.let { message ->
                             Snackbar(Modifier.align(Alignment.BottomCenter).padding(16.dp),action = {
-                                TextButton(onClick={ model.message=null }) { Text("知道了") }
+                                TextButton(onClick=model::dismissNotice) { Text("知道了") }
                             }) { Text(message) }
                         }
                     }
