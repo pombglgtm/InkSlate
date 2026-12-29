@@ -56,6 +56,31 @@ import kotlinx.coroutines.*
         model.clearNavigationError()
         panel = "pages"
     }
+    val origin = model.pages.getOrNull(model.index)?.sourcePdfPageIndex
+    val space = model.desk
+    if (origin != null && space != null) {
+        var links by remember(doc.id,origin) { mutableStateOf(false) }
+        Box {
+            Action(Icons.Default.Link,"本页摘录去向",caption="去向") { finishInput(); links=true }
+            if (links) {
+                val targets by produceState<List<Pair<ExcerptLinkEntity,DocumentEntity>>?>(null,doc.id,origin) {
+                    value = model.catalog.backlinks(doc.id,origin).mapNotNull { link ->
+                        model.catalog.document(link.targetDocId)?.takeUnless { it.isTrashed }?.let { link to it }
+                    }
+                }
+                DropdownMenu(true,{ links=false }) {
+                    if (targets.isNullOrEmpty()) DropdownMenuItem(
+                        { Text(if (targets == null) "正在读取" else "本页暂无摘录") },{ links=false })
+                    targets.orEmpty().forEachIndexed { i,(link,target) ->
+                        DropdownMenuItem({ Text("${i+1} · ${target.title}") },{
+                            links=false
+                            space.home.action { space.openCard(link,target) }
+                        })
+                    }
+                }
+            }
+        }
+    }
     Action(Icons.Default.Search, "文档搜索", enabled = !model.busy) {
         finishInput()
         model.clearNavigationError()
@@ -63,7 +88,13 @@ import kotlinx.coroutines.*
     }
     Box {
         Action(Icons.Default.FileUpload, "导出", enabled = !model.busy) { export = true }
+        val backup = LocalBackup.current
         DropdownMenu(export, { export = false }) {
+            if (backup != null) DropdownMenuItem({ Text("导出单本备份（.zip）") },{
+                export=false
+                finishInput()
+                backup.save(doc)
+            })
             Output.entries.filterNot { model.infinite && it == Output.STRIP }.forEach { output ->
                 val label = if (!model.infinite) output.label else
                     if (output == Output.VECTOR) "按内容导出 PDF" else "按内容导出 PNG"

@@ -23,18 +23,26 @@ class InkApplication : Application() {
         SourcePdf.initialize(this)
     }
     val library by lazy { Room.databaseBuilder(this,Library::class.java,"library.db")
-        .addMigrations(LIBRARY_1_2).build() }
+        .addMigrations(LIBRARY_1_2,LIBRARY_2_3).build().also { db ->
+            if (File(filesDir,"restore.journal").exists()) runBlocking(Dispatchers.IO) { recoverLibrary(filesDir,db) }
+        } }
     val store by lazy { PageFiles(AtomicPageFileStore(filesDir),library.dao()) }
 }
 
 class NotebookModel(app: Application) : AndroidViewModel(app) {
-    private val host = app as InkApplication
+    internal val host = app as InkApplication
+    internal var desk: Workspace? = null
+    internal val life = EditorLifecycle()
+    internal val catalog get() = dao
+    internal val scope get() = viewModelScope
+    private val epoch = host.store.generation
+    internal var previousBrush = Preset(BrushType.BALLPOINT,width=2.5f)
     private val dao = host.library.dao()
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = host.getSharedPreferences("pens",Context.MODE_PRIVATE)
     internal val palette = InkPalette(prefs)
     internal val settings = InkSettings(prefs)
-    private val writer = PageWriter(io,host.store::save) { e ->
+    private val writer = PageWriter(io,{ doc,scene -> host.store.save(epoch,doc,scene) }) { e ->
         viewModelScope.launch {
             // drain() notifies observers before completing its save barrier. For a jump,
             // publish the error in savedForJump's final UI turn, when retry is actionable.
@@ -52,8 +60,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     val infinite get() = book?.type == INFINITE_CANVAS
     private val thumbnails = Semaphore(2)
     var progress by mutableStateOf<String?>(null)
-        private set
-    private var transfer: Job? = null
+        internal set
+    internal var transfer: Job? = null
     private var exporting: Uri? = null
     private val exportFailures = mutableStateListOf<String>()
     val notice get() = exportFailures.firstOrNull() ?: message
@@ -72,9 +80,14 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         private set
     var message by mutableStateOf<String?>(null)
     var busy by mutableStateOf(false)
-        private set
-    var continuous by mutableStateOf(true)
-        private set
+        internal set
+    private var readingMode by mutableStateOf(true)
+    var continuous: Boolean
+        get() = readingMode
+        private set(value) {
+            readingMode = value
+            sessions.values.forEach { it.continuous = value }
+        }
     var dark by mutableStateOf(false)
     var immersive by mutableStateOf(false)
     var revision by mutableIntStateOf(0)
@@ -118,8 +131,11 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         }
         return result
     }
-    private suspend fun canNavigate() = writer.flushForNavigation().await().canNavigate
+    internal suspend fun canNavigate() = writer.flushForNavigation().await().canNavigate
+    internal fun pendingSave() = writer.flushForNavigation()
+    internal suspend fun awaitPage() { loader?.join() }
     override fun onCleared() {
+        desk?.takeIf { it.home === this }?.close()
         settings.close()
         palette.close()
         pdf?.close()
@@ -127,8 +143,9 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         writer.flush().invokeOnCompletion { io.cancel() }
     }
 
-    private fun action(block: suspend () -> Unit) {
-        if (busy) return
+    private val frozen get() = desk?.let { it.home !== this && it.home.busy } == true
+    internal fun action(block: suspend () -> Unit) {
+        if (busy || frozen) return
         busy = true
         viewModelScope.launch {
             try { block() }
@@ -137,8 +154,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             finally { busy = false }
         }
     }
-    private fun transfer(block: suspend () -> Unit) {
-        if (busy) return
+    internal fun transfer(block: suspend () -> Unit) {
+        if (busy || frozen) return
         busy = true
         progress = "准备文件"
         transfer = viewModelScope.launch {
@@ -253,19 +270,27 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private fun id() = UUID.randomUUID().toString()
     fun newFolder(title: String) = action { dao.insertFolder(FolderEntity(id(),folder,title)) }
     fun rename(id: String,title: String,isFolder: Boolean) = action {
-        if (isFolder) dao.renameFolder(id,title) else dao.renameDocument(id,title)
-    }
-    fun remove(id: String,isFolder: Boolean) = action {
-        if (!canNavigate()) return@action
-        withContext(Dispatchers.IO + NonCancellable) {
-            host.store.deleteDocuments {
-                if (isFolder) dao.deleteTree(id) else {
-                    dao.deleteDocument(id)
-                    listOf(id)
-                }
-            }
+        if (isFolder) dao.renameFolder(id,title) else {
+            dao.renameDocument(id,title)
+            desk?.tabs?.get(id)?.renameOpen(title)
         }
     }
+    fun remove(id: String,isFolder: Boolean) = action {
+        val space = desk
+        if (space != null) space.drain()
+        else if (!canNavigate()) return@action
+        val ids = dao.softDelete(id,isFolder)
+        space?.discard(ids)
+        if (isFolder && folder == id) folder = null
+    }
+
+    internal fun purge(id: String?,isFolder: Boolean) = action {
+        desk?.drain()
+        withContext(Dispatchers.IO + NonCancellable) {
+            host.store.deleteDocuments { dao.purge(id,isFolder) }
+        }
+    }
+
     private fun page(doc: DocumentEntity,number: Int) =
         PageEntity(id(),doc.id,number,doc.width,doc.height,doc.defaultTemplate)
     fun create(title: String,paper: PaperSize,w: Float,h: Float,template: PageTemplate,infinite: Boolean=false) = action {
@@ -275,7 +300,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         enter(doc)
     }
     fun open(doc: DocumentEntity) = action { enter(doc) }
-    private suspend fun enter(doc: DocumentEntity) {
+    internal suspend fun enter(doc: DocumentEntity) {
+        desk?.let { if (it.home === this) return it.show(doc) }
         if (book != null && !canNavigate()) return
         scroll?.cancel()
         loader?.cancel()
@@ -294,14 +320,27 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
                 refresh()
             }
         }
-        pdf = if (doc.type == PDF_DOCUMENT) {
-            val memory = PdfMemory(host.getSystemService(ActivityManager::class.java)?.memoryClass ?: 128)
-            PdfSession(dao, File(host.filesDir, "documents/${doc.id}/source.pdf"), doc.id, memory)
-        } else null
         book = doc
-        if (infinite) continuous = false
+        renderers(1)
+        continuous = !infinite && prefs.getBoolean("continuous."+doc.id,true)
         select(0)
     }
+    private var shares = 0
+    internal fun renderers(visible: Int) {
+        val doc = book ?: return
+        if (shares == visible && (visible == 0 || doc.type != PDF_DOCUMENT || pdf != null)) return
+        shares = visible
+        rich?.images?.budget(visible)
+        pdf?.close()
+        pdf = if (visible > 0 && doc.type == PDF_DOCUMENT) {
+            val mb = host.getSystemService(ActivityManager::class.java)?.memoryClass ?: 128
+            val memory = PdfMemory(mb/visible,Runtime.getRuntime().maxMemory()/visible)
+            PdfSession(dao, File(host.filesDir,"documents/${doc.id}/source.pdf"),doc.id,memory,host.store)
+        } else null
+        refresh()
+    }
+
+    internal fun renameOpen(title: String) { book = book?.copy(title=title) }
     fun leave() = action {
         if (!canNavigate()) return@action
         scroll?.cancel()
@@ -389,6 +428,21 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         return result == true
     }
 
+    internal fun showHit(hit: GlobalHit) {
+        val ordinal = pages.indexOfFirst { it.id == hit.pageId }
+        check(ordinal >= 0) { "目标页已移除" }
+        select(ordinal)
+        val source = hit.sourceIndex ?: return
+        if (source < 0) rich?.focusText = pages[ordinal].id to (-1-source)
+    }
+
+    internal suspend fun reveal(page: Int,rect: Bounds) {
+        check(page in pages.indices && !busy && canNavigate())
+        select(page)
+        rich?.highlight = pages[page].id to rect
+        refresh()
+    }
+
     fun toggleLayout() { if (!infinite) requestJump(pages.getOrNull(index),true) }
     fun jump(i: Int) = requestJump(pages.getOrNull(i), false)
     internal fun jump(row: PageEntity) = requestJump(row, false)
@@ -403,7 +457,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
 
     private fun requestJump(row: PageEntity?, toggle: Boolean,textIndex: Int? = null) {
         if (row == null || row.documentId != book?.id) return navigationFailed("目标页已失效")
-        if (busy && requestedJump == null) return navigationFailed("正在处理其他操作，请稍后重试")
+        if (frozen || busy && requestedJump == null) return navigationFailed("正在处理其他操作，请稍后重试")
         clearNavigationError()
         requestedJump = Jump(row,toggle,textIndex)
         if (busy) return // One save barrier, latest destination wins.
@@ -416,7 +470,10 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
                 val target = requestedJump ?: return@launch
                 val i = pages.indexOfFirst { it.id == target.row.id && it.documentId == target.row.documentId }
                 if (i < 0) return@launch navigationFailed("目标页已移除")
-                if (target.toggleLayout) continuous = !continuous
+                if (target.toggleLayout) {
+                    continuous = !continuous
+                    prefs.edit().putBoolean("continuous."+target.row.documentId,continuous).apply()
+                }
                 select(i)
                 rich?.focusText = target.textIndex?.let { target.row.id to it }
                 completedJumps++
@@ -446,7 +503,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     // Scrolling moves the viewport immediately, but never evicts dirty panes or publishes a
     // page number before the save completes. An explicit jump supersedes any pending scroll.
     internal fun focus(i: Int, viewportReset: Int) {
-        if (busy || viewportReset != reset || i !in pages.indices) return
+        if (busy || frozen || viewportReset != reset || i !in pages.indices) return
         latestFocus = i
         if (scroll?.isActive == true) return
         scroll = viewModelScope.launch {
@@ -487,6 +544,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
                         else -> Unit
                     }
                     if (result.status != LoadStatus.DAMAGED) {
+                        pane.continuous = continuous
                         pane.tools = tools
                         sessions[page.id] = pane
                     }
@@ -504,12 +562,14 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             val encoded = next.favorites.map { "${it.brush}|${it.color}|${it.width}" }.toSet()
             prefs.edit().putStringSet("favorites",encoded).apply()
         }
+        if (next.preset != tools.preset) previousBrush = tools.preset
+        rich?.capturing = false
         tools = next
         sessions.values.forEach { it.tools = next }
         refresh()
     }
     fun edit(change: DocumentPaneSession.() -> Unit) {
-        if (!busy) active?.let {
+        if (!busy && !frozen) active?.let {
             it.change()
             if (it.selectedBox() !is ImageElement) rich?.crop = null
             refresh()

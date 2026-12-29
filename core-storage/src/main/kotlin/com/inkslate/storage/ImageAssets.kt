@@ -52,6 +52,25 @@ class ImageAssets(private val root: File,private val documentId: String) {
         return decode(image,maxSide)
     }
 
+    suspend fun store(bitmap: Bitmap): StoredImage = withContext(Dispatchers.IO) {
+        require(bitmap.width in 1..2048 && bitmap.height in 1..2048)
+        val dir = folder()
+        Files.createDirectories(dir.toPath())
+        val name = UUID.randomUUID().toString()+".png"
+        val target = File(dir,name)
+        val stage = File(dir,"$name.tmp")
+        check(!target.exists() && stage.createNewFile())
+        try {
+            stage.outputStream().use {
+                check(bitmap.compress(Bitmap.CompressFormat.PNG,100,it))
+                it.fd.sync()
+            }
+            ensureActive()
+            Files.move(stage.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE)
+            StoredImage(name,bitmap.width,bitmap.height)
+        } finally { stage.delete() }
+    }
+
     suspend fun import(open: () -> InputStream): StoredImage = withContext(Dispatchers.IO) {
         val parent = folder()
         Files.createDirectories(parent.toPath())

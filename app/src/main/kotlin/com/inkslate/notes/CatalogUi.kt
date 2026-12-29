@@ -1,0 +1,150 @@
+package com.inkslate.notes
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.filled.LibraryBooks
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.inkslate.storage.*
+import java.util.UUID
+import kotlinx.coroutines.*
+
+internal enum class Category(val label: String) { FOLDERS("我的书库"), STARS("收藏夹"), TRASH("回收站"), TAG("标签") }
+
+internal class CatalogFilter {
+    var category by mutableStateOf(Category.FOLDERS)
+    var tag by mutableStateOf<TagEntity?>(null)
+    var editing by mutableStateOf<TagEntity?>(null)
+    var deleting by mutableStateOf<TagEntity?>(null)
+    var assigning by mutableStateOf<DocumentEntity?>(null)
+    var query by mutableStateOf("")
+    var open by mutableStateOf(false)
+    var emptyTrash by mutableStateOf(false)
+    fun choose(kind: Category,label: TagEntity?=null) {
+        query = ""
+        category = kind
+        tag = label
+        open = false
+    }
+}
+
+@Composable internal fun CatalogRail(model: NotebookModel,state: CatalogFilter,modifier: Modifier=Modifier) {
+    val tags by model.catalog.tags().collectAsStateWithLifecycle(emptyList())
+    Column(modifier.verticalScroll(rememberScrollState()).padding(8.dp)) {
+        for (kind in listOf(Category.FOLDERS,Category.STARS,Category.TRASH)) {
+            val icon = when (kind) {
+                Category.STARS -> Icons.Default.Star
+                Category.TRASH -> Icons.Default.DeleteOutline
+                else -> Icons.AutoMirrored.Filled.LibraryBooks
+            }
+            NavigationDrawerItem({ Text(kind.label) },state.category == kind,{ state.choose(kind) },
+                icon={ Icon(icon,null) })
+        }
+        HorizontalDivider(Modifier.padding(vertical=10.dp))
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Text("标签",Modifier.weight(1f).padding(start=12.dp),style=MaterialTheme.typography.labelLarge)
+            Action(Icons.Default.Add,"新建标签") { state.editing=TagEntity("","") }
+        }
+        for (tag in tags) Row(verticalAlignment=Alignment.CenterVertically) {
+            NavigationDrawerItem({ Text(tag.title,maxLines=1,overflow=TextOverflow.Ellipsis) },
+                state.tag?.id == tag.id,{ state.choose(Category.TAG,tag) },modifier=Modifier.weight(1f))
+            var more by remember(tag.id) { mutableStateOf(false) }
+            Box {
+                Action(Icons.Default.MoreVert,"管理标签 ${tag.title}") { more=true }
+                DropdownMenu(more,{ more=false }) {
+                    DropdownMenuItem({ Text("重命名") },{ more=false; state.editing=tag })
+                    DropdownMenuItem({ Text("删除标签") },{ more=false; state.deleting=tag })
+                }
+            }
+        }
+    }
+}
+
+@Composable internal fun CatalogDialogs(model: NotebookModel,state: CatalogFilter) {
+    val dao = model.catalog
+    val tags by dao.tags().collectAsStateWithLifecycle(emptyList())
+    val refs by dao.assignments().collectAsStateWithLifecycle(emptyList())
+    state.assigning?.let { doc ->
+        AlertDialog({ state.assigning=null },title={ Text("文档标签 · "+doc.title) },
+            text={ Column(Modifier.verticalScroll(rememberScrollState())) {
+                for (tag in tags) {
+                    val ref = DocumentTagCrossRef(doc.id,tag.id)
+                    val checked = ref in refs
+                    Row(Modifier.fillMaxWidth().clickable {
+                        model.action { if (checked) dao.unassign(ref) else dao.assign(ref) }
+                    }.padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Checkbox(checked,null)
+                        Text(tag.title,Modifier.padding(start=12.dp))
+                    }
+                }
+                TextButton({ state.editing=TagEntity("","") }) { Text("新建标签") }
+            } },confirmButton={ TextButton({ state.assigning=null }) { Text("完成") } })
+    }
+    state.editing?.let { tag ->
+        var title by remember(tag) { mutableStateOf(tag.title) }
+        AlertDialog({ state.editing=null },title={ Text(if (tag.id.isEmpty()) "新建标签" else "重命名标签") },
+            text={ OutlinedTextField(title,{ title=it.take(48) },label={ Text("标签名") },singleLine=true) },
+            confirmButton={ TextButton({
+                val value = title.trim()
+                model.action {
+                    if (tag.id.isEmpty()) dao.addTag(TagEntity(UUID.randomUUID().toString(),value))
+                    else {
+                        dao.renameTag(tag.id,value)
+                        if (tag.id == state.tag?.id) state.tag=tag.copy(title=value)
+                    }
+                }
+                state.editing=null
+            },enabled=title.isNotBlank() && tags.none { it.id != tag.id && it.title == title.trim() }) { Text("确定") } })
+    }
+    state.deleting?.let { tag ->
+        ConfirmDelete("删除标签「${tag.title}」？文档将保留。",{ state.deleting=null }) {
+            model.action { dao.deleteTag(tag.id) }
+            if (tag.id == state.tag?.id) state.choose(Category.FOLDERS)
+        }
+    }
+    if (state.emptyTrash) ConfirmDelete("彻底清空回收站及其中所有文件？",{ state.emptyTrash=false }) {
+        model.purge(null,false)
+    }
+}
+
+@Composable internal fun SearchResults(model: NotebookModel,state: CatalogFilter,docs: List<DocumentEntity>) {
+    val space = model.desk ?: return
+    val query = state.query
+    var hits by remember(query) { mutableStateOf<List<GlobalHit>?>(null) }
+    var error by remember(query) { mutableStateOf(false) }
+    LaunchedEffect(query,docs,model.busy) {
+        if (model.busy) return@LaunchedEffect
+        error=false
+        delay(300)
+        try {
+            hits = withContext(Dispatchers.IO) { model.catalog.global(query) }
+            hits = space.search(query)
+        }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { error=true }
+    }
+    if (hits != null) space.searchWarning?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+    when {
+        error -> Text("检索未完成，请检查文档后重试")
+        hits == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+        hits.isNullOrEmpty() -> Text("没有找到匹配内容")
+        else -> LazyColumn {
+            items(hits.orEmpty()) { hit ->
+                val doc = docs.find { it.id == hit.documentId }
+                if (doc != null) ListItem(
+                    overlineContent={ Text(hit.kind+(hit.pageIndex?.let { " · 第 ${it+1} 页" } ?: "")) },
+                    supportingContent={ Text(hit.snippet,maxLines=2,overflow=TextOverflow.Ellipsis) },
+                    modifier=Modifier.clickable { model.action { space.show(doc,hit=hit) } }) { Text(hit.title) }
+            }
+        }
+    }
+}

@@ -20,12 +20,24 @@ import androidx.core.content.edit
 import com.inkslate.pdf.PdfQuality
 import java.io.Closeable
 
+internal enum class SideAction(val title: String) {
+    ERASE("切换橡皮擦"), SELECT("切换套索"), PREVIOUS("切换上一笔刷")
+}
+
 /** Per-window Compose state, shared on disk. Palm rejection is not a visual preference. */
 internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
     private companion object {
         const val HOVER = "showStylusHover"
         const val QUALITY = "pdfQuality"
         const val HOLD = "holdToShape"
+    }
+
+    private fun readSide() = SideAction.entries.find { it.name == prefs.all["stylusPrimary"] } ?: SideAction.ERASE
+    var side by mutableStateOf(readSide())
+        private set
+    fun changeSide(value: SideAction) {
+        prefs.edit { putString("stylusPrimary",value.name) }
+        side = value
     }
 
     private fun readHover() = prefs.all[HOVER] as? Boolean ?: false
@@ -43,6 +55,7 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
         private set
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "stylusPrimary" || key == null) side = readSide()
         if (key == HOVER || key == null) showHover = readHover()
         if (key == QUALITY || key == null) pdfQuality = readQuality()
         if (key == HOLD || key == null) holdToShape = readHold()
@@ -119,6 +132,24 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
                             }
                         }
                     }
+                }
+                HorizontalDivider(Modifier.padding(vertical=8.dp))
+                Text("手写笔侧键动作",style=MaterialTheme.typography.labelLarge)
+                Column(Modifier.selectableGroup()) {
+                    SideAction.entries.forEach { side ->
+                        Row(Modifier.fillMaxWidth().selectable(settings.side == side,role=Role.RadioButton) {
+                            settings.changeSide(side)
+                        }.padding(vertical=8.dp),verticalAlignment=Alignment.CenterVertically) {
+                            RadioButton(settings.side == side,null)
+                            Text(side.title,Modifier.padding(start=12.dp))
+                        }
+                    }
+                }
+                Text("按住侧键落笔会临时切换，悬停时单击可锁定。",style=MaterialTheme.typography.bodySmall)
+                LocalBackup.current?.let { actions ->
+                    HorizontalDivider(Modifier.padding(vertical=8.dp))
+                    TextButton({ open=false; actions.save(null) }) { Text("整库备份（导出 .zip）") }
+                    TextButton({ open=false; actions.restore() }) { Text("从备份恢复（导入 .zip）") }
                 }
                 Text("内存不足时会自动降低清晰度。仅影响屏幕显示。", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -122,6 +122,7 @@ internal class InkView(context: Context,
     }
 
     private fun stopSurface() {
+        stopTravel()
         surfaceReady = false
         surfaceWidth = 0
         surfaceHeight = 0
@@ -143,6 +144,9 @@ internal class InkView(context: Context,
         cursor.invalidate()
         peer?.cursor?.invalidate()
     }
+    private val excerpt = ExcerptOverlay()
+    private var captureStart: Pair<Sheet,Vec2>? = null
+    private var sideClick = false
     private val boardPosition = BoardPosition(density)
     private val cursor = object : View(context) {
         private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -151,6 +155,7 @@ internal class InkView(context: Context,
             style = Paint.Style.STROKE
         }
         override fun onDraw(canvas: Canvas) {
+            if (!lower && excerpt.draw(canvas,this@InkView.display.frame,density)) postInvalidateOnAnimation()
             if (!lower) zoom?.draw(canvas,density)
             if (laser.draw(canvas,this@InkView.display.frame,density)) postInvalidateOnAnimation()
             if (!lower && model.infinite && !model.immersive)
@@ -302,13 +307,56 @@ internal class InkView(context: Context,
         }
     }
 
+    private var travel: Runnable? = null
+    private fun stopTravel() {
+        travel?.let { removeCallbacks(it) }
+        travel = null
+    }
+
+    private fun enterExcerpt(destination: ViewportTransform) {
+        stopTravel()
+        val initial = tr
+        val start = SystemClock.uptimeMillis()
+        val expected = reset
+        val page = anchor
+        val step = object : Runnable {
+            override fun run() {
+                if (travel !== this || !surfaceReady || model.reset != expected || page != anchor) return
+                val t = ((SystemClock.uptimeMillis()-start)/220f).coerceIn(0f,1f)
+                val f = t*t*(3-2*t)
+                tr = if (t >= 1f) destination else ViewportTransform(
+                    (initial.scale+(destination.scale-initial.scale)*f).coerceIn(ViewportTransform.MIN,ViewportTransform.MAX),
+                    initial.offset+(destination.offset-initial.offset)*f)
+                redraw()
+                if (t < 1f) postOnAnimation(this) else travel = null
+            }
+        }
+        travel = step
+        postOnAnimation(step)
+    }
+
     private fun applyDestination(layout: PageLayout) {
         val state = model.rich ?: return
         val pane = model.sessionAt(anchor) ?: return
+        state.highlight?.takeIf { surfaceReady && it.first == pane.pageId }?.let { (_,rect) ->
+            val area = Bounds(rect.l*pane.scene.width,rect.t*pane.scene.height,rect.r*pane.scene.width,rect.b*pane.scene.height)
+            val scale = minOf(layout.window.x*.8f/area.width,layout.window.y*.75f/area.height)
+                .coerceIn(layout.fitScale,ViewportTransform.MAX)
+            enterExcerpt(layout.centered(anchor,ViewportTransform(scale,layout.window*.5f-area.center*scale)))
+            state.highlight = null
+            excerpt.flash(pane.pageId,area)
+        }
         if (model.infinite) state.boardView?.let {
             tr = if (it == BoardView.CONTENT) InfiniteCanvas.fit(layout.window,pane.scene)
                 else InfiniteCanvas.home(layout.window)
             state.boardView = null
+        }
+        state.focusCard?.let { item ->
+            state.focusCard = null
+            val scale = minOf(layout.window.x*.8f/item.bounds.width,layout.window.y*.75f/item.bounds.height)
+                .coerceIn(ViewportTransform.MIN,ViewportTransform.MAX)
+            val target = ViewportTransform(scale,layout.window*.5f-item.bounds.center*scale)
+            tr = if (model.infinite) target else layout.centered(anchor,target)
         }
         val (pageId,number) = state.focusText ?: return
         if (pageId != pane.pageId) return
@@ -427,6 +475,9 @@ internal class InkView(context: Context,
     }
 
     private fun abort(restore: Boolean = true) {
+        captureStart = null
+        excerpt.preview = null
+        cursor.invalidate()
         gesture?.let {
             if (it.laser) {
                 laser.finish(cancel=true)
@@ -455,6 +506,8 @@ internal class InkView(context: Context,
             abort()
             return
         }
+        if (current.tool == Tool.LASSO && current.pane.selected.isNotEmpty() && current.pane.tools.tool != Tool.LASSO)
+            model.setTools(current.pane.tools.copy(tool=Tool.LASSO))
         // DocumentPaneSession invokes dirty synchronously, before the stop barrier can run.
         display.end(cancel = false)
         model.refresh()
@@ -464,6 +517,9 @@ internal class InkView(context: Context,
 
     private fun finishForStop() {
         endMirror()
+        captureStart = null
+        excerpt.preview = null
+        sideClick = false
         guard.cancel(SystemClock.uptimeMillis(),windowLost=true)
         taps.reset(SystemClock.uptimeMillis())
         lastCenter = null
@@ -480,7 +536,23 @@ internal class InkView(context: Context,
 
     private fun isPen(e: MotionEvent,i: Int) = e.getToolType(i) == TOOL_TYPE_STYLUS || e.getToolType(i) == TOOL_TYPE_ERASER
     private fun erasing(e: MotionEvent,i: Int) = e.getToolType(i) == TOOL_TYPE_ERASER ||
-        e.buttonState and BUTTON_STYLUS_PRIMARY != 0 || model.active?.tools?.tool == Tool.ERASER
+        (if (e.buttonState and BUTTON_STYLUS_PRIMARY != 0) model.settings.side == SideAction.ERASE
+         else model.active?.tools?.tool == Tool.ERASER)
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (::model.isInitialized && event.actionButton == BUTTON_STYLUS_PRIMARY && isPen(event,0)) {
+            if (event.actionMasked == ACTION_BUTTON_PRESS) sideClick = guard.penId == null
+            if (event.actionMasked == ACTION_BUTTON_RELEASE) {
+                if (sideClick && guard.penId == null && !model.busy && model.desk?.locked != true) {
+                    model.desk?.focus(model)
+                    model.active?.let { model.setTools(model.sideTools(it.tools,true)) }
+                }
+                sideClick = false
+            }
+            return true
+        }
+        return super.onGenericMotionEvent(event)
+    }
 
     override fun onHoverEvent(event: MotionEvent): Boolean {
         if (!isPen(event,0)) return super.onHoverEvent(event)
@@ -542,6 +614,16 @@ internal class InkView(context: Context,
             model.beginText(pane,world,item as? TextElement)
             return true
         }
+        if (item is ExcerptCardElement && model.desk != null) {
+            if (pane.tools.tool == Tool.LASSO && item.id !in pane.selected) model.selectElement(pane,item.id)
+            else {
+                // A pen tap is still a provisional trace. Discard it before the
+                // workspace drains every input owner for the return jump.
+                abort()
+                model.desk?.follow(model,item)
+            }
+            return true
+        }
         val last = textTap
         textTap = null
         if (item is TextElement) {
@@ -571,13 +653,20 @@ internal class InkView(context: Context,
         val sheet = hitSheet(screen) ?: return
         val pane = sheet.pane ?: return
         if (!focusSheet(sheet,pane)) return
-        val tool = if (erasing(e,i)) Tool.ERASER else pane.tools.tool
+        val held = isPen(e,i) && e.buttonState and BUTTON_STYLUS_PRIMARY != 0
+        val temporary = if (held) model.sideTools(pane.tools,false) else pane.tools
+        val tool = if (e.getToolType(i) == TOOL_TYPE_ERASER) Tool.ERASER else temporary.tool
+        if (!lower && model.rich?.capturing == true) {
+            if (model.pages[anchor].sourcePdfPageIndex == null) model.message = "请在 PDF 原页上框选"
+            else captureStart = sheet to screen
+            return
+        }
         val start = sheet.transform.world(screen)
         if (!start.writable()) {
             model.message = "已到画布边界，请放大或回到原点"
             return
         }
-        val input = InkGesture(pane,tool,start,density,sheet.transform.scale,model.rich?.crop)
+        val input = InkGesture(pane,tool,start,density,sheet.transform.scale,model.rich?.crop,temporary.preset)
         if (input.dragSelection) {
             // The moving front rectangle replaces the scene rectangle until UP or cancel.
             redraw(commit=true,hideSelection=true,hiddenId=input.editedId)
@@ -596,6 +685,27 @@ internal class InkView(context: Context,
     }
 
     private fun sample(e: MotionEvent,i: Int,end: Boolean) {
+        captureStart?.let { (sheet,origin) ->
+            val tr = sheet.transform
+            fun normalized(v: Vec2): Vec2 {
+                val world = tr.world(v)
+                return Vec2((world.x/sheet.width).coerceIn(0f,1f),(world.y/sheet.height).coerceIn(0f,1f))
+            }
+            val point = Vec2(e.getX(i),e.getY(i))
+            val rect = Bounds.of(listOf(normalized(origin),normalized(point)))
+            excerpt.preview = Bounds.of(rect.corners.map { tr.screen(Vec2(it.x*sheet.width,it.y*sheet.height)) })
+            if (end) {
+                val area = requireNotNull(excerpt.preview)
+                captureStart = null
+                excerpt.preview = null
+                model.rich?.capturing = false
+                if (area.width > slop && area.height > slop)
+                    model.desk?.captured(model,model.pages[anchor],rect)
+                else model.message = "框选区域太小，请重新框选"
+            }
+            cursor.invalidate()
+            return
+        }
         val sheet = drawSheet ?: return
         val input = gesture ?: return
         if (!input.validFor(model.sessionAt(anchor))) {
@@ -619,7 +729,7 @@ internal class InkView(context: Context,
             }
         }
         if (end) {
-            if (input.tool != Tool.ERASER && (input.editedId == null || sheet.selectedBox is TextElement) &&
+            if (input.tool != Tool.ERASER && (input.editedId == null || sheet.selectedBox is TextElement || sheet.selectedBox is ExcerptCardElement) &&
                 input.shortTap() &&
                 tap(sheet,checkNotNull(input.last).pos,e.eventTime)) {
                 abort()
@@ -687,6 +797,7 @@ internal class InkView(context: Context,
 
     override fun performClick(): Boolean { super.performClick(); return true }
 
+    internal val penDown get() = guard.penId != null
     private fun blocksPeer(now: Long) = gesture != null || guard.penId != null || guard.hoverActive ||
         guard.lastStylusTimeMs?.let { now-it < 350L } == true
 
@@ -713,6 +824,7 @@ internal class InkView(context: Context,
         val down = action == ACTION_DOWN || action == ACTION_POINTER_DOWN
         if (down && isPen(e, i)) clearHover()
         if (action == ACTION_DOWN) {
+            stopTravel()
             if (::model.isInitialized && reset != model.reset) syncViewport()
             abort()
             if (guard.penId != null) guard.cancel(e.eventTime)
@@ -722,7 +834,7 @@ internal class InkView(context: Context,
             panX = 0f
             lastCenter = null
         }
-        if (!::model.isInitialized || action == ACTION_CANCEL || model.busy ||
+        if (!::model.isInitialized || action == ACTION_CANCEL || model.busy || model.desk?.locked == true ||
             reset != model.reset || model.pages.isEmpty()) {
             if (::model.isInitialized) cancelTarget()
             guard.cancel(e.eventTime)
@@ -733,6 +845,8 @@ internal class InkView(context: Context,
         val up = action == ACTION_UP || action == ACTION_POINTER_UP
         val cancelled = e.flags and FLAG_CANCELED != 0
         if (down && !cancelled && isPen(e,i)) {
+            sideClick = false
+            model.desk?.focus(model)
             // A new pen may take over a suppressed palm stream or a provisional finger stroke.
             abort()
             cancelTarget()
@@ -768,17 +882,19 @@ internal class InkView(context: Context,
                 if (size > major) major = size
             }
         }
-        if (!guard.allowTouch(action == ACTION_DOWN,e.eventTime,major,cancelled || peer?.blocksPeer(e.eventTime)==true)) {
+        if (!guard.allowTouch(action == ACTION_DOWN,e.eventTime,major,cancelled || peer?.blocksPeer(e.eventTime)==true ||
+                model.desk?.visible?.any { it !== model && it.life.writing } == true)) {
             cancelTarget()
             abort()
             lastCenter = null
             return true
         }
         if (down) {
+            model.desk?.focus(model)
             taps.down(e.getPointerId(i),Vec2(e.getX(i),e.getY(i)),e.pointerCount)
             if (taps.maximum > 1) { cancelTarget(); abort() }
             else if (!lower && zoom?.take(Vec2(e.x,e.y),16*density,false) == true) return true
-            else if (model.active?.tools?.stylusOnly == false || model.active?.let {
+            else if (model.rich?.capturing == true || model.active?.tools?.stylusOnly == false || model.active?.let {
                     it.tools.tool == Tool.LASSO && it.selected.isNotEmpty()
                 } == true) start(e,i)
         }
@@ -788,7 +904,7 @@ internal class InkView(context: Context,
             for (h in 0 until e.historySize) taps.track(id,Vec2(e.getHistoricalX(j,h),e.getHistoricalY(j,h)))
             taps.track(id,Vec2(e.getX(j),e.getY(j)))
         }
-        if (gesture != null) {
+        if (gesture != null || captureStart != null) {
             if (!down) sample(e,0,up)
         } else if (taps.maximum > 1 || model.active?.tools?.stylusOnly != false) {
             navigate(e,indices.filterNot { up && it == i },action == ACTION_MOVE)

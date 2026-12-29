@@ -129,6 +129,11 @@ object SourcePdf {
         }
     }
 
+    fun inspect(source: File): List<PdfBox> = PDDocument.load(source,memory()).use { pdf ->
+        require(!pdf.isEncrypted && pdf.numberOfPages in 1..20000)
+        pdf.pages.map { it.box() }.also { require(it.size == pdf.numberOfPages) }
+    }
+
     fun outline(source: File): List<PdfOutlineNode> = PDDocument.load(source, memory()).use(::outline)
 
     internal fun outline(pdf: PDDocument): List<PdfOutlineNode> {

@@ -13,6 +13,26 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.math.*
 
+/** Crop in renderer coordinates without allocating a bitmap for the entire page. */
+fun capturePdf(file: File,index: Int,region: com.inkslate.canvas.Bounds): Bitmap {
+    require(region.l >= 0 && region.t >= 0 && region.r <= 1 && region.b <= 1 && region.l < region.r && region.t < region.b)
+    return openRenderer(file).use { renderer ->
+        require(index in 0 until renderer.pageCount)
+        renderer.openPage(index).use { page ->
+            val w = page.width*(region.r-region.l)
+            val h = page.height*(region.b-region.t)
+            val scale = min(2048f/max(w,h),12f)
+            val bitmap = Bitmap.createBitmap(max(1,(w*scale).roundToInt()),max(1,(h*scale).roundToInt()),Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(Color.WHITE)
+            page.render(bitmap,Rect(0,0,bitmap.width,bitmap.height),Matrix().apply {
+                setScale(scale,scale)
+                postTranslate(-page.width*region.l*scale,-page.height*region.t*scale)
+            },PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            bitmap
+        }
+    }
+}
+
 internal fun openRenderer(file: File): PdfRenderer {
     val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     try {

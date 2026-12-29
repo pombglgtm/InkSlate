@@ -47,7 +47,10 @@ private suspend fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: Pa
             is TextElement -> { RichDrawing.text(canvas,s); continue }
             is ShapeElement -> { RichDrawing.shape(canvas,s); continue }
             is ImageElement -> { RichDrawing.image(canvas,s,loadImage(s.assetName)); continue }
-            is ExcerptCardElement -> continue
+            is ExcerptCardElement -> {
+                RichDrawing.card(canvas,s,if (s.assetName.isEmpty()) null else loadImage(s.assetName))
+                continue
+            }
             is StrokeElement -> Unit
         }
         val highlight = s.brushType == BrushType.HIGHLIGHTER

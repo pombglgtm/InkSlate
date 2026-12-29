@@ -20,6 +20,7 @@ import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -36,36 +37,29 @@ import com.inkslate.canvas.PaperSize
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<NotebookModel>()
-    private val editorLifecycle = EditorLifecycle()
+    private val space by lazy { model.desk ?: Workspace(model) }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             val dark = model.dark
             val colors = if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
-            val full = model.immersive
+            val full = space.current?.immersive ?: model.immersive
             LaunchedEffect(full,dark) { applyBars(full,dark) }
             MaterialTheme(colorScheme=colors) {
-                Surface(Modifier.fillMaxSize()) {
+                Surface(Modifier.fillMaxSize().onPreviewKeyEvent {
+                    space.current?.shortcut(it.nativeKeyEvent,currentFocus?.onCheckIsTextEditor()==true) == true
+                }) {
                     Box(if (full) Modifier.fillMaxSize() else Modifier.fillMaxSize().safeDrawingPadding()) {
-                        val doc = model.book
-                        val export = rememberExportLauncher(model)
-                        if (doc == null) Shelf(model) else Editor(model,doc,editorLifecycle,export)
-                        if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        model.progress?.let { label ->
-                            AlertDialog(onDismissRequest = {}, title = { Text(label) },
-                                text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
-                                confirmButton = { TextButton(onClick = model::cancelTransfer) { Text("取消") } })
-                        }
-                        model.notice?.let { message ->
-                            Snackbar(Modifier.align(Alignment.BottomCenter).padding(16.dp),action = {
-                                TextButton(onClick=model::dismissNotice) { Text("知道了") }
-                            }) { Text(message) }
-                        }
+                        WorkspaceUi(space)
                     }
                 }
             }
         }
+    }
+    override fun onKeyDown(keyCode: Int,event: android.view.KeyEvent): Boolean {
+        if (space.current?.shortcut(event,currentFocus?.onCheckIsTextEditor() == true) == true) return true
+        return super.onKeyDown(keyCode,event)
     }
     internal fun applyBars(full: Boolean,dark: Boolean) {
         val bars = WindowCompat.getInsetsController(window,window.decorView)
@@ -77,11 +71,11 @@ class MainActivity : ComponentActivity() {
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && model.immersive) applyBars(true,model.dark)
+        if (hasFocus && (space.current?.immersive ?: model.immersive)) applyBars(true,model.dark)
     }
     override fun onStop() {
         try {
-            editorLifecycle.stop { model.flushBlocking() }
+            space.stop()
         } finally {
             super.onStop()
         }
@@ -110,89 +104,130 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
 @Composable internal fun Shelf(model: NotebookModel) {
     val folders by model.folders.collectAsStateWithLifecycle(emptyList())
     val docs by model.notebooks.collectAsStateWithLifecycle(emptyList())
+    val state = remember { CatalogFilter() }
+    val trashed by model.catalog.trash().collectAsStateWithLifecycle(emptyList())
+    val trashFolders by model.catalog.trashFolders().collectAsStateWithLifecycle(emptyList())
+    val assignments by model.catalog.assignments().collectAsStateWithLifecycle(emptyList())
+    val trash = state.category == Category.TRASH
+    val normal = state.category == Category.FOLDERS
+    val backup = LocalBackup.current
     val pageCounts by model.counts.collectAsStateWithLifecycle(emptyList())
     val counts = remember(pageCounts) { pageCounts.associate { it.documentId to it.total } }
     val picker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let(model::importPdf) }
-    val current = folders.find { it.id == model.folder }
-    val children = folders.filter { it.parentId == model.folder }.map { Item(it.id,it.title,true) } +
-        docs.filter { it.folderId == model.folder }.map { Item(it.id,it.title,false) }
+    val current = folders.find { normal && it.id == model.folder }
+    val labels = assignments.filter { it.tagId == state.tag?.id }.map { it.documentId }.toSet()
+    val books = when (state.category) {
+        Category.FOLDERS -> docs.filter { it.folderId == model.folder }
+        Category.TRASH -> trashed
+        Category.STARS -> docs.filter { it.favorite }
+        Category.TAG -> docs.filter { it.id in labels }
+    }
+    val dirs = when {
+        normal -> folders.filter { it.parentId == model.folder }
+        trash -> trashFolders
+        else -> emptyList()
+    }
+    val children = dirs.map { Item(it.id,it.title,true) } + books.map { Item(it.id,it.title,false) }
     val wide = currentWindowAdaptiveInfoV2().windowSizeClass.isWidthAtLeastBreakpoint(840)
     var edit by remember { mutableStateOf<Item?>(null) }
     var remove by remember { mutableStateOf<Item?>(null) }
     BackHandler(current != null) { model.folder = current?.parentId }
-    Column(Modifier.fillMaxSize().padding(horizontal=if (wide) 44.dp else 16.dp)) {
-        Spacer(Modifier.height(24.dp))
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val compact = maxWidth < 340.dp
-            val importPdf = { picker.launch(arrayOf("application/pdf")) }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.AutoStories, null, tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(10.dp))
-                Text("InkSlate", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (compact) {
-                    Action(Icons.Default.PictureAsPdf, "导入 PDF", enabled = !model.busy, click = importPdf)
-                } else TextButton(onClick = importPdf, enabled = !model.busy) {
-                    Icon(Icons.Default.PictureAsPdf, null)
-                    Text("导入 PDF")
+    CatalogDialogs(model,state)
+    if (state.open && !wide) androidx.compose.ui.window.Dialog({ state.open=false }) {
+        Surface(shape=MaterialTheme.shapes.large) { CatalogRail(model,state,Modifier.width(260.dp)) }
+    }
+    Row(Modifier.fillMaxSize()) {
+        if (wide) CatalogRail(model,state,Modifier.width(204.dp).fillMaxHeight())
+        Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal=16.dp)) {
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                if (!wide) Action(Icons.Default.Menu,"书库导航") { state.open=true }
+                else Icon(Icons.Default.AutoStories,null,tint=MaterialTheme.colorScheme.primary)
+                Text("InkSlate",Modifier.weight(1f).padding(start=8.dp),style=MaterialTheme.typography.titleLarge,
+                    fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Action(Icons.Default.PictureAsPdf,"导入 PDF",enabled=!model.busy,caption="导入") {
+                    picker.launch(arrayOf("application/pdf"))
                 }
                 Action(if (model.dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") { model.dark = !model.dark }
                 SettingsAction(model.settings)
             }
-        }
-        Spacer(Modifier.height(24.dp))
-        Row(verticalAlignment=Alignment.CenterVertically) {
-            if (current != null) Action(Icons.AutoMirrored.Filled.ArrowBack,"上一级") { model.folder=current.parentId }
-            Text(current?.title ?: "我的书库",Modifier.weight(1f),style=MaterialTheme.typography.headlineMedium,
-                maxLines=1,overflow=TextOverflow.Ellipsis)
-            Action(Icons.Default.CreateNewFolder,"新建文件夹") { edit=Item("","",true) }
-            Button(onClick={edit=Item("","",false)}) {
-                Icon(Icons.Default.Add,null)
-                Text("新笔记")
-            }
-        }
-        Spacer(Modifier.height(18.dp))
-        if (children.isEmpty()) {
-            Column(Modifier.fillMaxSize(),Arrangement.Center,Alignment.CenterHorizontally) {
-                Icon(Icons.Default.EditNote,null,Modifier.size(76.dp),tint=MaterialTheme.colorScheme.primary)
-                Text("从第一本笔记开始",style=MaterialTheme.typography.titleLarge)
-                Text("新建笔记，选择纸张和模板",Modifier.padding(8.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedButton(onClick={edit=Item("","",false)}) { Text("新建笔记本") }
-            }
-        }
-        LazyVerticalGrid(GridCells.Adaptive(if (wide) 216.dp else 160.dp),
-            horizontalArrangement=Arrangement.spacedBy(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp),
-            contentPadding=PaddingValues(bottom=28.dp)) {
-            items(children,key={it.id}) { item ->
-                var menu by remember { mutableStateOf(false) }
-                val doc = docs.firstOrNull { it.id == item.id }
-                ElevatedCard(onClick={ if (item.folder) model.folder=item.id else doc?.let(model::open) },
-                    shape=RoundedCornerShape(16.dp)) {
-                    if (!item.folder) {
-                        val shades = listOf(0xff234e59,0xff42567c,0xff7e4a43,0xff645074)
-                        Box(Modifier.fillMaxWidth().height(142.dp).background(Color(shades[item.id.first().code%4]))) {
-                            Box(Modifier.padding(start=14.dp).width(2.dp).fillMaxHeight().background(Color.White.copy(alpha=.24f)))
-                            Column(Modifier.padding(start=32.dp,top=22.dp,end=12.dp)) {
-                                Text(item.title,style=MaterialTheme.typography.titleLarge,color=Color.White,
-                                    maxLines=2,overflow=TextOverflow.Ellipsis)
-                                Spacer(Modifier.height(16.dp))
-                                Text(when (doc?.type) {
-                                    PDF_DOCUMENT -> "PDF · ${counts[doc.id] ?: "…"} 页"
-                                    INFINITE_CANVAS -> "无限画布"
-                                    else -> doc?.paperSize?.replace("RATIO_16_9","16:9")?.replace("CUSTOM","自定义").orEmpty()
-                                },
-                                    color=Color.White.copy(alpha=.7f))
-                            }
-                        }
+            model.desk?.takeIf { it.order.isNotEmpty() }?.let { TabBar(it,Modifier.fillMaxWidth()) }
+            OutlinedTextField(state.query,{ state.query=it.take(128) },modifier=Modifier.fillMaxWidth(),singleLine=true,
+                placeholder={ Text("全库搜索 · 标题、标签、文本框、PDF 原文") },
+                leadingIcon={ Icon(Icons.Default.Search,null) },
+                trailingIcon={ if (state.query.isNotEmpty()) Action(Icons.Default.Close,"清空搜索") { state.query="" } })
+            Spacer(Modifier.height(14.dp))
+            if (state.query.isNotBlank()) SearchResults(model,state,docs)
+            else {
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    if (current != null) Action(Icons.AutoMirrored.Filled.ArrowBack,"上一级") { model.folder=current.parentId }
+                    Text(current?.title ?: state.tag?.title ?: state.category.label,Modifier.weight(1f),
+                        style=MaterialTheme.typography.headlineSmall,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    if (trash) TextButton({ state.emptyTrash=true },enabled=children.isNotEmpty()) { Text("清空回收站") }
+                    if (normal) {
+                        Action(Icons.Default.CreateNewFolder,"新建文件夹") { edit=Item("","",true) }
+                        Button(onClick={edit=Item("","",false)}) { Icon(Icons.Default.Add,null); Text("新笔记") }
                     }
-                    Row(Modifier.fillMaxWidth().padding(start=12.dp),verticalAlignment=Alignment.CenterVertically) {
-                        if (item.folder) Icon(Icons.Default.Folder,null,Modifier.padding(end=8.dp),tint=MaterialTheme.colorScheme.primary)
-                        Text(item.title,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
-                        Box {
-                            Action(Icons.Default.MoreVert,"管理 ${item.title}") { menu=true }
-                            DropdownMenu(menu,{menu=false}) {
-                                DropdownMenuItem({Text("重命名")},{menu=false;edit=item})
-                                DropdownMenuItem({Text("删除")},{menu=false;remove=item})
+                }
+                Spacer(Modifier.height(18.dp))
+                if (children.isEmpty()) Column(Modifier.fillMaxSize(),Arrangement.Center,Alignment.CenterHorizontally) {
+                    if (!normal) Text(if (trash) "回收站为空" else "暂无文档")
+                    else {
+                        Icon(Icons.Default.EditNote,null,Modifier.size(76.dp),tint=MaterialTheme.colorScheme.primary)
+                        Text("从第一本笔记开始",style=MaterialTheme.typography.titleLarge)
+                        OutlinedButton(onClick={edit=Item("","",false)}) { Text("新建笔记本") }
+                    }
+                }
+                LazyVerticalGrid(GridCells.Adaptive(if (wide) 216.dp else 160.dp),
+                    horizontalArrangement=Arrangement.spacedBy(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp),
+                    contentPadding=PaddingValues(bottom=28.dp)) {
+                    items(children,key={it.id}) { item ->
+                        var menu by remember { mutableStateOf(false) }
+                        val doc = books.firstOrNull { it.id == item.id }
+                        ElevatedCard(onClick={ if (trash) menu=true else if (item.folder) model.folder=item.id else doc?.let(model::open) },
+                            shape=RoundedCornerShape(16.dp)) {
+                            if (!item.folder) {
+                                val shades = listOf(0xff234e59,0xff42567c,0xff7e4a43,0xff645074)
+                                Box(Modifier.fillMaxWidth().height(142.dp).background(Color(shades[item.id.first().code%4]))) {
+                                    Box(Modifier.padding(start=14.dp).width(2.dp).fillMaxHeight().background(Color.White.copy(alpha=.24f)))
+                                    Column(Modifier.padding(start=32.dp,top=22.dp,end=12.dp)) {
+                                        Text(item.title,style=MaterialTheme.typography.titleLarge,color=Color.White,
+                                            maxLines=2,overflow=TextOverflow.Ellipsis)
+                                        Spacer(Modifier.height(16.dp))
+                                        Text(when (doc?.type) {
+                                            PDF_DOCUMENT -> "PDF · ${counts[doc.id] ?: "…"} 页"
+                                            INFINITE_CANVAS -> "无限画布"
+                                            else -> doc?.paperSize?.replace("RATIO_16_9","16:9")?.replace("CUSTOM","自定义").orEmpty()
+                                        },
+                                            color=Color.White.copy(alpha=.7f))
+                                    }
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth().padding(start=12.dp),verticalAlignment=Alignment.CenterVertically) {
+                                if (item.folder) Icon(Icons.Default.Folder,null,Modifier.padding(end=8.dp),tint=MaterialTheme.colorScheme.primary)
+                                Text(item.title,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
+                                if (!trash && doc != null) Action(if (doc.favorite) Icons.Default.Star else Icons.Default.StarBorder,
+                                    if (doc.favorite) "取消收藏" else "加入收藏夹",doc.favorite) {
+                                    model.action { model.catalog.favorite(doc.id,!doc.favorite) }
+                                }
+                                Box {
+                                    Action(Icons.Default.MoreVert,"管理 ${item.title}") { menu=true }
+                                    DropdownMenu(menu,{menu=false}) {
+                                        if (trash) {
+                                            DropdownMenuItem({Text("恢复")},{
+                                                menu=false
+                                                model.action { model.catalog.restoreItem(item.id,item.folder) }
+                                            })
+                                            DropdownMenuItem({Text("彻底删除")},{ menu=false; remove=item })
+                                        } else {
+                                            if (doc != null) {
+                                                DropdownMenuItem({Text("管理标签")},{ menu=false; state.assigning=doc })
+                                                if (backup != null) DropdownMenuItem({Text("导出单本备份（.zip）")},{ menu=false; backup.save(doc) })
+                                            }
+                                            DropdownMenuItem({Text("重命名")},{menu=false;edit=item})
+                                            DropdownMenuItem({Text("移入回收站")},{menu=false;remove=item})
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -254,9 +289,12 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
             },dismissButton={TextButton(onClick={edit=null}) {Text("取消")}})
     }
     remove?.let { item ->
-        ConfirmDelete("删除「${item.title}」${if(item.folder) "和全部子内容" else ""}？",{remove=null}) {
-            model.remove(item.id,item.folder)
-        }
+        if (trash) ConfirmDelete("彻底删除「${item.title}」${if(item.folder) "和全部子内容" else ""}？",{remove=null}) {
+            model.purge(item.id,item.folder)
+        } else AlertDialog({ remove=null },title={ Text("将「${item.title}」移入回收站？") },
+            text={ Text(if (item.folder) "将一起移入所有子文件夹和文档。" else "之后可从回收站恢复。") },
+            confirmButton={ TextButton({ model.remove(item.id,item.folder); remove=null }) { Text("移入回收站") } },
+            dismissButton={ TextButton({ remove=null }) { Text("取消") } })
     }
 }
 

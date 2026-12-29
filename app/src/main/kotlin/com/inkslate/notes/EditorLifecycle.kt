@@ -17,6 +17,7 @@ internal class EditorLifecycle {
         if (dock === view) { dock = null; finishDock = null }
         if (main === view) main = null
     }
+    val writing get() = main?.penDown == true || dock?.penDown == true
     fun peer(view: InkView): InkView? = when (view) {
         main -> dock
         dock -> main

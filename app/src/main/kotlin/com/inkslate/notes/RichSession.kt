@@ -19,21 +19,27 @@ internal class RichSession(val assets: ImageAssets,onImages: (Boolean) -> Unit) 
     val zoom = ZoomSession()
     val laser = LaserTrails()
     var clipboard by mutableStateOf<PaneSelection?>(null)
+    var capturing by mutableStateOf(false)
+    var highlight: Pair<String,Bounds>? = null
     var placingText by mutableStateOf(false)
     var draft by mutableStateOf<TextDraft?>(null)
     var crop by mutableStateOf<CropMode?>(null)
     var reconciled = false
     var boardView: BoardView? = null
+    var focusCard: ExcerptCardElement? = null
     var focusText: Pair<String,Int>? = null
 
     fun resetPage(visiblePage: String? = null) {
         zoom.reset()
+        capturing = false
+        highlight = null
         // Continuous scroll focus is published after the save barrier. A tap on
         // a visible neighbour can already have opened that page's text editor.
         if (visiblePage == null) placingText = false
         if (draft?.pageId != visiblePage) draft = null
         crop = null
         boardView = null
+        focusCard = null
         focusText = null
     }
 
@@ -70,7 +76,16 @@ internal class SceneImages(private val files: ImageAssets,private val changed: (
     private val windows = mutableMapOf<Any,Map<String,Int>>()
     private var wanted = emptyMap<String,Int>()
     private val cache = LinkedHashMap<String,Entry>(16,.75f,true)
-    private val bytes = min(32L*1024*1024,Runtime.getRuntime().maxMemory()/12)
+    private val maximum = min(32L*1024*1024,Runtime.getRuntime().maxMemory()/12)
+    private var bytes = maximum
+    @Synchronized fun budget(visible: Int) {
+        bytes = maximum/visible.coerceAtLeast(1)
+        cache.clear()
+        windows.clear()
+        wanted = emptyMap()
+        failed.clear()
+        used = 0
+    }
     private var used = 0L
     private var closed = false
     private val failed = mutableSetOf<String>()

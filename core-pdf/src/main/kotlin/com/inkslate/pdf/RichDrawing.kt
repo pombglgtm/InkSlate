@@ -121,6 +121,14 @@ object RichDrawing {
         } finally { canvas.restoreToCount(saved) }
     }
 
+    fun card(canvas: Canvas,item: ExcerptCardElement,bitmap: Bitmap?) {
+        val (photo,label) = item.parts()
+        image(canvas,photo,bitmap)
+        val path = polyline(label.frame.corners.map { label.toWorld(it) }).apply { close() }
+        canvas.drawPath(path,Paint().apply { color = CARD_BAND })
+        text(canvas,label)
+    }
+
     fun image(canvas: Canvas,element: ImageElement,bitmap: Bitmap?) {
         val saved = canvas.save()
         try {
@@ -138,4 +146,19 @@ object RichDrawing {
             } else canvas.drawBitmap(bitmap,null,rect,Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
         } finally { canvas.restoreToCount(saved) }
     }
+}
+
+internal val CARD_BAND = 0xffe3edf9.toInt()
+internal fun ExcerptCardElement.parts(): Pair<ImageElement,TextElement> {
+    val band = minOf(height*.28f,width*.09f)
+    fun part(top: Float,bottom: Float): Bounds {
+        val rect = Bounds(x,top,frame.r,bottom)
+        val delta = toWorld(rect.center)-rect.center
+        return Bounds(rect.l+delta.x,top+delta.y,rect.r+delta.x,bottom+delta.y)
+    }
+    val size = (band*.69f).coerceIn(.1f,2048f)
+    val title = sourceTitle.take(10).replace(Regex("[*#_\\r\\n]")," ")
+    val caption = "P."+(sourcePageIndex+1)+" · "+title
+    return asImage().copy(frame=part(y,frame.b-band)) to
+        TextElement(id,part(frame.b-band,frame.b),0xff16385c.toInt(),zIndex,caption,rotation,size)
 }

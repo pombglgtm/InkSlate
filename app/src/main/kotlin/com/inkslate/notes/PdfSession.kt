@@ -26,7 +26,8 @@ internal fun PlannedPage.entity(doc: String, index: Int) =
     PageEntity(pageId, doc, index, width, height, template.name, sourcePdfPageIndex)
 
 internal class PdfSession(private val dao: LibraryDao, val source: File, private val doc: String,
-    memory: PdfMemory) : Closeable {
+    memory: PdfMemory, private val files: PageFiles) : Closeable {
+    private val epoch = files.generation
     val tiles = PdfTiles(source, memory)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var indexing: Job? = null
@@ -63,7 +64,7 @@ internal class PdfSession(private val dao: LibraryDao, val source: File, private
                 status = "正在索引 $count / $total"
                 if (pending.isNotEmpty()) SourcePdf.extract(source, pending.keys.toList()) { i, text ->
                     ensureActive()
-                    dao.indexPage(pending.getValue(i), text)
+                    files.index(epoch,pending.getValue(i),text)
                     status = "正在索引 ${++count} / $total"
                 }
                 status = "索引已完成"
@@ -111,8 +112,9 @@ internal suspend fun InkApplication.readScene(doc: String, page: PlannedPage): P
     return read.scene ?: PageScene(page.pageId, page.width, page.height)
 }
 
-internal fun InkApplication.createdDocument(uri: Uri, kind: Output) = CreatedDocument(
-    newStage = { File.createTempFile("export-", kind.suffix, cacheDir) },
+internal fun InkApplication.createdDocument(uri: Uri, kind: Output) = createdDocument(uri,kind.suffix)
+internal fun InkApplication.createdDocument(uri: Uri, suffix: String) = CreatedDocument(
+    newStage = { File.createTempFile("export-", suffix, cacheDir) },
     open = { contentResolver.openOutputStream(uri, "wt") },
     delete = { DocumentsContract.deleteDocument(contentResolver, uri) },
     protectedTarget = {

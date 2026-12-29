@@ -1,7 +1,6 @@
 package com.inkslate.storage
 
 import com.inkslate.canvas.PageScene
-import com.inkslate.canvas.TextElement
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -20,13 +19,22 @@ class PageFiles(
     constructor(files: AtomicPageFileStore,dao: LibraryDao) : this(files,dao,dao::exists)
 
     private val lock = Mutex()
+    @Volatile var generation = 0L
+        private set
+    internal suspend fun <T> exclusive(block: suspend () -> T): T = lock.withLock { block() }
+    internal fun replaced() { generation++ }
 
-    private fun PageScene?.notes() = this?.elements.orEmpty().filterIsInstance<TextElement>().map { it.markdownText }
+    suspend fun index(epoch: Long,page: PageEntity,text: String) = lock.withLock {
+        if (epoch == generation) dao?.indexPage(page,text)
+    }
 
-    suspend fun save(doc: String,scene: PageScene) = lock.withLock {
+    suspend fun save(doc: String,scene: PageScene) = save(generation,doc,scene)
+
+    suspend fun save(epoch: Long,doc: String,scene: PageScene) = lock.withLock {
+        check(epoch == generation) { "旧会话已关闭" }
         if (exists(doc,scene.pageId)) {
             files.write(doc,scene)
-            dao?.indexNotes(doc,scene.pageId,scene.notes())
+            dao?.syncPage(doc,scene)
         }
     }
 
@@ -42,7 +50,10 @@ class PageFiles(
         for (id in relevant) {
             currentCoroutineContext().ensureActive()
             lock.withLock {
-                if (exists(doc,id)) dao.indexNotes(doc,id,files.read(doc,id).scene.notes())
+                if (exists(doc,id)) {
+                    val scene = files.read(doc,id).scene
+                    if (scene != null) dao.syncPage(doc,scene) else dao.indexNotes(doc,id,emptyList())
+                }
             }
         }
         return relevant.size

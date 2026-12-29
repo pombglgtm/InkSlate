@@ -52,6 +52,8 @@ class DocumentPaneSession(
     private val byId = initial.elements.associateByTo(mutableMapOf()) { it.id }
     @Volatile var scene = initial
         private set
+    // Each page session follows its owning editor's reading mode, never a shared default.
+    var continuous = true
     var viewport = ViewportTransform()
     var viewportSize: Vec2? = null
     var tools = PenBox()

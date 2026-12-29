@@ -19,7 +19,7 @@ import org.robolectric.annotation.SQLiteMode
 class MigrationTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private fun open() = Room.databaseBuilder(context, Library::class.java, "old.db")
-        .addMigrations(LIBRARY_1_2).allowMainThreadQueries().build()
+        .addMigrations(LIBRARY_1_2,LIBRARY_2_3).allowMainThreadQueries().build()
 
     private inline fun Library.use(block: (Library) -> Unit) {
         try { block(this) } finally { close() }
@@ -85,7 +85,7 @@ class MigrationTest {
         open().use { library ->
             val dao = library.dao()
             val db = library.openHelper.writableDatabase
-            assertEquals(2, db.version)
+            assertEquals(3, db.version)
             db.query("SELECT title, favorite, folderId FROM documents WHERE id='d'").use {
                 assertTrue(it.moveToFirst())
                 assertEquals("M1", it.getString(0))

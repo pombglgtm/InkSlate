@@ -101,7 +101,18 @@ object VectorExport {
                                     is ImageElement -> rich.image(s,assets.getOrPut(s.assetName) {
                                         LosslessFactory.createFromImage(output,loadImage(s.assetName))
                                     })
-                                    is ExcerptCardElement -> Unit
+                                    is ExcerptCardElement -> if (s.assetName.isNotEmpty()) {
+                                        val (photo,label) = s.parts()
+                                        rich.image(photo,assets.getOrPut(s.assetName) {
+                                            LosslessFactory.createFromImage(output,loadImage(s.assetName))
+                                        })
+                                        layer.begin(CARD_BAND,1f)
+                                        rich.band(label)
+                                        stream.restoreGraphicsState()
+                                        layer.begin(label.colorArgb,1f)
+                                        rich.text(label)
+                                        stream.restoreGraphicsState()
+                                    }
                                 }
                             }
                         }

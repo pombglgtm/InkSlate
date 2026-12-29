@@ -34,10 +34,10 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
     val full = model.immersive
     val index = model.index
     val total = model.pages.size
-    fun leave() { lifecycle.finishInput(); model.leave() }
+    fun leave() { lifecycle.finishInput(); model.desk?.shelf() ?: model.leave() }
     fun fullscreen(value: Boolean) {
         lifecycle.finishInput()
-        model.immersive = value
+        model.desk?.fullscreen(value) ?: run { model.immersive = value }
         model.refresh()
     }
     BackHandler { if (full) fullscreen(false) else leave() }
@@ -52,11 +52,22 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
         if (!full) {
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                 Action(Icons.AutoMirrored.Filled.ArrowBack,"返回书库") { leave() }
-                Text(doc.title,Modifier.weight(1f).padding(horizontal=4.dp),
+                val desk = model.desk
+                if (desk != null) {
+                    TabBar(desk,Modifier.weight(2f))
+                    Action(Icons.Default.Add,"打开其他文档") { leave() }
+                    Action(Icons.Default.VerticalSplit,"左右分屏",desk.paired,caption="双开") { desk.toggle() }
+                } else Text(doc.title,Modifier.weight(1f).padding(horizontal=4.dp),
                     style=MaterialTheme.typography.titleMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
                 Row(Modifier.weight(4f).horizontalScroll(rememberScrollState()),
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
                     DocumentTools(model,doc,export,lifecycle::finishInput)
+                    if (model.pdf != null) Action(Icons.Default.Crop,"摘录框选",model.rich?.capturing==true,
+                        enabled=!model.busy,caption="摘录") {
+                        lifecycle.finishInput()
+                        model.rich?.let { it.zoom.reset(); it.capturing = !it.capturing; it.placingText = false }
+                        model.refresh()
+                    }
                     InsertTools(model,lifecycle::finishInput)
                     Action(Icons.Default.CenterFocusStrong,"局部放大书写",selected=model.rich?.zoom?.enabled==true,
                         enabled=!model.busy && pane!=null,caption="放大窗") {
@@ -94,7 +105,11 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
                             }
                         }
                     }
-                    Action(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") { model.dark = !dark }
+                    Action(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") {
+                        model.dark = !dark
+                        desk?.home?.dark = !dark
+                        desk?.visible?.forEach { it.dark = !dark; it.refresh() }
+                    }
                     SettingsAction(model.settings)
                     Action(Icons.Default.Fullscreen,"全屏沉浸") { fullscreen(true) }
                 }
@@ -104,66 +119,73 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
         if (dock == Dock.TOP) toolbox()
         Row(Modifier.fillMaxWidth().weight(1f)) {
             if (dock == Dock.LEFT) toolbox()
-            Column(Modifier.weight(1f).fillMaxHeight()) {
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    key(doc.id) {
-                        AndroidView(factory={InkView(it).apply { bind(model,lifecycle) }},modifier=Modifier.fillMaxSize(),
-                            update={it.update(rev, dark, model.settings.showHover, model.settings.pdfQuality)})
-                    }
-                    if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
-                        color=MaterialTheme.colorScheme.surface.copy(alpha=.82f)) {
-                        Action(Icons.Default.FullscreenExit,"退出沉浸") { fullscreen(false) }
-                    }
-                    val hint = when {
-                        model.rich?.placingText == true -> "点按画布放置文本框"
-                        model.rich?.crop == CropMode.RECTANGLE -> "拖动图片边框或角点裁剪"
-                        model.rich?.crop == CropMode.FREEHAND -> "在图片上圈出保留区域，抬笔完成"
-                        else -> null
-                    }
-                    if (!full && hint != null) Surface(Modifier.align(Alignment.TopCenter).padding(8.dp),
-                        shape=MaterialTheme.shapes.large,tonalElevation=4.dp) {
-                        Row(verticalAlignment=Alignment.CenterVertically) {
-                            Text(hint,Modifier.padding(start=14.dp),style=MaterialTheme.typography.bodySmall)
-                            Action(Icons.Default.Close,"结束当前工具") {
-                                model.rich?.placingText = false
-                                model.rich?.crop = null
-                                model.refresh()
+            PaneRow(model,Modifier.weight(1f).fillMaxHeight()) { view ->
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        key(view.book?.id) {
+                            val owner = if (view === model) lifecycle else view.life
+                            AndroidView(factory={InkView(it).apply { bind(view,owner) }},modifier=Modifier.fillMaxSize(),
+                                update={it.update(view.revision, view.dark, view.settings.showHover, view.settings.pdfQuality)})
+                        }
+                        if (view === model) {
+                            if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
+                                color=MaterialTheme.colorScheme.surface.copy(alpha=.82f)) {
+                                Action(Icons.Default.FullscreenExit,"退出沉浸") { fullscreen(false) }
+                            }
+                            val hint = when {
+                                model.rich?.capturing == true -> "拖动框选 PDF 原文"
+                                model.rich?.placingText == true -> "点按画布放置文本框"
+                                model.rich?.crop == CropMode.RECTANGLE -> "拖动图片边框或角点裁剪"
+                                model.rich?.crop == CropMode.FREEHAND -> "在图片上圈出保留区域，抬笔完成"
+                                else -> null
+                            }
+                            if (!full && hint != null) Surface(Modifier.align(Alignment.TopCenter).padding(8.dp),
+                                shape=MaterialTheme.shapes.large,tonalElevation=4.dp) {
+                                Row(verticalAlignment=Alignment.CenterVertically) {
+                                    Text(hint,Modifier.padding(start=14.dp),style=MaterialTheme.typography.bodySmall)
+                                    Action(Icons.Default.Close,"结束当前工具") {
+                                        model.rich?.capturing = false
+                                        model.rich?.placingText = false
+                                        model.rich?.crop = null
+                                        model.refresh()
+                                    }
+                                }
+                            }
+                            if (!full && pane?.tools?.tool == Tool.LASSO && pane.selected.isNotEmpty()) {
+                                ElevatedCard(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
+                                    Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
+                                        Action(Icons.Default.Close,"取消选择") { model.edit { clearSelection() } }
+                                        SelectedObjectTools(model,pane)
+                                        Text("拖动移位",style=MaterialTheme.typography.labelSmall)
+                                        Action(Icons.Default.ZoomOut,"缩小") { model.edit { transform(scale=.9f) } }
+                                        Action(Icons.Default.ZoomIn,"放大") { model.edit { transform(scale=1.1f) } }
+                                        Action(Icons.AutoMirrored.Filled.RotateRight,"旋转 15 度") { model.edit { transform(radians=.2617994f) } }
+                                        Box {
+                                            var show by rememberSaveable { mutableStateOf(false) }
+                                            Action(Icons.Default.Palette,"选区改色") { show=true }
+                                            if (show) InkColorPicker("选区改色", pane.selectedInkColor(), model.palette,
+                                                dismiss = { show = false },
+                                                pick = { color -> model.edit { transform(color = color) } })
+                                        }
+                                        Action(Icons.Default.ContentCopy,"创建副本",caption="副本") {
+                                            model.edit { transform(delta=Vec2(24f,24f),duplicate=true) }
+                                        }
+                                        Action(Icons.Default.Delete,"删除选区") { model.edit { deleteSelection() } }
+                                        LayerTools(model)
+                                    }
+                                }
                             }
                         }
                     }
-                    if (!full && pane?.tools?.tool == Tool.LASSO && pane.selected.isNotEmpty()) {
-                        ElevatedCard(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
-                            Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
-                                Action(Icons.Default.Close,"取消选择") { model.edit { clearSelection() } }
-                                SelectedObjectTools(model,pane)
-                                Text("拖动移位",style=MaterialTheme.typography.labelSmall)
-                                Action(Icons.Default.ZoomOut,"缩小") { model.edit { transform(scale=.9f) } }
-                                Action(Icons.Default.ZoomIn,"放大") { model.edit { transform(scale=1.1f) } }
-                                Action(Icons.AutoMirrored.Filled.RotateRight,"旋转 15 度") { model.edit { transform(radians=.2617994f) } }
-                                Box {
-                                    var show by rememberSaveable { mutableStateOf(false) }
-                                    Action(Icons.Default.Palette,"选区改色") { show=true }
-                                    if (show) InkColorPicker("选区改色", pane.selectedInkColor(), model.palette,
-                                        dismiss = { show = false },
-                                        pick = { color -> model.edit { transform(color = color) } })
-                                }
-                                Action(Icons.Default.ContentCopy,"创建副本",caption="副本") {
-                                    model.edit { transform(delta=Vec2(24f,24f),duplicate=true) }
-                                }
-                                Action(Icons.Default.Delete,"删除选区") { model.edit { deleteSelection() } }
-                                LayerTools(model)
-                            }
-                        }
-                    }
+                    if (view === model && !full && model.rich?.zoom?.enabled == true)
+                        ZoomDock(model,lifecycle,Modifier.fillMaxWidth().weight(.58f))
                 }
-                if (!full && model.rich?.zoom?.enabled == true)
-                    ZoomDock(model,lifecycle,Modifier.fillMaxWidth().weight(.58f))
             }
             if (dock == Dock.RIGHT) toolbox()
         }
         if (dock == Dock.BOTTOM) toolbox()
     }
-    if (removing) ConfirmDelete("删除第 ${index+1} 页？",{removing=false}) { model.deletePage() }
+    if (removing && !model.busy) ConfirmDelete("删除第 ${index+1} 页？",{removing=false}) { model.deletePage() }
     model.rich?.draft?.let { TextDialog(model,it) }
 }
 

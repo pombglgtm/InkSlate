@@ -64,6 +64,9 @@ import kotlin.math.*
         is TextElement -> Action(Icons.Default.Edit,"编辑文本",caption="编辑") {
             model.beginText(pane,item.frame.center,item)
         }
+        is ExcerptCardElement -> Action(Icons.Default.Link,"回到原文",caption="原文") {
+            model.desk?.follow(model,item)
+        }
         is ImageElement -> {
             fun crop(value: CropMode) {
                 state.crop = value.takeIf { it != state.crop }

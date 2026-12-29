@@ -147,7 +147,7 @@ internal class InkRenderer(
             is ShapeElement -> RichDrawing.shape(canvas,item,inkColor(item.colorArgb,dark))
             is ImageElement -> RichDrawing.image(canvas,
                 if (uncropped) item.copy(cropRect=null,cropPolygon=null) else item,images?.get(item.assetName))
-            is ExcerptCardElement -> Unit
+            is ExcerptCardElement -> RichDrawing.card(canvas,item,images?.get(item.assetName))
         }
     }
 

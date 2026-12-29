@@ -1,4 +1,5 @@
 plugins {
+    alias(libs.plugins.serialization)
     alias(libs.plugins.library)
     alias(libs.plugins.ksp)
 }
@@ -21,6 +22,7 @@ android {
 }
 ksp { arg("room.schemaLocation", file("schemas").absolutePath) }
 dependencies {
+    implementation(libs.json)
     implementation(project(":core-canvas"))
     implementation(libs.room.runtime)
     implementation(libs.room.ktx)

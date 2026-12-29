@@ -5,6 +5,39 @@ import android.os.SystemClock
 import com.inkslate.canvas.*
 import kotlin.math.*
 
+/** Screen-only capture preview and return-to-source animation. */
+internal class ExcerptOverlay {
+    var preview: Bounds? = null
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var start = 0L
+    private var page = ""
+    private var rect: Bounds? = null
+    fun flash(id: String,area: Bounds) {
+        page = id
+        rect = area
+        start = SystemClock.uptimeMillis()
+    }
+    fun draw(canvas: Canvas,frame: Frame,density: Float): Boolean {
+        val elapsed = SystemClock.uptimeMillis()-start
+        val age = elapsed/2300f
+        if (age >= 1) rect = null
+        val area = preview ?: rect?.let { world ->
+            val view = frame.sheets.find { it.pane?.pageId == page }?.transform ?: return false
+            Bounds.of(world.corners.map(view::screen))
+        } ?: return false
+        val opacity = if (preview != null) 1f else minOf(1f,(1f-age)*4f)
+        paint.color = if (preview != null) 0xff1779eb.toInt() else 0xffff9700.toInt()
+        paint.alpha = (opacity*55).toInt()
+        paint.style = Paint.Style.FILL
+        canvas.drawRect(area.l,area.t,area.r,area.b,paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 3*density
+        paint.alpha = (opacity*240).toInt()
+        canvas.drawRect(area.l,area.t,area.r,area.b,paint)
+        return rect != null
+    }
+}
+
 /** UI-thread-only presentation. No page, history, writer or export references. */
 internal class LaserTrails {
     private class Trail(val page: String,val pen: Preset) {

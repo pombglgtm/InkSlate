@@ -45,7 +45,7 @@ fun BoxElement.resized(index: Int, target: Vec2): BoxElement {
     val old = frame.corners[index]-fixed
     var w = max(2f,span.x*sign(old.x))
     var h = max(2f,span.y*sign(old.y))
-    if (this is ImageElement) {
+    if (this is ImageElement || this is ExcerptCardElement) {
         val ratio = max(w/width.coerceAtLeast(.1f),h/height.coerceAtLeast(.1f))
         w = width*ratio
         h = height*ratio
@@ -56,6 +56,7 @@ fun BoxElement.resized(index: Int, target: Vec2): BoxElement {
     return when (this) {
         is TextElement -> copy(frame=box)
         is ImageElement -> copy(frame=box)
+        is ExcerptCardElement -> copy(frame=box)
         else -> this
     }
 }
@@ -103,6 +104,7 @@ internal fun SceneElement.moved(center: Vec2, delta: Vec2, scale: Float, radians
         is TextElement -> copy(id=newId,frame=box,colorArgb=color ?: colorArgb,rotation=rotation+radians,
             fontSize=(fontSize*scale).coerceIn(.1f,2048f))
         is ImageElement -> copy(id=newId,frame=box,rotation=rotation+radians)
-        is ExcerptCardElement -> copy(id=newId,bounds=box,colorArgb=color ?: colorArgb,rotation=rotation+radians)
+        is ExcerptCardElement -> copy(id=newId,frame=box,rotation=rotation+radians,
+            excerptId=if (duplicate) UUID.randomUUID().toString() else excerptId)
     }
 }

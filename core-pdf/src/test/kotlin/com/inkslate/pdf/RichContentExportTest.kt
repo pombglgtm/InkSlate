@@ -85,6 +85,33 @@ class RichContentExportTest {
         assertTrue(Color.red(pixel(174,278)) > 240)
     }
 
+    @Test fun excerptImageAndSourceBadgeSurvivePngAndIndependentVectorReader() = runBlocking {
+        val out = File("../build/reports/m4/samples",System.getProperty("inkslate.samples") ?: "local").apply { mkdirs() }
+        val plan = DocumentPagePlan(listOf(note))
+        val card = ExcerptCardElement("c",Bounds(20f,20f,340f,260f),-1,0,"link",assetName="a.png",
+            sourceTitle="原文",sourceDocId="pdf",sourcePageIndex=4)
+        val page = PageScene("p",512f,320f,listOf(card))
+        val png = out.resolve("card.png")
+        val pdf = out.resolve("card.pdf")
+        PngExport.write(null,plan,png,{ page },loadImage=::image)
+        VectorExport.write(null,plan,pdf,{ page },loadImage=::image)
+        val bitmap = BitmapFactory.decodeFile(png.path)
+        val scale = bitmap.width/512
+        assertEquals(Color.BLUE,bitmap.getPixel(60*scale,60*scale))
+        assertEquals(Color.GREEN,bitmap.getPixel(290*scale,60*scale))
+        assertEquals(CARD_BAND,bitmap.getPixel(300*scale,250*scale))
+        DesktopPdf.load(pdf).use { doc ->
+            val pixels = DesktopRenderer(doc).renderImage(0)
+            assertEquals(Color.BLUE,pixels.getRGB(60,60))
+            assertEquals(Color.GREEN,pixels.getRGB(290,60))
+            assertEquals(CARD_BAND,pixels.getRGB(300,250))
+            assertTrue((232..258).any { y -> (21..135).any { x -> Color.red(pixels.getRGB(x,y)) < 90 } })
+            val resources = doc.getPage(0).resources
+            assertTrue(resources.propertiesNames.map { resources.getProperties(it).cosObject }
+                .any { it.getString(org.apache.pdfbox.cos.COSName.ACTUAL_TEXT)?.contains("P.5") == true })
+        }
+    }
+
     @Test fun markdownChineseInkAndTransformedClipsAppearInVectorAndPng() = runBlocking {
         val plan = DocumentPagePlan(listOf(note))
         val png = File(dir,"rich.png")

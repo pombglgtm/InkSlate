@@ -43,6 +43,12 @@ internal class RichVector(
         restoreGraphicsState()
     }
 
+    fun band(label: TextElement) = with(stream) {
+        line(label.frame.corners.map(label::toWorld))
+        closePath()
+        fill()
+    }
+
     suspend fun text(item: TextElement) = with(stream) {
         line(item.frame.corners.map(item::toWorld))
         closePath()

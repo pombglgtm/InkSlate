@@ -160,8 +160,21 @@ fun BoxElement.hit(world: Vec2, slop: Float = 0f): Boolean = when (this) {
     else -> toLocal(world) in frame
 }
 
-@Serializable data class ExcerptCardElement(override val id: String, override val bounds: Bounds,
-    override val colorArgb: Int, override val zIndex: Int, val excerptId: String, override val rotation: Float = 0f) : BoxElement
+@Serializable data class ExcerptCardElement(
+    override val id: String, @SerialName("bounds") override val frame: Bounds,
+    override val colorArgb: Int, override val zIndex: Int, val excerptId: String,
+    override val rotation: Float = 0f, val assetName: String = "", val sourceTitle: String = "",
+    val sourceDocId: String = "", val sourcePageIndex: Int = 0,
+    val normalizedRect: Bounds = Bounds(0f,0f,1f,1f), val createdAt: Long = 0
+) : BoxElement {
+    init {
+        require(sourcePageIndex >= 0 && normalizedRect.width > 0 && normalizedRect.height > 0)
+        require(normalizedRect.corners.all { it.x in 0f..1f && it.y in 0f..1f })
+    }
+    @Transient override val bounds = Bounds.of(frame.corners.map { toWorld(it) })
+    val caption get() = sourceTitle.take(60) + "  ·  P." + (sourcePageIndex+1)
+    fun asImage() = ImageElement(id,frame,colorArgb,zIndex,assetName,rotation)
+}
 
 @Serializable data class PageScene(
     val pageId: String, val width: Float, val height: Float,
@@ -172,5 +185,7 @@ fun BoxElement.hit(world: Vec2, slop: Float = 0f): Boolean = when (this) {
         val ids = HashSet<String>()
         require(elements.all { it.id.isNotBlank() && ids.add(it.id) && (it !is BoxElement || it.rotation.isFinite()) })
     }
-    @Transient val images = elements.filterIsInstance<ImageElement>()
+    @Transient val cards = elements.filterIsInstance<ExcerptCardElement>()
+    @Transient val images = elements.filterIsInstance<ImageElement>() +
+        cards.filter { it.assetName.isNotEmpty() }.map { it.asImage() }
 }

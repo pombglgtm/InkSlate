@@ -35,9 +35,10 @@ internal sealed interface Preview {
 /** Input-thread transaction. The active page, preset and selection are fixed at DOWN. */
 internal class InkGesture(
     val pane: DocumentPaneSession, val tool: Tool, start: Vec2, density: Float, scale: Float,
-    val cropMode: CropMode? = null
+    val cropMode: CropMode? = null, heldPreset: Preset? = null
 ) {
     private val tools = pane.tools
+    private val brush = heldPreset ?: tools.preset
     private val selectedIds = pane.selected
     private val originalScene = pane.scene
     private val unit = density/scale
@@ -50,7 +51,7 @@ internal class InkGesture(
     val editedId get() = drag?.start?.id
     private val radius = 13f*unit
     private val style = when (tool) {
-        Tool.INK -> InkStyle(tools.preset,if (tools.preset.brush == BrushType.HIGHLIGHTER) .38f else 1f)
+        Tool.INK -> InkStyle(brush,if (brush.brush == BrushType.HIGHLIGHTER) .38f else 1f)
         Tool.ERASER -> InkStyle(Preset(BrushType.BALLPOINT,0xff7998ae.toInt(),2*radius),.32f)
         Tool.LASSO -> InkStyle(Preset(BrushType.BALLPOINT,0xff3689ef.toInt(),1.5f*density/scale),1f)
     }
