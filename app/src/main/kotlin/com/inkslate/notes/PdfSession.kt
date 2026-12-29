@@ -23,8 +23,9 @@ internal fun List<PageEntity>.plan() = DocumentPagePlan(map(PageEntity::planned)
 internal fun PlannedPage.entity(doc: String, index: Int) =
     PageEntity(pageId, doc, index, width, height, template.name, sourcePdfPageIndex)
 
-internal class PdfSession(private val dao: LibraryDao, val source: File, private val doc: String) : Closeable {
-    val tiles = PdfTiles(source)
+internal class PdfSession(private val dao: LibraryDao, val source: File, private val doc: String,
+    memory: PdfMemory) : Closeable {
+    val tiles = PdfTiles(source, memory)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var indexing: Job? = null
     var outline by mutableStateOf<List<PdfOutlineNode>?>(null)

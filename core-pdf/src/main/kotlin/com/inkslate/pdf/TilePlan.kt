@@ -8,18 +8,26 @@ internal const val MB = 1024L * 1024
 internal const val MAX_RENDER_SIDE = 32768
 internal const val MAX_PREVIEW_SIDE = 2048
 
-/** Pixel origin and full render dimensions distinguish LOD and partial edge tiles. */
+sealed interface PdfRasterKey {
+    val page: Int
+    val width: Int
+    val height: Int
+    val preview: Boolean
+}
+
+/** Full-page previews, thumbnails and the bounded fallback for exceptional viewports. */
 data class PdfTileKey(
-    val page: Int, val fullWidth: Int, val fullHeight: Int,
-    val x: Int, val y: Int, val preview: Boolean
-) {
+    override val page: Int, val fullWidth: Int, val fullHeight: Int,
+    val x: Int, val y: Int, override val preview: Boolean,
+    val generation: Long = 0
+) : PdfRasterKey {
     init {
         require(page >= 0 && fullWidth in 1..MAX_RENDER_SIDE && fullHeight in 1..MAX_RENDER_SIDE)
         require(x in 0 until fullWidth && y in 0 until fullHeight)
         if (preview) require(x == 0 && y == 0 && max(fullWidth, fullHeight) <= MAX_PREVIEW_SIDE)
     }
-    val width get() = if (preview) fullWidth else min(TILE, fullWidth - x)
-    val height get() = if (preview) fullHeight else min(TILE, fullHeight - y)
+    override val width get() = if (preview) fullWidth else min(TILE, fullWidth - x)
+    override val height get() = if (preview) fullHeight else min(TILE, fullHeight - y)
 }
 
 internal fun tiles(
@@ -65,6 +73,10 @@ internal class ByteLru<K, V : Any>(private val capacity: Long, private val bytes
     init { require(capacity > 0) }
 
     @Synchronized fun get(key: K): V? = entries[key]
+
+    // A temporary substitute must not promote an old entry past the current visible set.
+    @Synchronized fun find(matches: (K) -> Boolean): Pair<K, V>? =
+        entries.entries.firstOrNull { matches(it.key) }?.toPair()
 
     @Synchronized fun put(key: K, value: V) {
         val size = bytes(value)

@@ -3,7 +3,6 @@ package com.inkslate.pdf
 import android.graphics.*
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
-import com.inkslate.canvas.Bounds
 import java.io.Closeable
 import java.io.File
 import kotlinx.coroutines.*
@@ -71,77 +70,159 @@ internal class PdfRenderQueue {
     }
 }
 
-class PdfTiles(private val file: File) : Closeable {
+/** One renderer, queue and cache set per open document. The UI never waits for PDFium. */
+class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
     private val queue = PdfRenderQueue()
     private var renderer: PdfRenderer? = null
     @Volatile private var closed = false
-    private val budget = min(48 * MB, Runtime.getRuntime().maxMemory() / 6)
-    private val previewBytes = budget / 3
-    private val detailBytes = budget - previewBytes
-    private val previewSide = min(1536, sqrt(previewBytes / 5.0 / 4).toInt())
-    private fun cache(bytes: Long) = ByteLru<PdfTileKey, Bitmap>(bytes) { it.allocationByteCount.toLong() }
-    private val previews = cache(previewBytes)
-    private val detail = cache(detailBytes)
-    private val thumbs = cache(min(4 * MB, budget / 8))
+    private var quality = PdfQuality.HIGH
+    private var generation = 0L
+    private var pressure = 0
+    private var wanted: Set<PdfRasterKey> = emptySet()
+    private fun cache(bytes: Long) = ByteLru<PdfRasterKey, Bitmap>(max(1, bytes)) { it.allocationByteCount.toLong() }
+    private val previews = cache(memory.previews)
+    private val detail = cache(memory.detail)
+    private val thumbs = cache(memory.thumbnails)
     private val cleanup = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    fun keys(page: Int, w: Float, h: Float, visible: Bounds, scale: Float, visibleCount: Int) =
-        tiles(page, w, h, visible, scale, previewSide, (detailBytes / MB).toInt() / visibleCount.coerceAtLeast(1))
+    @Synchronized fun setQuality(value: PdfQuality) {
+        if (closed || quality == value) return
+        quality = value
+        generation++
+        pressure = 0
+        wanted = emptySet()
+        detail.clear()
+    }
 
-    private fun cache(key: PdfTileKey) = if (key.preview) previews else detail
-    fun peek(key: PdfTileKey) = cache(key).get(key)
+    /** One standard-density retry, then preview only. Never spin on a failing allocation. */
+    @Synchronized fun reduceMemory(): Boolean {
+        if (closed || pressure >= 2) return false
+        pressure++
+        generation++
+        wanted = emptySet()
+        previews.clear()
+        detail.clear()
+        thumbs.clear()
+        return true
+    }
 
-    private suspend fun render(key: PdfTileKey, target: ByteLru<PdfTileKey, Bitmap>): Bitmap =
-        queue.page(thumbnail = target === thumbs) {
-            check(!closed)
-            target.get(key)?.let { return@page it }
-            val pdf = renderer ?: openRenderer(file).also { renderer = it }
-            require(key.page < pdf.pageCount)
-            val image = pdf.openPage(key.page).use { page ->
-                currentCoroutineContext().ensureActive()
-                Bitmap.createBitmap(key.width, key.height, Bitmap.Config.ARGB_8888).also {
-                    page.renderRegion(it, key.fullWidth, key.fullHeight, key.x, key.y)
-                }
-            }
-            // Keep completed work for a following request even if its observer was replaced.
-            if (!closed) target.put(key, image)
-            image
+    @Synchronized fun plan(pages: List<PdfViewport>, width: Int, height: Int): List<PdfRasterKey> {
+        if (closed) return emptyList()
+        val keys = memory.plan(pages, width, height, quality, generation, pressure)
+        wanted = keys.toSet()
+        // Touch retained visible entries before inserting anything. A stale neighbour is
+        // always evicted before a main-page hit, even when only part of a plan is new.
+        keys.forEach { cache(it).get(it) }
+        return keys
+    }
+
+    private fun cache(key: PdfRasterKey) = if (key.preview) previews else detail
+    // A retired draw must not promote off-screen entries ahead of the latest visible set.
+    @Synchronized fun peek(key: PdfRasterKey) = if (key in wanted) cache(key).get(key) else null
+
+    /** On smaller heaps a neighbour entering the window can change the preview dimensions.
+     * Reuse only the same page for drawing during the transition, never as a load hit. */
+    @Synchronized fun drawable(key: PdfRasterKey): Pair<PdfRasterKey, Bitmap>? {
+        if (key !in wanted) return null
+        cache(key).get(key)?.let { return key to it }
+        return if (key.preview) previews.find { it.page == key.page } else null
+    }
+
+    /** Called under the page queue's mutex. Keep one page open for a group of visible blocks. */
+    private fun openPage(index: Int): PdfRenderer.Page {
+        val pdf = renderer ?: openRenderer(file).also { renderer = it }
+        require(index < pdf.pageCount)
+        return pdf.openPage(index)
+    }
+
+    private suspend fun render(page: PdfRenderer.Page, key: PdfRasterKey,
+                               target: ByteLru<PdfRasterKey, Bitmap>): Bitmap? {
+        val job = currentCoroutineContext()
+        job.ensureActive()
+        synchronized(this) {
+            if (closed || (target !== thumbs && key !in wanted)) return null
+            target.get(key)?.let { return it }
         }
-
-    suspend fun load(keys: List<PdfTileKey>, invalidate: () -> Unit) = queue.foreground {
-        withContext(Dispatchers.IO) {
-            var notified = false
-            for (key in keys.sortedByDescending { it.preview }) {
-                ensureActive()
-                if (peek(key) == null) {
-                    render(key, cache(key))
-                    ensureActive()
-                    invalidate()
-                    notified = true
+        require(key.bytes <= memory.inFlight)
+        val image = Bitmap.createBitmap(key.width, key.height, Bitmap.Config.ARGB_8888).also { bitmap ->
+            when (key) {
+                is PdfTileKey -> page.renderRegion(bitmap, key.fullWidth, key.fullHeight, key.x, key.y)
+                is PdfPatch -> {
+                    val projection = key.projection(page.width, page.height)
+                    val transform = Matrix().apply {
+                        setScale(projection.sx, projection.sy)
+                        postTranslate(projection.dx, projection.dy)
+                    }
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(bitmap, Rect(0, 0, key.width, key.height), transform,
+                        PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 }
             }
-            // A cancelled predecessor may have filled the cache after submission.
-            if (!notified && keys.isNotEmpty()) invalidate()
+        }
+        synchronized(this) {
+            // A running native draw can outlive cancellation. Only an identical, still
+            // visible page preview can be reused by another pan during the same draw.
+            if (closed || (target !== thumbs && key !in wanted) ||
+                (!job.isActive && target !== previews)) return null
+            target.put(key, image)
+        }
+        return image
+    }
+
+    suspend fun load(keys: List<PdfRasterKey>, invalidate: () -> Unit) {
+        currentCoroutineContext().ensureActive()
+        if (keys.isEmpty() || closed) return
+        // Pans normally hit the same previews. Avoid an IO dispatch on every input sample.
+        if (keys.all { peek(it) != null }) return invalidate()
+        queue.foreground {
+            withContext(Dispatchers.IO) {
+                var notified = false
+                for ((index, group) in keys.groupBy { it.page }) {
+                    ensureActive()
+                    if (closed) return@withContext
+                    queue.page(thumbnail = false) {
+                        val missing = synchronized(this@PdfTiles) {
+                            group.filter { it in wanted && cache(it).get(it) == null }
+                        }
+                        if (missing.isEmpty()) return@page
+                        openPage(index).use { page ->
+                            for (key in missing) {
+                                if (render(page, key, cache(key)) != null) {
+                                    ensureActive()
+                                    invalidate()
+                                    notified = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!notified && !closed && keys.any { peek(it) != null }) invalidate()
+            }
         }
     }
 
     suspend fun thumbnail(index: Int, width: Int, height: Int): Bitmap {
         require(width in 1..320 && height in 1..320)
+        val key = PdfTileKey(index, width, height, 0, 0, true)
         return withContext(Dispatchers.IO) {
-            render(PdfTileKey(index, width, height, 0, 0, true), thumbs)
+            queue.page(thumbnail = true) {
+                check(!closed)
+                thumbs.get(key) ?: openPage(index).use { checkNotNull(render(it, key, thumbs)) }
+            }
         }
     }
 
-    // No recycle on eviction: an in-flight graphics callback may still hold the image.
+    // Never recycle an evicted image. A submitted hardware frame may still reference it.
     @Synchronized override fun close() {
         if (closed) return
         closed = true
+        wanted = emptySet()
+        previews.clear()
+        detail.clear()
+        thumbs.clear()
         cleanup.launch {
             try {
                 queue.page(thumbnail = false) {
-                    previews.clear()
-                    detail.clear()
-                    thumbs.clear()
                     renderer?.close()
                     renderer = null
                 }

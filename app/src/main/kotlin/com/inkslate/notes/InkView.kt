@@ -30,17 +30,13 @@ internal class InkView(context: Context,
         model = notebook
         lifecycle = owner
         showHover = model.settings.showHover
+        pdfQuality = model.settings.pdfQuality
     }
 
     private var pageSource: Any? = null
     private var strip: PageStrip? = null
     private var requests: TileRequests<PdfTiles>? = null
-
-    private fun requestTiles(pdf: PdfTiles?, sheets: List<Sheet>) {
-        val tiles = requests ?: return
-        if (!surfaceReady || pdf == null) return tiles.clear()
-        tiles.submit(pdf, sheets.flatMap { it.keys })
-    }
+    private var pdfQuality = PdfQuality.HIGH
 
     private val retry = Button(context).apply {
         visibility = GONE
@@ -144,8 +140,12 @@ internal class InkView(context: Context,
         requests = TileRequests(Dispatchers.Main.immediate, PdfTiles::load,
             invalidate = { if (current(it)) display.invalidate() },
             failed = { pdf, e ->
-                if (current(pdf)) model.message = if (e is OutOfMemoryError) "内存不足，请降低缩放倍率"
-                    else "PDF 局部渲染失败，请调整缩放后重试"
+                if (current(pdf)) {
+                    if (e is OutOfMemoryError && pdf.reduceMemory()) {
+                        redraw()
+                        model.message = "内存不足，已降低 PDF 显示清晰度"
+                    } else model.message = "PDF 局部渲染失败，请调整缩放或清晰度后重试"
+                }
             })
         surface.holder.addCallback(surfaceEvents)
         bindSurface(surface.holder, surface.width, surface.height)
@@ -184,9 +184,16 @@ internal class InkView(context: Context,
         redraw()
     }
 
-    fun update(revision: Int, dark: Boolean, hoverEnabled: Boolean = model.settings.showHover) {
+    fun update(revision: Int, dark: Boolean, hoverEnabled: Boolean = model.settings.showHover,
+               quality: PdfQuality = model.settings.pdfQuality) {
         showHover = hoverEnabled
         if (!showHover) clearHover()
+        val changed = pdfQuality != quality
+        if (changed) {
+            pdfQuality = quality
+            requests?.clear()
+            model.pdf?.tiles?.setQuality(quality)
+        }
         if (width == 0 || height == 0 || model.pages.isEmpty()) return
         if (reset != model.reset) {
             guard.cancel(SystemClock.uptimeMillis())
@@ -195,7 +202,7 @@ internal class InkView(context: Context,
             redraw()
             return
         }
-        if (display.needsScene(revision, dark)) redraw()
+        if (changed || display.needsScene(revision, dark)) redraw()
         else if (gesture?.validFor(model.sessionAt(anchor)) == false) {
             guard.cancel(SystemClock.uptimeMillis())
             abort()
@@ -227,28 +234,33 @@ internal class InkView(context: Context,
         val layout = layoutForBook()
         val sheets = mutableListOf<Sheet>()
         val radius = if (model.continuous) 2 else 0
-        val visiblePages = (anchor-radius..anchor+radius).filter { i ->
-            val page = model.pages.getOrNull(i) ?: return@filter false
+        val visiblePages = (anchor-radius..anchor+radius).mapNotNull { i ->
+            val page = model.pages.getOrNull(i) ?: return@mapNotNull null
             val local = layout.relative(anchor,i,tr)
-            local.offset.y < height && local.offset.y + page.height * local.scale > 0
-        }
+            if (local.offset.y < height && local.offset.y + page.height * local.scale > 0)
+                i to local else null
+        }.sortedBy { abs(it.first - anchor) }
         val tiles = model.pdf?.tiles
-        val count = visiblePages.count { model.pages[it].sourcePdfPageIndex != null }
-        for (i in visiblePages) {
+        val keys = if (surfaceReady && tiles != null) {
+            tiles.setQuality(pdfQuality)
+            val regions = visiblePages.mapNotNull { (i, local) ->
+                val page = model.pages[i]
+                page.sourcePdfPageIndex?.let { PdfViewport(it, page.width, page.height, local) }
+            }
+            tiles.plan(regions, width, height)
+        } else emptyList()
+        for ((i, local) in visiblePages) {
             val page = model.pages.getOrNull(i) ?: continue
-            val local = layout.relative(anchor,i,tr)
             val pane = model.sessionAt(i)
             pane?.viewport = local
             pane?.viewportSize = layout.window
             val pdf = tiles?.takeIf { page.sourcePdfPageIndex != null }
-            val visible = Bounds.of(listOf(local.world(Vec2(0f,0f)),local.world(Vec2(width.toFloat(),height.toFloat()))))
-            val keys = pdf?.keys(requireNotNull(page.sourcePdfPageIndex),page.width,page.height,visible,
-                local.scale,count).orEmpty()
             sheets.add(Sheet(pane,local,page.width,page.height,PageTemplate.valueOf(page.template),
-                if (hideSelection && i == anchor) null else pane?.selectionBounds(),model.isDamaged(i),pdf,keys))
+                if (hideSelection && i == anchor) null else pane?.selectionBounds(),model.isDamaged(i),
+                pdf, keys.filter { it.page == page.sourcePdfPageIndex }))
         }
         display.update(Frame(sheets,model.dark,model.revision), commit)
-        requestTiles(tiles,sheets)
+        if (surfaceReady && tiles != null) requests?.submit(tiles, keys) else requests?.clear()
     }
 
     private fun clearInput() {

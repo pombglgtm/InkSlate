@@ -3,6 +3,8 @@ package com.inkslate.notes
 import android.content.SharedPreferences
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -15,19 +17,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
+import com.inkslate.pdf.PdfQuality
 import java.io.Closeable
 
 /** Per-window Compose state, shared on disk. Palm rejection is not a visual preference. */
 internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
-    private companion object { const val HOVER = "showStylusHover" }
+    private companion object {
+        const val HOVER = "showStylusHover"
+        const val QUALITY = "pdfQuality"
+    }
 
     private fun readHover() = prefs.all[HOVER] as? Boolean ?: false
+    private fun readQuality(): PdfQuality {
+        val name = prefs.all[QUALITY]
+        return PdfQuality.entries.firstOrNull { it.name == name } ?: PdfQuality.HIGH
+    }
 
     var showHover by mutableStateOf(readHover())
+        private set
+    var pdfQuality by mutableStateOf(readQuality())
         private set
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == HOVER || key == null) showHover = readHover()
+        if (key == QUALITY || key == null) pdfQuality = readQuality()
     }
 
     init { prefs.registerOnSharedPreferenceChangeListener(listener) }
@@ -36,6 +49,11 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
     fun changeHover(enabled: Boolean) {
         prefs.edit { putBoolean(HOVER, enabled) }
         showHover = enabled
+    }
+
+    fun changeQuality(value: PdfQuality) {
+        prefs.edit { putString(QUALITY, value.name) }
+        pdfQuality = value
     }
 }
 
@@ -59,6 +77,31 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
                     }
                     Switch(checked = settings.showHover, onCheckedChange = null)
                 }
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                Text("PDF 渲染清晰度", style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary)
+                Column(Modifier.selectableGroup()) {
+                    for (quality in PdfQuality.entries) {
+                        val selected = quality == settings.pdfQuality
+                        val (name, summary) = when (quality) {
+                            PdfQuality.STANDARD -> "标准" to "1.0× · 节省内存"
+                            PdfQuality.HIGH -> "高清" to "1.5× · 默认，适合日常阅读"
+                            PdfQuality.ULTRA -> "超清" to "2.0× · 适合小字和精细图纸"
+                        }
+                        Row(Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton) {
+                            settings.changeQuality(quality)
+                        }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected, onClick = null)
+                            Column(Modifier.padding(start = 12.dp)) {
+                                Text(name, style = MaterialTheme.typography.titleMedium)
+                                Text(summary, style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+                Text("内存不足时会自动降低清晰度。仅影响屏幕显示。", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
         confirmButton = { TextButton(onClick = { open = false }) { Text("完成") } }

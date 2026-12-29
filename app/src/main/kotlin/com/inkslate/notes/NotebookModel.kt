@@ -1,5 +1,6 @@
 package com.inkslate.notes
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.net.Uri
@@ -226,8 +227,10 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             pages = dao.pages(doc.id)
         }
         pdf?.close()
-        pdf = if (doc.type == PDF_DOCUMENT)
-            PdfSession(dao, File(host.filesDir, "documents/${doc.id}/source.pdf"), doc.id) else null
+        pdf = if (doc.type == PDF_DOCUMENT) {
+            val memory = PdfMemory(host.getSystemService(ActivityManager::class.java)?.memoryClass ?: 128)
+            PdfSession(dao, File(host.filesDir, "documents/${doc.id}/source.pdf"), doc.id, memory)
+        } else null
         book = doc
         select(0)
     }

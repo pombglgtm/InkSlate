@@ -9,6 +9,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.room.withTransaction
 import com.inkslate.canvas.*
+import com.inkslate.pdf.PdfPatch
+import com.inkslate.pdf.PdfQuality
+import com.inkslate.pdf.PdfTiles
 import com.inkslate.storage.*
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
@@ -17,6 +20,7 @@ import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDoc
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import org.junit.*
 import org.junit.Assert.*
@@ -65,6 +69,98 @@ class NotebookNavigationTest {
     @After fun close() {
         store.clear()
         app.library.close()
+    }
+
+    private fun reopenOnTablet(): PdfTiles {
+        model.leave()
+        await { !model.busy && model.book == null }
+        shadowOf(app.getSystemService(android.app.ActivityManager::class.java)!!).setMemoryClass(512)
+        model.open(doc)
+        await { !model.busy && model.sessionAt(2) != null }
+        return requireNotNull(model.pdf).tiles
+    }
+
+    // Real worker threads can post the debounce *after* the current Looper turn.
+    private fun InkViewHarness.awaitRender(condition: () -> Boolean) {
+        var ticks = 0
+        var next = System.nanoTime()
+        await {
+            if (ticks < 20 && System.nanoTime() >= next) {
+                advance(50)
+                next = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)
+                ticks++
+            }
+            condition()
+        }
+    }
+
+    @Test
+    @Config(shadows = [SoftwarePdf::class, SoftwarePage::class])
+    fun changingQualityReplacesTheVisibleFrameWithoutLosingPreviewOrMovingInk() {
+        val pdf = reopenOnTablet()
+        val pane = write()
+        InkViewHarness(model).use { h ->
+            val painter = h.current.painter
+            val origin = pane.viewport
+            fun main() = painter.frame.sheets.first { it.pane === pane }
+            val base = main().keys.single { it.preview }
+            await { pdf.peek(base) != null }
+            val preview = requireNotNull(pdf.peek(base))
+            val revisions = model.revision
+            for (level in listOf(PdfQuality.ULTRA, PdfQuality.STANDARD, PdfQuality.HIGH, PdfQuality.ULTRA)) {
+                val old = main().keys.filterIsInstance<PdfPatch>()
+                assertTrue(old.isNotEmpty())
+                h.awaitRender { old.all { pdf.peek(it) != null } }
+                val retained = requireNotNull(pdf.peek(old.first()))
+                val count = h.current.frames.size
+                h.current.present()
+                model.settings.changeQuality(level)
+                h.view.update(model.revision, model.dark)
+                assertEquals(0, pdf.cached("detail"))
+                assertTrue(old.none { pdf.peek(it) != null })
+                assertFalse(retained.isRecycled)
+                assertSame(preview, pdf.peek(base))
+                val next = main().keys.filterIsInstance<PdfPatch>()
+                assertTrue(next.isNotEmpty() && next.all { it.quality == level && it.generation > old.first().generation })
+                h.advance()
+                assertTrue(h.current.frames.size > count)
+                assertSame(painter.frame, h.current.frames.last())
+                assertEquals(origin, pane.viewport)
+                assertEquals(revisions, model.revision)
+                assertEquals(1, pane.scene.elements.size)
+            }
+            h.awaitRender { main().keys.all { pdf.peek(it) != null } }
+        }
+    }
+
+    @Test
+    @Config(shadows = [SoftwarePdf::class, SoftwarePage::class])
+    fun repeatedAllocationFailureStopsAfterPreviewRetryAndTheNextQualityChangeRecovers() {
+        val pdf = reopenOnTablet()
+        val page = pdf.software()
+        val calls = AtomicInteger()
+        InkViewHarness(model).use { h ->
+            fun visible() = h.current.painter.frame.sheets.flatMap { it.keys }
+            h.awaitRender { visible().isNotEmpty() && visible().all { pdf.peek(it) != null } }
+            page.beforeRender = { _, _, _ ->
+                calls.incrementAndGet()
+                throw OutOfMemoryError("synthetic allocation failure")
+            }
+            model.settings.changeQuality(PdfQuality.ULTRA)
+            h.view.update(model.revision, model.dark)
+            h.awaitRender { calls.get() >= 2 && visible().isNotEmpty() && visible().all { it.preview } }
+            assertTrue(visible().all { maxOf(it.width, it.height) <= 512 })
+            h.awaitRender { model.message?.contains("渲染失败") == true }
+            h.advance(600)
+            assertEquals(3, calls.get())
+            assertEquals(0, pdf.cached("detail"))
+            page.beforeRender = null
+            model.settings.changeQuality(PdfQuality.STANDARD)
+            h.view.update(model.revision, model.dark)
+            h.awaitRender { visible().all { pdf.peek(it) != null } }
+            assertTrue(visible().any { it is PdfPatch && it.quality == PdfQuality.STANDARD })
+            assertFalse(h.current.released)
+        }
     }
 
     private fun write(): DocumentPaneSession {

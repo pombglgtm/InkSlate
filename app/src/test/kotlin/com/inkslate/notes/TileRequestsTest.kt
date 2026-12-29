@@ -1,6 +1,12 @@
 package com.inkslate.notes
 
 import com.inkslate.pdf.PdfTileKey
+import com.inkslate.pdf.PdfMemory
+import com.inkslate.pdf.PdfPatch
+import com.inkslate.pdf.PdfQuality
+import com.inkslate.pdf.PdfViewport
+import com.inkslate.canvas.Vec2
+import com.inkslate.canvas.ViewportTransform
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
@@ -9,6 +15,52 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class TileRequestsTest {
     private fun keys(page: Int) = listOf(PdfTileKey(page, 800, 1200, 0, 0, true))
+
+    @Test fun fastPansPaintPreviewsAndOnlyTheFinalPreciseCropIsRendered() = runTest {
+        val memory = PdfMemory(512, 512L shl 20)
+        val precise = mutableListOf<Float>()
+        var previews = 0
+        val requests = TileRequests<String>(StandardTestDispatcher(testScheduler), { _, tiles, ready ->
+            if (tiles.all { it.preview }) previews++
+            else {
+                assertTrue(tiles.all { it is PdfPatch })
+                precise.add((tiles.first() as PdfPatch).view.transform.offset.x)
+            }
+            ready()
+        }, {}, { _, e -> throw e })
+        requests.use {
+            repeat(240) { i ->
+                val view = PdfViewport(2,595f,842f,ViewportTransform(8f,Vec2(-i*.375f,-82.25f)))
+                requests.submit("doc",memory.plan(listOf(view),2800,1800,PdfQuality.HIGH))
+                advanceTimeBy(8)
+            }
+            assertTrue(previews > 0)
+            assertTrue(precise.isEmpty())
+            advanceUntilIdle()
+            assertEquals(listOf(-239*.375f),precise)
+        }
+    }
+
+    @Test fun sameCropCanRetryAfterFailureWithoutTimerOrDetachedWork() = runTest {
+        var calls = 0
+        var failures = 0
+        var paints = 0
+        val requests = TileRequests<String>(StandardTestDispatcher(testScheduler), { _, _, ready ->
+            if (++calls == 1) error("synthetic raster fault")
+            ready()
+        }, { paints++ }, { _, _ -> failures++ })
+        requests.submit("doc",keys(3))
+        advanceTimeBy(60_000)
+        assertEquals(1,calls)
+        assertEquals(1,failures)
+        requests.submit("doc",keys(3))
+        advanceUntilIdle()
+        assertEquals(1,paints)
+        requests.close()
+        requests.submit("doc",keys(8))
+        advanceUntilIdle()
+        assertEquals(2,calls)
+    }
 
     @Test fun pinchBurstDebouncesWorkAndCoalescesTileNotifications() = runTest {
         val loaded = mutableListOf<Int>()

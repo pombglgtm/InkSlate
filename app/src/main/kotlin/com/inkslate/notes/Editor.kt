@@ -85,7 +85,7 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 key(doc.id) {
                     AndroidView(factory={InkView(it).apply { bind(model,lifecycle) }},modifier=Modifier.fillMaxSize(),
-                        update={it.update(rev, dark, model.settings.showHover)})
+                        update={it.update(rev, dark, model.settings.showHover, model.settings.pdfQuality)})
                 }
                 if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
                     color=MaterialTheme.colorScheme.surface.copy(alpha=.82f)) {

@@ -1,6 +1,6 @@
 package com.inkslate.notes
 
-import com.inkslate.pdf.PdfTileKey
+import com.inkslate.pdf.PdfRasterKey
 import java.io.Closeable
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,11 +10,11 @@ import kotlinx.coroutines.flow.collectLatest
  * the debounce, including requests suspended in the PDF page queue. */
 internal class TileRequests<S : Any>(
     dispatcher: CoroutineDispatcher,
-    load: suspend (S, List<PdfTileKey>, () -> Unit) -> Unit,
+    load: suspend (S, List<PdfRasterKey>, () -> Unit) -> Unit,
     invalidate: (S) -> Unit,
     failed: (S, Throwable) -> Unit
 ) : Closeable {
-    private class Batch<S>(val source: S, val keys: List<PdfTileKey>)
+    private class Batch<S>(val source: S, val keys: List<PdfRasterKey>)
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val latest = MutableStateFlow<Batch<S>?>(null)
     private val ready = MutableStateFlow<Batch<S>?>(null)
@@ -29,14 +29,22 @@ internal class TileRequests<S : Any>(
         scope.launch {
             latest.collectLatest { batch ->
                 if (batch == null) return@collectLatest
-                delay(24)
                 fun report(error: Throwable) {
-                    if (latest.value === batch) failed(batch.source, error)
+                    // A later explicit request for exactly the same view may retry the failure.
+                    if (latest.compareAndSet(batch, null)) failed(batch.source, error)
                 }
                 try {
-                    load(batch.source, batch.keys) {
+                    fun notifyReady() {
                         if (latest.value === batch) ready.value = batch
                     }
+                    val (previews, patches) = batch.keys.partition { it.preview }
+                    if (patches.isNotEmpty() && previews.isNotEmpty()) {
+                        load(batch.source, previews, ::notifyReady)
+                    }
+                    // A moving viewport needs the page preview. The exact crop can wait
+                    // until the latest transform has survived several input samples.
+                    delay(36)
+                    load(batch.source, patches.ifEmpty { previews }, ::notifyReady)
                 } catch (e: CancellationException) { throw e }
                   catch (e: Exception) { report(e) }
                   catch (e: OutOfMemoryError) { report(e) }
@@ -44,7 +52,8 @@ internal class TileRequests<S : Any>(
         }
     }
 
-    fun submit(source: S, keys: List<PdfTileKey>) {
+    fun submit(source: S, keys: List<PdfRasterKey>) {
+        if (!scope.isActive) return
         if (keys.isEmpty()) return clear()
         val old = latest.value
         if (old?.source === source && old.keys == keys) return

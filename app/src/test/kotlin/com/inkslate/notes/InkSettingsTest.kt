@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import com.inkslate.canvas.PageTemplate
 import com.inkslate.canvas.PaperSize
+import com.inkslate.pdf.PdfQuality
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
@@ -24,6 +25,69 @@ import org.robolectric.annotation.Config
 class InkSettingsTest {
     private val app get() = RuntimeEnvironment.getApplication() as InkApplication
     private val prefs get() = app.getSharedPreferences("pens", Context.MODE_PRIVATE)
+
+    @Test fun pdfQualityDefaultsToHighPersistsAndTracksAnotherWindowWithoutChangingPalmPreferences() {
+        InkSettings(prefs).use { first ->
+            assertEquals(PdfQuality.HIGH,first.pdfQuality)
+            assertFalse(first.showHover)
+            InkSettings(prefs).use { second ->
+                first.changeQuality(PdfQuality.ULTRA)
+                assertEquals("ULTRA",prefs.getString("pdfQuality",null))
+                assertEquals(PdfQuality.ULTRA,second.pdfQuality)
+                assertFalse(second.showHover)
+                second.changeHover(true)
+                assertEquals(PdfQuality.ULTRA,first.pdfQuality)
+            }
+        }
+        InkSettings(prefs).use { reopened ->
+            assertEquals(PdfQuality.ULTRA,reopened.pdfQuality)
+            reopened.changeQuality(PdfQuality.STANDARD)
+            assertTrue(reopened.showHover)
+            prefs.edit { putInt("pdfQuality",92) }
+            assertEquals(PdfQuality.HIGH,reopened.pdfQuality)
+            prefs.edit { putString("pdfQuality","unknown") }
+            assertEquals(PdfQuality.HIGH,reopened.pdfQuality)
+        }
+    }
+
+    @Test fun shelfAndEditorRadioButtonsShareAllThreeQualityLevels() {
+        val store = ViewModelStore()
+        fun ComposePanel.chosen(label: String) {
+            label("PDF 渲染清晰度")
+            for (item in listOf("标准","高清","超清")) {
+                assertEquals(item == label, label(item)[SemanticsProperties.Selected])
+            }
+        }
+        try {
+            val model = ViewModelProvider(store, ViewModelProvider.AndroidViewModelFactory(app))[NotebookModel::class.java]
+            ComposePanel { Shelf(model) }.use { shelf ->
+                shelf.click("设置")
+                shelf.chosen("高清")
+                shelf.click("超清")
+                shelf.chosen("超清")
+                shelf.click("完成")
+            }
+            model.create("Paper",PaperSize.A4,595f,842f,PageTemplate.BLANK)
+            val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            while (model.busy || model.active == null) {
+                shadowOf(Looper.getMainLooper()).idle()
+                if (System.nanoTime() >= limit) fail("opening the editor")
+            }
+            val life = EditorLifecycle()
+            ComposePanel { Editor(model,requireNotNull(model.book),life) {} }.use { editor ->
+                editor.click("设置")
+                editor.chosen("超清")
+                editor.click("标准")
+                editor.chosen("标准")
+                assertFalse(model.settings.showHover)
+                editor.click("完成")
+            }
+            InkSettings(prefs).use { assertEquals(PdfQuality.STANDARD,it.pdfQuality) }
+        } finally {
+            store.clear()
+            app.library.close()
+        }
+    }
 
     @Test fun defaultIsOffAndChangesPersistAcrossWindowsAndPreferenceReloads() {
         InkSettings(prefs).use { a ->
