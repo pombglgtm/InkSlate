@@ -65,7 +65,7 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
                     if (model.pdf != null) Action(Icons.Default.Crop,"摘录框选",model.rich?.capturing==true,
                         enabled=!model.busy,caption="摘录") {
                         lifecycle.finishInput()
-                        model.rich?.let { it.zoom.reset(); it.capturing = !it.capturing; it.placingText = false }
+                        model.rich?.let { it.zoom.close(); it.capturing = !it.capturing; it.placingText = false }
                         model.refresh()
                     }
                     InsertTools(model,lifecycle::finishInput)

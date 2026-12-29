@@ -31,6 +31,10 @@ internal class RichSession(val assets: ImageAssets,onImages: (Boolean) -> Unit) 
 
     fun resetPage(visiblePage: String? = null) {
         zoom.reset()
+        clearPage(visiblePage)
+    }
+
+    private fun clearPage(visiblePage: String?) {
         capturing = false
         highlight = null
         // Continuous scroll focus is published after the save barrier. A tap on
@@ -44,7 +48,8 @@ internal class RichSession(val assets: ImageAssets,onImages: (Boolean) -> Unit) 
     }
 
     override fun close() {
-        resetPage()
+        zoom.close()
+        clearPage(null)
         laser.clear()
         clipboard = null
         images.close()

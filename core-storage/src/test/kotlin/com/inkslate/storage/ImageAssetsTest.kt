@@ -4,6 +4,8 @@ import android.graphics.*
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -28,6 +30,62 @@ class ImageAssetsTest {
         val sink = ByteArrayOutputStream()
         assertTrue(bitmap.compress(format,100,sink))
         return sink.toByteArray()
+    }
+
+    @Test fun bothPngWritersPublishInPlaceWhenAtomicMoveIsUnsupported() = runBlocking {
+        val bytes = image(40,20,Bitmap.CompressFormat.PNG)
+        val bitmap = checkNotNull(BitmapFactory.decodeByteArray(bytes,0,bytes.size))
+        val saved = mutableSetOf<String>()
+        for (failure in listOf(AtomicMoveNotSupportedException("from","to","unsupported"),
+            UnsupportedOperationException("ATOMIC_MOVE"))) {
+            var attempts = 0
+            val assets = ImageAssets(root,"book") { from,to ->
+                assertEquals(to.parent,from.parent)
+                assertEquals(folder.canonicalFile,to.parent.toFile())
+                attempts++
+                throw failure
+            }
+            for (entry in listOf(assets.store(bitmap),assets.import { bytes.inputStream() })) {
+                assertTrue(saved.add(entry.name))
+                assertEquals(Color.RED,files.read(entry.name).getPixel(0,0))
+            }
+            assertEquals(2,attempts)
+            assertEquals(saved,folder.list()!!.toSet())
+        }
+    }
+
+    @Test fun imageMoveIoFailureIsPropagatedWithoutFallbackOrTemporaryFiles() = runBlocking {
+        val bytes = image(40,20,Bitmap.CompressFormat.PNG)
+        val bitmap = checkNotNull(BitmapFactory.decodeByteArray(bytes,0,bytes.size))
+        val failure = IOException("write failed")
+        val assets = ImageAssets(root,"book") { _,_ -> throw failure }
+        for (result in listOf(runCatching { assets.store(bitmap) },runCatching { assets.import { bytes.inputStream() } })) {
+            val error = result.exceptionOrNull()
+            assertTrue(error is IOException)
+            assertEquals(failure.message,error?.message)
+        }
+        assertTrue(folder.list()!!.isEmpty())
+    }
+
+    @Test fun fallbackRejectsAnAssetCreatedAfterStagingAndCleansOnlyOwnedFiles() = runBlocking {
+        val bytes = image(40,20,Bitmap.CompressFormat.PNG)
+        val bitmap = checkNotNull(BitmapFactory.decodeByteArray(bytes,0,bytes.size))
+        assertTrue(folder.mkdirs())
+        val other = folder.resolve("other.tmp").apply { writeText("unrelated") }
+        val targets = mutableListOf<java.io.File>()
+        val assets = ImageAssets(root,"book") { from,to ->
+            assertTrue(from.toFile().length() > 0)
+            targets.add(to.toFile().apply { writeText("existing image") })
+            throw AtomicMoveNotSupportedException(from.toString(),to.toString(),"unsupported")
+        }
+        val stored = runCatching { assets.store(bitmap) }
+        val imported = runCatching { assets.import { bytes.inputStream() } }
+        assertEquals(2,targets.size)
+        for (target in targets) assertEquals("existing image",target.readText())
+        assertTrue(stored.exceptionOrNull() is FileAlreadyExistsException)
+        assertTrue(imported.exceptionOrNull() is FileAlreadyExistsException)
+        assertEquals("unrelated",other.readText())
+        assertEquals((targets+other).toSet(),folder.listFiles()!!.toSet())
     }
 
     @Test fun largeImagesUseCappedPrivatePngAndDecodeSmallerCopies() = runBlocking {

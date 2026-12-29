@@ -8,7 +8,10 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import kotlin.math.max
@@ -18,7 +21,15 @@ import kotlinx.coroutines.*
 data class StoredImage(val name: String,val width: Int,val height: Int)
 
 /** Document-private immutable originals. Only the normalized crop lives in the page file. */
-class ImageAssets(private val root: File,private val documentId: String) {
+class ImageAssets internal constructor(
+    private val root: File,
+    private val documentId: String,
+    private val atomicMove: (Path,Path) -> Unit
+) {
+    constructor(root: File,documentId: String) : this(root,documentId,{ from,to ->
+        Files.move(from,to,StandardCopyOption.ATOMIC_MOVE)
+    })
+
     init { require(documentId.matches(Regex("[A-Za-z0-9_-]{1,120}"))) }
 
     private fun folder(): File {
@@ -52,6 +63,24 @@ class ImageAssets(private val root: File,private val documentId: String) {
         return decode(image,maxSide)
     }
 
+    private fun publish(stage: Path,target: Path,vararg fallback: StandardCopyOption) {
+        fun checkTarget() {
+            if (!Files.notExists(target,LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(target.toString())
+        }
+        checkTarget()
+        try {
+            atomicMove(stage,target)
+            return
+        } catch (_: AtomicMoveNotSupportedException) {
+            // This file system cannot move the staged PNG atomically.
+        } catch (_: UnsupportedOperationException) {
+            // The provider does not implement ATOMIC_MOVE.
+        }
+        // A different writer may have claimed this name during the failed move.
+        checkTarget()
+        Files.move(stage,target,*fallback)
+    }
+
     suspend fun store(bitmap: Bitmap): StoredImage = withContext(Dispatchers.IO) {
         require(bitmap.width in 1..2048 && bitmap.height in 1..2048)
         val dir = folder()
@@ -66,7 +95,7 @@ class ImageAssets(private val root: File,private val documentId: String) {
                 it.fd.sync()
             }
             ensureActive()
-            Files.move(stage.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE)
+            publish(stage.toPath(),target.toPath(),StandardCopyOption.REPLACE_EXISTING)
             StoredImage(name,bitmap.width,bitmap.height)
         } finally { stage.delete() }
     }
@@ -104,13 +133,7 @@ class ImageAssets(private val root: File,private val documentId: String) {
                     stream.fd.sync()
                 }
                 ensureActive()
-                try {
-                    Files.move(stage.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE)
-                } catch (_: AtomicMoveNotSupportedException) {
-                    Files.move(stage.toPath(),target.toPath())
-                } catch (_: UnsupportedOperationException) {
-                    Files.move(stage.toPath(),target.toPath())
-                }
+                publish(stage.toPath(),target.toPath())
                 StoredImage(name,image.width,image.height)
             } finally { stage.delete() }
         } finally { original.delete() }

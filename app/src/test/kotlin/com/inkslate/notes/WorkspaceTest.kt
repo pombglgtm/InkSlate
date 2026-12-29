@@ -1,5 +1,9 @@
 package com.inkslate.notes
 
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.os.Looper
 import android.view.*
 import android.view.MotionEvent.*
@@ -53,6 +57,152 @@ class WorkspaceTest {
     }
     @Before fun start() { space.resize(.5f) }
     @After fun close() { store.clear(); app.library.close() }
+
+    private fun openPdf(): NotebookModel {
+        val doc = DocumentEntity("reader",null,"Lecture","PDF",600f,800f,"BLANK",PDF_DOCUMENT)
+        val folder = app.filesDir.resolve("documents/reader").apply { mkdirs() }
+        PDDocument().use {
+            it.addPage(PDPage(PDRectangle(600f,800f)))
+            it.save(folder.resolve("source.pdf"))
+        }
+        runBlocking { dao.importPdf(doc,listOf(PageEntity("page",doc.id,0,600f,800f,"BLANK",0))) }
+        home.open(doc)
+        settled()
+        return active
+    }
+
+    private fun captureOverZoom(pen: Boolean) {
+        val reader = openPdf()
+        val state = reader.rich!!
+        ComposePanel { Editor(reader,reader.book!!,reader.life) {} }.use { ui ->
+            val main = ui.inkView()
+            ui.click("局部放大书写")
+            ui.label("关闭放大窗")
+            InkViewHarness(reader,lifecycle=reader.life).use { upper ->
+                InkViewHarness(reader,dock=true,lifecycle=reader.life).use { dock ->
+                    dock.resize(800,270)
+                    val former = state.zoom.target!!
+                    ui.click("摘录框选")
+                    // Force a fresh camera layout just as the editor does when the dock disappears.
+                    upper.resize(800,1100)
+                    val box = state.zoom.target ?: former
+                    val x = box.center.x
+                    val y = if (pen) box.t else box.center.y
+                    assertTrue(state.capturing)
+                    upper.event(1000,ACTION_DOWN,pen,x to y)
+                    assertFalse("Zoom intercepted the PDF drag",state.zoom.moving)
+                    upper.event(1020,ACTION_MOVE,pen,(x+40) to (y+30))
+                    upper.event(1040,ACTION_UP,pen,(x+80) to (y+60))
+                    assertEquals(reader.active!!.pageId,space.capture?.page?.id)
+                    assertFalse(state.capturing)
+                    assertFalse(state.zoom.enabled)
+                    assertNull(state.zoom.target)
+                    assertSame(main,ui.inkView())
+                    assertTrue(reader.active!!.scene.elements.isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test fun fingerInsideFormerZoomBoxCapturesPdf() = captureOverZoom(false)
+    @Test fun penOnFormerZoomGripCapturesPdf() = captureOverZoom(true)
+
+    @Test fun openingZoomCancelsPdfCapture() {
+        val reader = openPdf()
+        ComposePanel { WorkspaceUi(space) }.use { ui ->
+            ui.click("摘录框选")
+            assertTrue(reader.rich!!.capturing)
+            ui.click("局部放大书写")
+            assertFalse(reader.rich!!.capturing)
+            assertTrue(reader.rich!!.zoom.enabled)
+            ui.label("关闭放大窗")
+        }
+    }
+
+    @Test fun splitFocusCommitsDockStrokeAndNeverRestoresZoomOrItsPreview() {
+        val (a,b) = split()
+        space.focus(a)
+        a.toggleZoom()
+        InkViewHarness(a,lifecycle=a.life).use { upper ->
+            InkViewHarness(a,dock=true,lifecycle=a.life).use { dock ->
+                dock.resize(800,270)
+                dock.event(1000,ACTION_DOWN,true,400f to 135f)
+                dock.event(1020,ACTION_MOVE,true,430f to 145f)
+                val mirror = upper.current.previews.last()
+                val owner = dock.current.previews.last()
+                space.focus(b)
+                assertSame(b,active)
+                assertNull(upper.current.painter.front.plan(mirror))
+                assertNull(dock.current.painter.front.plan(owner))
+                space.focus(a)
+                upper.view.update(a.revision,false)
+                assertSame(a,active)
+                assertFalse(a.rich!!.zoom.enabled)
+                assertNull(a.rich!!.zoom.target)
+                dock.event(1050,ACTION_UP,true,460f to 145f)
+                assertEquals(2,(a.active!!.scene.elements.single() as StrokeElement).points.size)
+            }
+        }
+    }
+
+    @Test fun switchingTabsKeepsZoomClosedWhenReturning() {
+        val a = create("one")
+        val b = create("two")
+        b.toggleZoom()
+        home.open(a.book!!)
+        settled()
+        assertSame(a,active)
+        home.open(b.book!!)
+        settled()
+        assertSame(b,active)
+        assertFalse(b.rich!!.zoom.enabled)
+    }
+
+    @Test fun returningFromShelfKeepsZoomClosed() {
+        val b = create("shelf")
+        b.toggleZoom()
+        space.shelf()
+        settled()
+        assertNull(space.current)
+        home.open(b.book!!)
+        settled()
+        assertSame(b,active)
+        assertFalse(b.rich!!.zoom.enabled)
+    }
+
+    @Test fun closingTheTabClosesItsZoomSession() {
+        val reader = create("close")
+        val zoom = reader.rich!!.zoom
+        reader.toggleZoom()
+        space.closeTab(reader.book!!.id)
+        settled()
+        assertNull(space.current)
+        assertFalse(zoom.enabled)
+    }
+
+    @Test fun pageJumpRetainsZoomAndTargetsTheNewPage() {
+        val reader = create("pages")
+        reader.addPage()
+        settled()
+        reader.toggleZoom()
+        val zoom = reader.rich!!.zoom
+        InkViewHarness(reader,lifecycle=reader.life).use { upper ->
+            InkViewHarness(reader,dock=true,lifecycle=reader.life).use { dock ->
+                dock.resize(800,270)
+                assertEquals(reader.pages[1].id,zoom.pageId)
+                reader.jump(0)
+                settled()
+                upper.view.update(reader.revision,false)
+                dock.view.update(reader.revision,false)
+                assertTrue(zoom.enabled)
+                assertEquals(reader.pages[0].id,zoom.pageId)
+                assertNotNull(zoom.target)
+                dock.stroke(1000)
+                assertEquals(1,reader.active!!.scene.elements.size)
+                assertTrue(reader.sessionAt(1)!!.scene.elements.isEmpty())
+            }
+        }
+    }
 
     @Test fun bothViewsReceiveFirstPenAndCrossPanePalmDoesNotAbortStrokeOrStealFocus() {
         val (a,b) = split()
@@ -233,6 +383,41 @@ class WorkspaceTest {
         assertFalse(space.paired)
     }
 
+    private fun InkViewHarness.sideSample(time: Long,action: Int) {
+        val prop = PointerProperties().apply { id=0; toolType=TOOL_TYPE_STYLUS }
+        val pos = PointerCoords().apply { x=time.toFloat(); y=170f; pressure=.5f }
+        val e = MotionEvent.obtain(100,time,action,1,arrayOf(prop),arrayOf(pos),0,
+            BUTTON_STYLUS_PRIMARY,1f,1f,1,0,InputDevice.SOURCE_STYLUS,0)
+        try { view.onTouchEvent(e) } finally { e.recycle() }
+    }
+
+    @Test fun sideKeyPreviousLaserDrawsWithItsOwnPresetWhileFountainPenStaysSelected() {
+        val model = create("laser")
+        val pane = model.active!!
+        val pen = pane.tools
+        val laser = Preset(BrushType.LASER,Color.RED,9f)
+        model.settings.changeSide(SideAction.PREVIOUS)
+        model.setTools(pen.copy(preset=laser))
+        model.setTools(pen)
+        assertEquals(BrushType.FOUNTAIN_PEN,pane.tools.preset.brush)
+        assertEquals(laser,model.previousBrush)
+        InkViewHarness(model,lifecycle=model.life).use { h ->
+            h.sideSample(100,ACTION_DOWN)
+            h.sideSample(130,ACTION_MOVE)
+            val paints = mutableListOf<Paint>()
+            val canvas = object : Canvas() {
+                override fun drawPath(path: Path,paint: Paint) { paints.add(Paint(paint)) }
+            }
+            model.rich!!.laser.draw(canvas,h.current.painter.frame,1f)
+            val core = paints.single { it.alpha == 255 }
+            assertEquals(laser.color,core.color)
+            assertEquals(laser.width,core.strokeWidth,0f)
+            h.sideSample(150,ACTION_UP)
+            assertEquals(pen,pane.tools)
+            assertTrue(pane.scene.elements.isEmpty())
+        }
+    }
+
     @Test fun sideKeyModesPersistAcrossSessionsAndTemporaryBrushDoesNotChangePen() {
         val (a,b) = split()
         assertEquals(SideAction.ERASE,a.settings.side)
@@ -250,15 +435,8 @@ class WorkspaceTest {
             assertEquals(Tool.INK,b.active!!.tools.tool)
         }
         InkViewHarness(a,lifecycle=a.life).use { h ->
-            fun sample(time: Long,action: Int) {
-                val prop = PointerProperties().apply { id=0; toolType=TOOL_TYPE_STYLUS }
-                val pos = PointerCoords().apply { x=time.toFloat(); y=170f; pressure=.5f }
-                val e = MotionEvent.obtain(100,time,action,1,arrayOf(prop),arrayOf(pos),0,
-                    BUTTON_STYLUS_PRIMARY,1f,1f,1,0,InputDevice.SOURCE_STYLUS,0)
-                try { h.view.onTouchEvent(e) } finally { e.recycle() }
-            }
-            sample(100,ACTION_DOWN)
-            sample(150,ACTION_UP)
+            h.sideSample(100,ACTION_DOWN)
+            h.sideSample(150,ACTION_UP)
             assertSame(a,active)
             assertEquals(BrushType.BALLPOINT,(a.active!!.scene.elements.single() as StrokeElement).brushType)
             assertEquals(BrushType.FOUNTAIN_PEN,a.active!!.tools.preset.brush)

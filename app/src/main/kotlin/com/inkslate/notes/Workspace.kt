@@ -57,7 +57,7 @@ internal class Workspace(val home: NotebookModel) {
         if (active == id || model !in visible || locked) return
         current?.let {
             it.life.finishInput()
-            it.rich?.zoom?.reset()
+            it.rich?.zoom?.close()
             it.rich?.capturing = false
             it.refresh()
         }
@@ -76,7 +76,7 @@ internal class Workspace(val home: NotebookModel) {
             model.dark = home.dark
             model.immersive = full && model in views
             if (id != active) {
-                model.rich?.zoom?.reset()
+                model.rich?.zoom?.close()
                 model.rich?.capturing = false
             }
             model.renderers(if (model in views) views.size else 0)

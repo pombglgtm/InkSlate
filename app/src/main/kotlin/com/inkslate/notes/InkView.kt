@@ -674,7 +674,7 @@ internal class InkView(context: Context,
         }
         drawSheet = sheet
         gesture = input
-        if (input.laser) laser.begin(pane.pageId,pane.tools.preset) else display.begin()
+        if (input.laser) laser.begin(pane.pageId,temporary.preset) else display.begin()
         if (!input.laser && tool == Tool.INK && e.pointerCount == 1 && e.actionMasked == ACTION_DOWN) {
             // Prediction is optional when a display is changing or not yet associated.
             predictor = try { MotionEventPredictor.newInstance(surface) }

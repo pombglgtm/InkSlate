@@ -30,10 +30,15 @@ internal class ZoomSession {
     val moving get() = grab != null
 
     fun toggle() {
-        enabled = !enabled
+        if (enabled) close() else enabled = true
+    }
+
+    fun close() {
+        enabled = false
         reset()
     }
 
+    /** A page turn keeps the dock open but drops the old page's target. */
     fun reset() {
         box = null
         pageId = null
@@ -145,6 +150,7 @@ internal class ZoomSession {
 
 internal fun NotebookModel.toggleZoom() {
     if (busy) return
+    rich?.capturing = false
     rich?.zoom?.toggle()
     refresh()
 }
