@@ -4,6 +4,13 @@ import com.inkslate.canvas.Vec2
 import com.inkslate.canvas.ViewportTransform
 import kotlin.math.*
 
+/** Skip the page edge on both axes, including paper sizes divisible by the grid spacing. */
+internal fun templateTicks(visibleStart: Float,visibleEnd: Float,extent: Float): IntRange {
+    val first = (visibleStart/32).toInt().coerceAtLeast(1)
+    val last = min((visibleEnd/32).toInt(),ceil(extent/32).toInt()-1)
+    return first..last
+}
+
 /** Shared geometry for displayed pages, pointer hit testing and reflow. M1 sheets have one size per book. */
 internal class PageLayout(
     val window: Vec2,

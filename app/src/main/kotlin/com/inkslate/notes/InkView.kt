@@ -3,35 +3,58 @@ package com.inkslate.notes
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.os.SystemClock
 import android.view.*
 import android.view.MotionEvent.*
 import android.widget.FrameLayout
 import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer
 import androidx.input.motionprediction.MotionEventPredictor
 import com.inkslate.canvas.*
-import java.util.UUID
 import kotlin.math.*
 
 /** UI thread owns the gesture. The graphics callback receives immutable segment copies. */
 class InkView(context: Context) : FrameLayout(context) {
     private lateinit var model: NotebookModel
-    internal fun bind(notebook: NotebookModel) { model = notebook }
+    private lateinit var lifecycle: EditorLifecycle
+    private val finishInput = { finishForStop() }
+
+    internal fun bind(notebook: NotebookModel,owner: EditorLifecycle) {
+        model = notebook
+        lifecycle = owner
+    }
+
     private val surface = SurfaceView(context)
-    private val painter = InkRenderer()
+    private var painter = InkRenderer()
     private var renderer: CanvasFrontBufferedRenderer<Segment>? = null
     private var predictor: MotionEventPredictor? = null
     private val density = resources.displayMetrics.density
+    private val guard = PalmGuard(density)
     private val gap = 12f*density
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var tr = ViewportTransform()
     private var anchor = 0
     private var reset = -1
-    private var lastRevision = -1
-    private var lastDark = false
+    private val frames = FrameInvalidation()
     private var framePending = false
+    private var surfaceReady = false
     private val submitFrame = Runnable {
         framePending = false
-        if (drawSheet == null) renderer?.renderMultiBufferedLayer(emptyList())
+        if (gesture == null) submitScene() else frames.invalidate()
+    }
+    private val surfaceEvents = object : SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: SurfaceHolder) { frames.invalidate() }
+        override fun surfaceChanged(holder: SurfaceHolder,format: Int,width: Int,height: Int) {
+            surfaceReady = width > 0 && height > 0
+            // AndroidX already owns the buffer recreation. Publish a new scene for that surface.
+            finishForStop()
+            redraw()
+        }
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            surfaceReady = false
+            finishForStop()
+            renderer?.cancel()
+            frames.invalidate()
+        }
     }
     private var hover: Vec2? = null
     private var ring = false
@@ -46,12 +69,7 @@ class InkView(context: Context) : FrameLayout(context) {
         }
     }
     private var drawSheet: Sheet? = null
-    private val real = mutableListOf<StrokePoint>()
-    private var tool = Tool.INK
-    private var box = PenBox()
-    private var dragSelection = false
-    private var penId = -1
-    private var blocked = false
+    private var gesture: InkGesture? = null
     private val taps = TapSequence(slop)
     private var gestureId = 0L
     private var lastCenter: Vec2? = null
@@ -66,34 +84,61 @@ class InkView(context: Context) : FrameLayout(context) {
     }
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        // AndroidX registers SurfaceHolder.Callback2 and rebuilds hardware buffers on surfaceChanged.
+        lifecycle.attach(finishInput)
+        // A released renderer can finish on its old thread. Do not reuse its Paint or path cache.
+        painter = InkRenderer()
         renderer = CanvasFrontBufferedRenderer(surface,painter)
-        if (::model.isInitialized && width > 0) redraw()
+        surfaceReady = surface.holder.surface.isValid
+        surface.holder.addCallback(surfaceEvents)
+        if (width > 0 && model.pages.isNotEmpty()) {
+            if (reset != model.reset) fit()
+            redraw()
+        }
     }
+
     override fun onDetachedFromWindow() {
-        abort()
+        finishForStop()
+        lifecycle.detach(finishInput)
+        surfaceReady = false
+        surface.holder.removeCallback(surfaceEvents)
         removeCallbacks(submitFrame)
         framePending = false
         renderer?.release(true)
         renderer = null
+        frames.invalidate()
         super.onDetachedFromWindow()
     }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!::model.isInitialized) return
+        if (!hasWindowFocus) finishForStop() else if (frames.pendingRedraw) redraw()
+    }
+
     override fun onSizeChanged(w: Int,h: Int,oldw: Int,oldh: Int) {
         super.onSizeChanged(w,h,oldw,oldh)
         if (!::model.isInitialized || w == 0 || h == 0 || model.pages.isEmpty()) return
-        abort()
+        finishForStop()
         if (oldw > 0 && oldh > 0 && reset == model.reset && anchor in model.pages.indices) {
             tr = layoutForBook().reflow(anchor,Vec2(oldw.toFloat(),oldh.toFloat()),tr)
         } else fit()
         redraw()
     }
+
     fun update(revision: Int,dark: Boolean) {
-        if (width == 0 || model.pages.isEmpty()) return
-        if (reset != model.reset) { abort(); fit() }
-        else if (revision == lastRevision && lastDark == dark) return
-        lastRevision = revision
-        lastDark = dark
-        if (drawSheet == null) redraw()
+        if (width == 0 || height == 0 || model.pages.isEmpty()) return
+        if (reset != model.reset) {
+            guard.cancel(SystemClock.uptimeMillis())
+            abort(restore=false)
+            fit()
+            redraw()
+            return
+        }
+        if (frames.request(revision,dark,gesture != null)) redraw()
+        else if (gesture?.validFor(model.active) == false) {
+            guard.cancel(SystemClock.uptimeMillis())
+            abort()
+        }
     }
 
     private fun layoutForBook(): PageLayout {
@@ -112,7 +157,7 @@ class InkView(context: Context) : FrameLayout(context) {
             else layout.fit(anchor)
     }
 
-    private fun redraw(commit: Boolean = false) {
+    private fun redraw(commit: Boolean = false,hideSelection: Boolean = false) {
         if (width <= 0 || anchor !in model.pages.indices) return
         val layout = layoutForBook()
         val sheets = mutableListOf<Sheet>()
@@ -125,33 +170,80 @@ class InkView(context: Context) : FrameLayout(context) {
             pane?.viewportSize = layout.window
             if (local.offset.y > height || local.offset.y+page.height*local.scale < 0) continue
             sheets.add(Sheet(pane,local,page.width,page.height,PageTemplate.valueOf(page.template),
-                pane?.selectionBounds(),model.isDamaged(i)))
+                if (hideSelection && i == anchor) null else pane?.selectionBounds(),model.isDamaged(i)))
         }
-        painter.frame = Frame(sheets,model.dark)
+        painter.frame = Frame(sheets,model.dark,model.revision)
+        frames.invalidate()
         if (commit) {
             removeCallbacks(submitFrame)
             framePending = false
-            renderer?.commit()
+            submitScene(commit=true)
         } else if (!framePending && isAttachedToWindow) {
-            // Coalesce rapid pan, zoom and async page updates at the display frame rate.
-            // Actual pen segments bypass this queue.
             framePending = true
             postOnAnimation(submitFrame)
         }
     }
-    private fun abort() {
-        if (drawSheet != null) renderer?.cancel()
+
+    private fun submitScene(commit: Boolean = false) {
+        val target = renderer ?: return
+        if (!surfaceReady || !surface.holder.surface.isValid) return
+        val snapshot = painter.frame
+        // Do not add a pen commit for every pan frame. A direct scene request has no active ink.
+        if (commit) target.commit() else target.renderMultiBufferedLayer(emptyList())
+        frames.submitted(snapshot.revision,snapshot.dark)
+    }
+
+    private fun clearInput() {
+        painter.front.end()
+        gesture = null
         drawSheet = null
-        real.clear()
         predictor = null
     }
+
+    private fun abort(restore: Boolean = true) {
+        gesture?.let {
+            it.cancel()
+            clearInput()
+            renderer?.cancel()
+        }
+        // Async page loads or dark-mode changes may have arrived during a stroke.
+        if (restore && ::model.isInitialized && reset == model.reset &&
+            frames.request(model.revision,model.dark,false)) redraw()
+    }
+
+    private fun finish(inkOnly: Boolean) {
+        val current = gesture ?: return
+        if (model.busy || reset != model.reset || !current.validFor(model.active) || !current.finish(inkOnly)) {
+            abort()
+            return
+        }
+        // DocumentPaneSession invokes dirty synchronously, before the stop barrier can run.
+        clearInput()
+        model.refresh()
+        redraw(commit=true)
+    }
+
+    private fun finishForStop() {
+        guard.cancel(SystemClock.uptimeMillis(),windowLost=true)
+        lastCenter = null
+        hover = null
+        cursor.invalidate()
+        finish(inkOnly=true)
+    }
+
     private fun isPen(e: MotionEvent,i: Int) = e.getToolType(i) == TOOL_TYPE_STYLUS || e.getToolType(i) == TOOL_TYPE_ERASER
     private fun erasing(e: MotionEvent,i: Int) = e.getToolType(i) == TOOL_TYPE_ERASER ||
         e.buttonState and BUTTON_STYLUS_PRIMARY != 0 || model.active?.tools?.tool == Tool.ERASER
 
     override fun onHoverEvent(event: MotionEvent): Boolean {
         if (!isPen(event,0)) return super.onHoverEvent(event)
-        hover = if (event.actionMasked == ACTION_HOVER_EXIT) null else Vec2(event.x,event.y)
+        val active = event.actionMasked != ACTION_HOVER_EXIT
+        guard.hover(active,event.eventTime)
+        if (guard.penId == null) {
+            abort()
+            lastCenter = null
+        }
+        hover = if (active) Vec2(event.x,event.y) else null
         ring = erasing(event,0)
         cursor.invalidate()
         return true
@@ -171,7 +263,7 @@ class InkView(context: Context) : FrameLayout(context) {
             if (h < 0) e.eventTime else e.getHistoricalEventTime(h))
     }
     private fun start(e: MotionEvent,i: Int) {
-        if (model.busy) return
+        if (model.busy || !surfaceReady) return
         val screen = Vec2(e.getX(i),e.getY(i))
         val sheet = painter.frame.sheets.firstOrNull {
             it.pane != null && it.transform.world(screen) in Bounds(0f,0f,it.width,it.height)
@@ -184,73 +276,58 @@ class InkView(context: Context) : FrameLayout(context) {
             tr = sheet.transform
             model.focus(target)
         }
-        box = pane.tools
-        tool = if (erasing(e,i)) Tool.ERASER else box.tool
-        dragSelection = tool == Tool.LASSO && sheet.selected?.contains(sheet.transform.world(screen)) == true
-        if (framePending) {
+        val tool = if (erasing(e,i)) Tool.ERASER else pane.tools.tool
+        val input = InkGesture(pane,tool,sheet.transform.world(screen),density,sheet.transform.scale)
+        if (input.dragSelection) {
+            // The moving front rectangle replaces the scene rectangle until UP or cancel.
+            redraw(commit=true,hideSelection=true)
+            frames.invalidate()
+        } else if (framePending) {
             removeCallbacks(submitFrame)
             submitFrame.run()
         }
         drawSheet = sheet
-        gestureId++
+        gesture = input
+        painter.front.begin(++gestureId)
         if (tool == Tool.INK && e.pointerCount == 1 && e.actionMasked == ACTION_DOWN)
             predictor = MotionEventPredictor.newInstance(surface)
         sample(e,i,false)
     }
+
     private fun sample(e: MotionEvent,i: Int,end: Boolean) {
         val sheet = drawSheet ?: return
+        val input = gesture ?: return
+        if (!input.validFor(model.active)) {
+            guard.cancel(e.eventTime)
+            abort()
+            return
+        }
         val scale = sheet.transform.scale
-        val from = (real.size-1).coerceAtLeast(0)
         for (h in 0..e.historySize) {
-            val p = point(e,i,if (h == e.historySize) -1 else h,sheet.transform,real.lastOrNull())
-            // Pressure, tilt and time may change even when a stationary nib does not move.
-            if (real.lastOrNull() != p) real.add(p)
+            val p = point(e,i,if (h == e.historySize) -1 else h,sheet.transform,input.last)
+            input.append(p)
         }
-        val preset = box.preset
-        val preview = when (tool) {
-            Tool.INK -> preset
-            Tool.ERASER -> Preset(BrushType.BALLPOINT,0xff7998ae.toInt(),26*density/scale)
-            Tool.LASSO -> Preset(BrushType.BALLPOINT,0xff3689ef.toInt(),1.5f*density/scale)
+        if (end) {
+            finish(inkOnly=false)
+            return
         }
-        val alpha = when {
-            tool == Tool.ERASER -> .32f
-            preview.brush == BrushType.HIGHLIGHTER -> .38f
-            else -> 1f
-        }
-        val segment = StrokeElement("",preview.brush,preview.color,preview.width.coerceIn(.01f,1024f),
-            alpha,real.subList(from,real.size).toList(),0)
+
+        val real = checkNotNull(input.last)
         val forecast = predictor?.let { pred ->
             if (e.pointerCount != 1) { predictor = null; return@let null }
             try {
                 pred.record(e)
-                if (end) null else pred.predict()?.let { predicted ->
+                pred.predict()?.let { predicted ->
                     try {
-                        val p = point(predicted,0,-1,sheet.transform,real.last())
-                        if (p.timestampMs > real.last().timestampMs && (p.pos-real.last().pos).length()*scale < 80*density)
-                            segment.copy(points=listOf(real.last(),p)) else null
+                        val p = point(predicted,0,-1,sheet.transform,real)
+                        p.takeIf { it.timestampMs > real.timestampMs && (it.pos-real.pos).length()*scale < 80*density }
                     } finally { predicted.recycle() }
                 }
             } catch (_: IllegalArgumentException) { predictor = null; null }
               catch (_: IllegalStateException) { predictor = null; null }
         }
-        if (!end) {
-            renderer?.renderFrontBufferedLayer(Segment(gestureId,sheet,segment,forecast,model.dark))
-            return
-        }
-        val pane = sheet.pane!!
-        if (!model.busy && model.active === pane) when (tool) {
-            Tool.INK -> pane.add(segment.copy(id=UUID.randomUUID().toString(),points=real.toList(),
-                zIndex=(pane.scene.elements.maxOfOrNull { it.zIndex } ?: -1)+1))
-            Tool.ERASER -> pane.erase(real.map { it.pos },13*density/scale,box.eraser)
-            Tool.LASSO -> if (dragSelection) pane.transform(delta=real.last().pos-real.first().pos)
-                else pane.lasso(real.map { it.pos })
-        }
-        real.clear()
-        drawSheet = null
-        predictor = null
-        model.refresh()
-        lastRevision = model.revision
-        redraw(true)
+        renderer?.renderFrontBufferedLayer(Segment(gestureId,sheet.transform,sheet.width,sheet.height,
+            input.preview(forecast),painter.frame.dark))
     }
 
     private fun navigate(e: MotionEvent,indices: List<Int>,apply: Boolean) {
@@ -282,43 +359,54 @@ class InkView(context: Context) : FrameLayout(context) {
         val i = e.actionIndex
         if (action == ACTION_DOWN) {
             abort()
+            if (guard.penId != null) guard.cancel(e.eventTime)
             parent?.requestDisallowInterceptTouchEvent(true)
-            penId = -1
-            blocked = false
             taps.reset(e.eventTime)
             pinched = false
             panX = 0f
             lastCenter = null
-            hover = null
-            cursor.invalidate()
         }
-        if (!::model.isInitialized || action == ACTION_CANCEL || model.busy || reset != model.reset || model.pages.isEmpty()) {
+        if (!::model.isInitialized || action == ACTION_CANCEL || model.busy ||
+            reset != model.reset || model.pages.isEmpty()) {
+            guard.cancel(e.eventTime)
             abort()
-            blocked = true
             return true
         }
+
         val down = action == ACTION_DOWN || action == ACTION_POINTER_DOWN
         val up = action == ACTION_UP || action == ACTION_POINTER_UP
         val cancelled = e.flags and FLAG_CANCELED != 0
-        val indices = (0 until e.pointerCount).toList()
         if (down && !cancelled && isPen(e,i)) {
+            // A new pen may take over a suppressed palm stream or a provisional finger stroke.
             abort()
-            penId = e.getPointerId(i)
-            blocked = true
+            guard.penDown(e.getPointerId(i),e.eventTime)
+            hover = null
+            cursor.invalidate()
             start(e,i)
             return true
         }
-        if (penId >= 0) {
-            val idx = e.findPointerIndex(penId)
-            if (idx < 0 || (cancelled && idx == i)) { abort(); penId = -1 }
-            else if (up && idx == i) { sample(e,idx,true); penId = -1 }
-            else if (action == ACTION_MOVE) sample(e,idx,false)
+        guard.penId?.let { id ->
+            val idx = e.findPointerIndex(id)
+            when (guard.penEvent(e.eventTime,idx,i,up,cancelled)) {
+                PalmGuard.PenAction.CANCEL -> abort()
+                PalmGuard.PenAction.FINISH -> sample(e,idx,true)
+                PalmGuard.PenAction.SAMPLE -> sample(e,idx,false)
+            }
             return true
         }
-        if (blocked) return true
-        if (cancelled || indices.any { e.getTouchMajor(it) > 42*density || e.getSize(it) > .65f }) {
+
+        val indices = 0 until e.pointerCount
+        var major = 0f
+        for (j in indices) {
+            if (e.getTouchMajor(j) > major) major = e.getTouchMajor(j)
+            for (h in 0 until e.historySize) {
+                val size = e.getHistoricalTouchMajor(j,h)
+                if (size > major) major = size
+            }
+        }
+        if (!guard.allowTouch(action == ACTION_DOWN,e.eventTime,major,cancelled)) {
             abort()
-            blocked = true
+            lastCenter = null
             return true
         }
         if (down) {
@@ -331,7 +419,7 @@ class InkView(context: Context) : FrameLayout(context) {
             for (h in 0 until e.historySize) taps.track(id,Vec2(e.getHistoricalX(j,h),e.getHistoricalY(j,h)))
             taps.track(id,Vec2(e.getX(j),e.getY(j)))
         }
-        if (drawSheet != null) {
+        if (gesture != null) {
             if (!down) sample(e,0,up)
         } else if (taps.maximum > 1 || model.active?.tools?.stylusOnly != false) {
             navigate(e,indices.filterNot { up && it == i },action == ACTION_MOVE)

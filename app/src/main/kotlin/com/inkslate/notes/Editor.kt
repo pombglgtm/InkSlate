@@ -24,7 +24,7 @@ import com.inkslate.storage.DocumentEntity
 private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT("左边"),RIGHT("右边") }
 private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff8043a4,0xffffbf25,0xff83db75,0xffed70b0).map(Long::toInt)
 
-@Composable fun Editor(model: NotebookModel,doc: DocumentEntity) {
+@Composable internal fun Editor(model: NotebookModel,doc: DocumentEntity,lifecycle: EditorLifecycle) {
     var dock by rememberSaveable { mutableStateOf(Dock.TOP) }
     var removing by remember { mutableStateOf(false) }
     var showTemplate by remember { mutableStateOf(false) }
@@ -79,16 +79,16 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
         Row(Modifier.fillMaxWidth().weight(1f)) {
             if (dock == Dock.LEFT) toolbox()
             Box(Modifier.weight(1f).fillMaxHeight()) {
-                AndroidView(factory={InkView(it).apply { bind(model) }},modifier=Modifier.fillMaxSize(),
+                AndroidView(factory={InkView(it).apply { bind(model,lifecycle) }},modifier=Modifier.fillMaxSize(),
                     update={it.update(rev,dark)})
                 if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
                     color=MaterialTheme.colorScheme.surface.copy(alpha=.82f)) {
                     Action(Icons.Default.FullscreenExit,"退出沉浸") { model.immersive=false }
                 }
-                if (!full && pane?.selected?.isNotEmpty() == true) {
+                if (!full && pane?.tools?.tool == Tool.LASSO && pane.selected.isNotEmpty()) {
                     ElevatedCard(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
                         Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
-                            Action(Icons.Default.Close,"取消选择") { model.edit { lasso(emptyList()) } }
+                            Action(Icons.Default.Close,"取消选择") { model.edit { clearSelection() } }
                             Text("拖动移位")
                             Action(Icons.Default.ZoomOut,"缩小") { model.edit { transform(scale=.9f) } }
                             Action(Icons.Default.ZoomIn,"放大") { model.edit { transform(scale=1.1f) } }
@@ -149,9 +149,13 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
             }
             DropdownMenu(paletteOpen,{paletteOpen=false}) {
                 Swatches { use(preset.copy(color=it)) }
-                Text("粗细  ${preset.width.toInt()}",Modifier.padding(horizontal=14.dp))
-                val slider = rememberSliderState(value=preset.width,trackRange=1f..48f)
-                Slider(slider,{ slider.value=it; use(preset.copy(width=it)) },
+                Text("粗细  ${widthLabel(preset.width)}",Modifier.padding(horizontal=14.dp))
+                val slider = rememberSliderState(value=preset.width,steps=93,trackRange=1f..48f)
+                Slider(slider,{
+                    val width = quantizeWidth(it)
+                    slider.value = width
+                    if (width != preset.width) use(preset.copy(width=width))
+                },
                     modifier=Modifier.width(200.dp).padding(horizontal=10.dp))
             }
         }
@@ -164,7 +168,14 @@ private val palette = listOf(0xff18243a,0xff225dd4,0xff14786c,0xffc63d48,0xff804
                     favorites=false
                 })
                 state.favorites.forEach { p ->
-                    DropdownMenuItem({Text("${listOf("钢笔","圆珠笔","荧光笔")[p.brush.ordinal]} · ${p.width.toInt()}")},
+                    val name = when (p.brush) {
+                        BrushType.FOUNTAIN_PEN -> "钢笔"
+                        BrushType.BALLPOINT -> "圆珠笔"
+                        BrushType.HIGHLIGHTER -> "荧光笔"
+                        BrushType.DASHED -> "虚线笔"
+                        BrushType.LASER -> "激光笔"
+                    }
+                    DropdownMenuItem({Text("$name · ${widthLabel(p.width)}")},
                         {use(p);favorites=false},leadingIcon={Box(Modifier.size(18.dp).background(Color(p.color),CircleShape))})
                 }
             }

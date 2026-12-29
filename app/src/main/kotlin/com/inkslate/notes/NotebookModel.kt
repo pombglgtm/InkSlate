@@ -22,7 +22,9 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = host.getSharedPreferences("pens",Context.MODE_PRIVATE)
     private val writer = PageWriter(io,host.store::save) { e ->
-        viewModelScope.launch { message = "保存失败，退出前请重试 · ${e.message}" }
+        viewModelScope.launch {
+            message = if (e is DamagedPageException) e.message else "保存失败，退出前请重试 · ${e.message}"
+        }
     }
 
     val folders = dao.folders()
@@ -51,14 +53,25 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private var tools = PenBox(favorites = prefs.getStringSet("favorites",emptySet()).orEmpty().sorted().mapNotNull {
         runCatching {
             val parts = it.split('|')
-            Preset(BrushType.valueOf(parts[0]),parts[1].toInt(),parts[2].toFloat())
+            Preset(BrushType.valueOf(parts[0]),parts[1].toInt(),parts[2].toFloat()).quantized()
         }.getOrNull()
-    })
+    }.distinct())
     val active get() = sessionAt(index)
     fun sessionAt(i: Int) = pages.getOrNull(i)?.let { sessions[it.id] }
     fun isDamaged(i: Int) = pages.getOrNull(i)?.id in damaged
     fun refresh() { revision++ }
-    fun flush() { writer.flush() }
+    fun flushBlocking(timeoutMs: Long = 1500L): FlushResult {
+        val result = writer.flushBlocking(timeoutMs)
+        when (result) {
+            FlushResult.TIMED_OUT -> message = "保存仍在后台进行，尚未确认写入完成"
+            FlushResult.CANCELLED -> message = "等待保存被中断，尚未确认写入完成"
+            FlushResult.FAILED -> message = "保存失败，请返回笔记重试"
+            FlushResult.DAMAGED_WITH_COPY -> message = "原文件损坏，已另存恢复副本"
+            FlushResult.SAVED -> Unit
+        }
+        return result
+    }
+    private suspend fun canNavigate() = writer.flushForNavigation().await().canNavigate
     override fun onCleared() {
         writer.flush().invokeOnCompletion { io.cancel() }
     }
@@ -79,7 +92,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         if (isFolder) dao.renameFolder(id,title) else dao.renameDocument(id,title)
     }
     fun remove(id: String,isFolder: Boolean) = action {
-        if (!writer.flush().await()) return@action
+        if (!canNavigate()) return@action
         withContext(Dispatchers.IO + NonCancellable) {
             host.store.deleteDocuments {
                 if (isFolder) dao.deleteTree(id) else {
@@ -107,7 +120,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         jump(0)
     }
     fun leave() = action {
-        if (!writer.flush().await()) return@action
+        if (!canNavigate()) return@action
         loader?.cancel()
         sessions.clear()
         damaged.clear()
@@ -117,14 +130,14 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
     fun addPage() = action {
         val doc = book ?: return@action
-        if (!writer.flush().await()) return@action
+        if (!canNavigate()) return@action
         dao.insertPage(page(doc,pages.last().pageIndex+1))
         pages = dao.pages(doc.id)
         jump(pages.lastIndex)
     }
     fun deletePage() = action {
         val old = pages.getOrNull(index) ?: return@action
-        if (pages.size <= 1 || !writer.flush().await()) return@action
+        if (pages.size <= 1 || !canNavigate()) return@action
         loader?.cancel()
         var cleanupError: Exception? = null
         withContext(Dispatchers.IO + NonCancellable) {
@@ -162,7 +175,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         loader?.cancel()
         val window = listOf(i,i-1,i+1,i-2,i+2).mapNotNull { pages.getOrNull(it) }
         loader = viewModelScope.launch {
-            if (!writer.flush().await()) return@launch
+            if (!canNavigate()) return@launch
             val keep = window.map { it.id }.toSet()
             sessions.keys.toList().filterNot(keep::contains).forEach(sessions::remove)
             for (page in window) {
@@ -179,6 +192,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
                     when (result.status) {
                         LoadStatus.DAMAGED -> { damaged.add(page.id); message = "页面损坏，原件和备份已保留" }
                         LoadStatus.RECOVERED -> message = "已从备份恢复页面"
+                        LoadStatus.RESCUED -> message = "原文件损坏，当前显示另存的恢复副本"
                         else -> Unit
                     }
                     if (result.status != LoadStatus.DAMAGED) {
@@ -192,7 +206,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         }
         refresh()
     }
-    fun setTools(next: PenBox) {
+    fun setTools(requested: PenBox) {
+        val next = requested.normalized()
         if (next.favorites != tools.favorites) {
             val encoded = next.favorites.map { "${it.brush}|${it.color}|${it.width}" }.toSet()
             prefs.edit().putStringSet("favorites",encoded).apply()

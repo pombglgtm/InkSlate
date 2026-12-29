@@ -1,9 +1,17 @@
 package com.inkslate.storage
 
 import com.inkslate.canvas.PageScene
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.*
+import kotlinx.coroutines.future.asCompletableFuture
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+enum class FlushResult(val canNavigate: Boolean) {
+    SAVED(true), DAMAGED_WITH_COPY(true), FAILED(false), TIMED_OUT(false), CANCELLED(false)
+}
 
 /** One writer per editor. Pending revisions are replaced by identity, only after durable success. */
 class PageWriter(
@@ -25,30 +33,69 @@ class PageWriter(
         if (checkpoint == null) checkpoint = scope.launch { delay(2000); flush() }
     }
 
-    @Synchronized fun flush(): Deferred<Boolean> {
+    fun flush(): Deferred<Boolean> = submit { it == FlushResult.SAVED }
+
+    fun flushForNavigation(): Deferred<FlushResult> = submit { it }
+
+    /**
+     * The owner supplies an independent IO scope. A bounded get never cancels the IO job,
+     * runs its work on the waiting thread, or requires the UI error callback to run.
+     */
+    fun flushBlocking(timeoutMs: Long = 1500L): FlushResult {
+        val completion = flushForNavigation().asCompletableFuture()
+        return try {
+            completion.get(timeoutMs.coerceAtLeast(0L),TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            FlushResult.TIMED_OUT
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            FlushResult.CANCELLED
+        } catch (_: CancellationException) {
+            FlushResult.CANCELLED
+        } catch (e: ExecutionException) {
+            error(e.cause ?: e)
+            FlushResult.FAILED
+        }
+    }
+
+    @Synchronized private fun <T> submit(map: (FlushResult) -> T): Deferred<T> {
         timer?.cancel()
         checkpoint?.cancel()
         timer = null
         checkpoint = null
-        // The job belongs to the IO scope, outside either cancellable timer.
-        return scope.async { drain() }
+        // Cancelling an observer (e.g. a replaced page loader) cannot cancel the IO job.
+        val completion = CompletableDeferred<T>()
+        val io = scope.async { completion.complete(map(drain())) }
+        io.invokeOnCompletion { cause ->
+            if (cause != null) completion.completeExceptionally(cause)
+        }
+        return completion
     }
 
-    private suspend fun drain(): Boolean = serial.withLock {
-        var ok = true
+    private suspend fun drain(): FlushResult = serial.withLock {
+        var result = FlushResult.SAVED
+        var issue: Exception? = null
         val batch = synchronized(this) { pending.toMap() }
         for ((key,rev) in batch) {
             try {
                 save(rev.doc,rev.page)
-                synchronized(this) { if (pending[key] === rev) pending.remove(key) }
+            } catch (e: DamagedPageException) {
+                // A separately verified copy is durable. A different failed page still blocks exit.
+                if (result == FlushResult.SAVED) {
+                    result = FlushResult.DAMAGED_WITH_COPY
+                    issue = e
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 // Retain this revision for retry and let other documents make progress.
-                ok = false
-                error(e)
+                result = FlushResult.FAILED
+                issue = e
+                continue
             }
+            synchronized(this) { if (pending[key] === rev) pending.remove(key) }
         }
-        ok
+        issue?.let(error)
+        result
     }
 }

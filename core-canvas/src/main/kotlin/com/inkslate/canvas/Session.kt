@@ -55,6 +55,10 @@ class DocumentPaneSession(
     var viewport = ViewportTransform()
     var viewportSize: Vec2? = null
     var tools = PenBox()
+        @Synchronized set(value) {
+            field = value
+            if (value.tool != Tool.LASSO) selected = emptySet()
+        }
     var selected: Set<String> = emptySet()
         private set
 
@@ -113,7 +117,16 @@ class DocumentPaneSession(
     @Synchronized fun selectionBounds() = selected.takeIf { it.isNotEmpty() }?.let { ids ->
         Bounds.of(ids.flatMap { byId.getValue(it).bounds.corners })
     }
+    @Synchronized fun clearSelection() { selected = emptySet() }
     @Synchronized fun deleteSelection() = replace(selected) { emptyList() }
+
+    private fun SceneElement.atLayer(layer: Int): SceneElement = when (this) {
+        is StrokeElement -> copy(zIndex=layer)
+        is ShapeElement -> copy(zIndex=layer)
+        is TextElement -> copy(zIndex=layer)
+        is ImageElement -> copy(zIndex=layer)
+        is ExcerptCardElement -> copy(zIndex=layer)
+    }
     @Synchronized fun transform(
         delta: Vec2 = Vec2(0f,0f), scale: Float = 1f, radians: Float = 0f,
         color: Int? = null, duplicate: Boolean = false
@@ -140,10 +153,19 @@ class DocumentPaneSession(
             }
         }
         if (duplicate) {
-            val copies = scene.elements.filter { it.id in selected }.mapIndexed { i,e ->
-                IndexedValue(scene.elements.size+i,changed(e))
+            // Stable sorting preserves the original list order when split pieces share a layer.
+            val sources = scene.elements.filter { it.id in selected }.sortedBy { it.zIndex }
+            val maxZ = scene.elements.maxOf { it.zIndex }
+            val compact = maxZ >= Int.MAX_VALUE - sources.size
+            val originals = if (compact) scene.elements.withIndex().toList() else emptyList()
+            val rebased = originals.sortedBy { it.value.zIndex }.mapIndexed { layer,item ->
+                IndexedValue(item.index,item.value.atLayer(layer))
+            }.sortedBy { it.index }
+            val top = if (compact) scene.elements.lastIndex else maxZ
+            val copies = sources.mapIndexed { i,e ->
+                IndexedValue(scene.elements.size+i,changed(e).atLayer(top+1+i))
             }
-            record(Edit(emptyList(),copies))
+            record(Edit(originals,rebased+copies))
             selected = copies.mapTo(mutableSetOf()) { it.value.id }
         } else replace(selected) { listOf(changed(it)) }
     }

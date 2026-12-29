@@ -34,6 +34,7 @@ import com.inkslate.canvas.PaperSize
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<NotebookModel>()
+    private val editorLifecycle = EditorLifecycle()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -52,7 +53,7 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     Box(if (full) Modifier.fillMaxSize() else Modifier.fillMaxSize().safeDrawingPadding()) {
                         val doc = model.book
-                        if (doc == null) Shelf(model) else Editor(model,doc)
+                        if (doc == null) Shelf(model) else Editor(model,doc,editorLifecycle)
                         if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         model.message?.let { message ->
                             Snackbar(Modifier.align(Alignment.BottomCenter).padding(16.dp),action = {
@@ -64,7 +65,13 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-    override fun onStop() { model.flush(); super.onStop() }
+    override fun onStop() {
+        try {
+            editorLifecycle.stop { model.flushBlocking() }
+        } finally {
+            super.onStop()
+        }
+    }
 }
 
 internal val templateLabels = listOf("空白","横线","点阵","方格","康奈尔")

@@ -7,7 +7,11 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.*
 
-enum class LoadStatus { MISSING, OK, RECOVERED, DAMAGED }
+enum class LoadStatus { MISSING, OK, RECOVERED, DAMAGED, RESCUED }
+
+/** Thrown only after the new revision has been synced and verified outside the damaged pair. */
+class DamagedPageException internal constructor(val pageId: String) :
+    IOException("原件及备份损坏，已保留原件并另存本页恢复副本")
 data class PageRead(val scene: PageScene?, val status: LoadStatus)
 
 class AtomicPageFileStore internal constructor(
@@ -35,12 +39,22 @@ class AtomicPageFileStore internal constructor(
         } catch (_: IOException) { null }
     }
 
-    @Synchronized fun read(document: String,page: String): PageRead {
-        val main = file(document,page)
+    private fun readPair(main: File,page: String): PageRead {
         val bak = File("$main.bak")
         valid(main,page)?.let { return PageRead(it,LoadStatus.OK) }
         valid(bak,page)?.let { return PageRead(it,LoadStatus.RECOVERED) }
         return PageRead(null,if (main.exists() || bak.exists()) LoadStatus.DAMAGED else LoadStatus.MISSING)
+    }
+
+    private fun rescue(main: File) = File("$main.recovery.bin")
+
+    @Synchronized fun read(document: String,page: String): PageRead {
+        val main = file(document,page)
+        val normal = readPair(main,page)
+        if (normal.scene != null) return normal
+        val recovery = readPair(rescue(main),page)
+        if (recovery.scene != null) return PageRead(recovery.scene,LoadStatus.RESCUED)
+        return if (recovery.status == LoadStatus.DAMAGED) recovery else normal
     }
 
     private fun replace(tmp: File,to: File) {
@@ -69,14 +83,24 @@ class AtomicPageFileStore internal constructor(
 
     @Synchronized fun write(document: String,scene: PageScene) {
         val main = file(document,scene.pageId)
+        Files.createDirectories(main.parentFile!!.toPath())
+        Files.createDirectories(File(doc(document),"assets").toPath())
+        val state = readPair(main,scene.pageId).status
+        val bytes = PageCodec.encode(scene)
+        if (state == LoadStatus.DAMAGED) {
+            // Never promote corrupt originals to backup or silently discard the in-memory edit.
+            val alternate = rescue(main)
+            writePair(alternate,readPair(alternate,scene.pageId).status,bytes)
+            if (valid(alternate,scene.pageId) != scene) throw IOException("恢复副本校验失败")
+            throw DamagedPageException(scene.pageId)
+        }
+        writePair(main,state,bytes)
+    }
+
+    private fun writePair(main: File,state: LoadStatus,bytes: ByteArray) {
         val tmp = File("$main.tmp")
         val bak = File("$main.bak")
         val stage = File("$main.bak.tmp")
-        Files.createDirectories(main.parentFile!!.toPath())
-        Files.createDirectories(File(doc(document),"assets").toPath())
-        val state = read(document,scene.pageId).status
-        check(state != LoadStatus.DAMAGED) { "页面及备份均损坏，保留原文件" }
-        val bytes = PageCodec.encode(scene)
         synced(tmp) { it.write(bytes) }
         if (state == LoadStatus.OK) {
             synced(stage) { out -> main.inputStream().use { it.copyTo(out) } }
@@ -87,7 +111,9 @@ class AtomicPageFileStore internal constructor(
 
     @Synchronized fun deletePage(document: String,page: String) {
         val main = file(document,page)
-        listOf("",".bak",".tmp",".bak.tmp").forEach { Files.deleteIfExists(File("$main$it").toPath()) }
+        for (generation in listOf(main,rescue(main))) {
+            listOf("",".bak",".tmp",".bak.tmp").forEach { Files.deleteIfExists(File("$generation$it").toPath()) }
+        }
     }
     @Synchronized fun deleteDocument(document: String) {
         val folder = doc(document)
