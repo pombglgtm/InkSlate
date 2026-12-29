@@ -15,6 +15,12 @@ android {
         versionName = "0.4.0-m4"
     }
     buildTypes {
+        debug {
+            isDebuggable = true
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro", "proguard-debug.pro")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
