@@ -115,6 +115,42 @@ class ZoomInkViewTest {
     }
 
     @Test fun pagedZoomCommitsExactlyOnceAndSharesAnEraser() = views(PAGED_NOTEBOOK,::checkWriting)
+    @Test fun zoomObjectHandoffUsesEachViewsTicketAndDirectToolChangesCancelBoth() = views(PAGED_NOTEBOOK) { upper,dock ->
+        val center = zoom.box!!.center
+        val item = TextElement("txt",Bounds(center.x-90,center.y-50,center.x,center.y),Color.BLACK,1,"text")
+        pane.add(item)
+        model.selectElement(pane,item.id)
+        val views = listOf(upper,dock)
+        views.forEach { it.view.update(model.revision,false) }
+        repeat(3) { upper.advance(); views.forEach { it.current.present() } }
+        upper.advance()
+        fun drag(t: Long) {
+            val handle = pane.selectedBox()!!.handles()[2]
+            val p = dock.current.painter.frame.sheets.single().transform.screen(handle)
+            dock.event(t,ACTION_DOWN,true,p.x to p.y)
+            dock.event(t+20,ACTION_MOVE,true,p.x+28 to p.y+22)
+            assertTrue(dock.view.overlay.preview is Preview.Object)
+            assertSame(dock.view.overlay.preview,upper.view.overlay.preview)
+            dock.event(t+40,ACTION_UP,true,p.x+40 to p.y+27)
+            assertTrue(views.all { it.view.overlay.waiting && it.current.previews.isEmpty() })
+        }
+        drag(1000)
+        upper.current.present()
+        upper.advance()
+        assertNull(upper.view.overlay.preview)
+        assertTrue(dock.view.overlay.waiting)
+        val old = dock.current.tickets.last()
+        drag(2000)
+        dock.current.painter.presented(old)
+        upper.advance()
+        assertTrue(views.all { it.view.overlay.waiting })
+        model.setTools(PenBox())
+        views.forEach { it.view.update(model.revision,false) }
+        assertTrue(views.all { it.view.overlay.preview == null })
+        views.forEach { it.current.present() }
+        upper.advance()
+        assertTrue(views.all { it.view.overlay.preview == null })
+    }
     @Test fun boardZoomAlsoAllowsNegativeCoordinates() = views(INFINITE_CANVAS,::checkWriting)
     @Test fun pdfZoomIncludesIndependentHighResolutionPatchesAndSharedInk() = views(PDF_DOCUMENT) { upper,dock ->
         val first = upper.current.painter.frame.sheets.single()

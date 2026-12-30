@@ -1,6 +1,6 @@
 package com.inkslate.notes
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.SurfaceTexture
@@ -39,7 +39,7 @@ class TestInkTransaction {
 /** Real InkView, events and Android lifecycle, with a controllable replacement for the GPU. */
 internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock: Boolean = false,
                               val lifecycle: EditorLifecycle = EditorLifecycle()) : AutoCloseable {
-    private val screen = Robolectric.buildActivity(Activity::class.java).setup()
+    private val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
     private val texture = SurfaceTexture(0)
     private var target = Surface(texture)
     private val surface = object : SurfaceView(screen.get()) {
@@ -82,11 +82,15 @@ internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock:
             frames.add(painter.frame)
             if (fail) throw IllegalStateException("synthetic submit error")
         }
-        override fun cancel() = Unit
-        override fun release() {
+        var cancels = 0
+        override fun cancel() { check(!released); cancels++ }
+        var deferredRelease = false
+        var completion: (() -> Unit)? = null
+        override fun release(done: () -> Unit) {
             check(!released)
             inkAtRelease = painter.frame.sheets.firstOrNull()?.pane?.scene?.elements?.size
             released = true
+            if (deferredRelease) completion = done else done()
         }
         fun present() = painter.presented(tickets.last())
 
@@ -105,20 +109,26 @@ internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock:
 
     fun advance(ms: Long = 40L) = shadowOf(Looper.getMainLooper()).idleFor(ms, TimeUnit.MILLISECONDS)
 
-    fun resize(width: Int, height: Int) {
+    fun background() { screen.pause().stop() }
+    fun foreground() { screen.restart().start().resume().visible() }
+    fun destroySurface() {
+        shadowOf(surface).fakeSurfaceHolder.callbacks.toList().forEach { it.surfaceDestroyed(surface.holder) }
+    }
+
+    fun resize(width: Int, height: Int, waitMs: Long = 140L) {
         fun exact(value: Int) = View.MeasureSpec.makeMeasureSpec(value, View.MeasureSpec.EXACTLY)
         view.measure(exact(width), exact(height))
         view.layout(0, 0, width, height)
-        surfaceChanged(width, height)
+        surfaceChanged(width, height, waitMs=waitMs)
     }
 
-    fun surfaceChanged(width: Int, height: Int, valid: Boolean = true) {
+    fun surfaceChanged(width: Int, height: Int, valid: Boolean = true, waitMs: Long = 140L) {
         if (!valid) target.release() else if (!target.isValid) target = Surface(texture)
         if (width > 0 && height > 0) surface.layout(0, 0, width, height)
         shadowOf(surface).fakeSurfaceHolder.callbacks.toList().forEach {
             it.surfaceChanged(surface.holder, 1, width, height)
         }
-        advance()
+        advance(waitMs)
     }
 
     fun recreateSurface() {
@@ -159,7 +169,8 @@ internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock:
     }
 }
 
-internal fun InkView.sendPointer(time: Long, action: Int, pen: Boolean, vararg xy: Pair<Float, Float>) {
+internal fun InkView.sendPointer(time: Long, action: Int, pen: Boolean, vararg xy: Pair<Float, Float>,
+                                 flags: Int = 0,major: Float = 24f) {
     val props = Array(xy.size) { i -> PointerProperties().apply {
         id = i
         toolType = if (pen) TOOL_TYPE_STYLUS else TOOL_TYPE_FINGER
@@ -168,10 +179,10 @@ internal fun InkView.sendPointer(time: Long, action: Int, pen: Boolean, vararg x
         x = xy[i].first
         y = xy[i].second
         pressure = .55f
-        touchMajor = 24f
+        touchMajor = major
     } }
     val event = MotionEvent.obtain(time / 100 * 100, time, action, xy.size, props, coords,
-        0, 0, 1f, 1f, 1, 0, if (pen) InputDevice.SOURCE_STYLUS else InputDevice.SOURCE_TOUCHSCREEN, 0)
+        0, 0, 1f, 1f, 1, 0, if (pen) InputDevice.SOURCE_STYLUS else InputDevice.SOURCE_TOUCHSCREEN, flags)
     try {
         if (action == ACTION_HOVER_ENTER || action == ACTION_HOVER_MOVE || action == ACTION_HOVER_EXIT)
             onHoverEvent(event)

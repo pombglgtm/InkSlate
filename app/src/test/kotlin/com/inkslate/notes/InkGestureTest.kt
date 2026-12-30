@@ -96,12 +96,14 @@ class InkGestureTest {
         val bounds = checkNotNull(pane.selectionBounds())
         val input = InkGesture(pane,Tool.LASSO,a.pos,1f,2f)
         assertTrue(input.dragSelection)
-        val front = FrontGeometry().also { it.begin(1) }
+        val selection = SelectionGeometry().also { it.begin(1) }
         fun draw(point: StrokePoint): FrontPlan {
             input.append(point)
             val preview = input.preview(null)
             assertTrue(preview is Preview.Drag)
-            return checkNotNull(front.plan(Segment(1,ViewportTransform(2f),800f,900f,preview,false)))
+            val packet = Segment(1,ViewportTransform(2f),800f,900f,preview,false)
+            assertNull(FrontGeometry().apply { begin(1) }.plan(packet))
+            return checkNotNull(selection.plan(packet))
         }
         assertEquals(bounds,draw(a).selection)
         val next = draw(b)
@@ -122,18 +124,18 @@ class InkGestureTest {
     @Test fun changingToolsDuringDragClearsTheSceneSelectionAndInvalidatesThePreview() {
         val pane = selected()
         val input = InkGesture(pane,Tool.LASSO,a.pos,1f,1f)
-        val front = FrontGeometry().also { it.begin(3) }
+        val selection = SelectionGeometry().also { it.begin(3) }
         val frames = FrameInvalidation().apply { submitted(4,false) }
         input.append(a)
         input.append(b)
         val packet = Segment(3,ViewportTransform(),800f,900f,input.preview(null),false)
-        assertNotNull(front.plan(packet)?.selection)
+        assertNotNull(selection.plan(packet)?.selection)
         pane.tools = pane.tools.copy(tool=Tool.ERASER)
         assertFalse(frames.request(5,false,true))
         assertFalse(input.validFor(pane))
         input.cancel()
-        front.end()
-        assertNull(front.plan(packet))
+        selection.end()
+        assertNull(selection.plan(packet))
         assertFalse(input.finish())
         assertNull(pane.selectionBounds())
         assertTrue(frames.request(5,false,false))
@@ -146,16 +148,16 @@ class InkGestureTest {
         val pane = selected()
         val box = pane.selectionBounds()
         val input = InkGesture(pane,Tool.LASSO,a.pos,1f,1f)
-        val front = FrontGeometry().apply { begin(5) }
+        val selection = SelectionGeometry().apply { begin(5) }
         input.append(a)
         val initial = Segment(5,ViewportTransform(),800f,900f,input.preview(null),false)
         input.append(b)
         val moved = initial.copy(preview=input.preview(null))
-        assertNotNull(front.plan(moved)?.selection)
-        assertNull(front.plan(initial))
+        assertNotNull(selection.plan(moved)?.selection)
+        assertNull(selection.plan(initial))
         input.cancel()
-        front.end()
-        assertNull(front.plan(moved))
+        selection.end()
+        assertNull(selection.plan(moved))
         assertEquals(box,pane.selectionBounds())
         assertFalse(pane.history.canUndo)
     }

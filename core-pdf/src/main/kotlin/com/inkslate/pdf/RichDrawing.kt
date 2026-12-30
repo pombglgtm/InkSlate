@@ -129,11 +129,15 @@ object RichDrawing {
         text(canvas,label)
     }
 
+    private val bitmapPaint = ThreadLocal.withInitial { Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG) }
+
     fun image(canvas: Canvas,element: ImageElement,bitmap: Bitmap?) {
         val saved = canvas.save()
         try {
-            val clip = polyline(element.outline).apply { close(); fillType = Path.FillType.EVEN_ODD }
-            if (!canvas.clipPath(clip)) return
+            if (element.cropRect != null || element.cropPolygon != null) {
+                val clip = polyline(element.outline).apply { close(); fillType = Path.FillType.EVEN_ODD }
+                if (!canvas.clipPath(clip)) return
+            }
             canvas.rotate(element.rotationDeg,element.frame.center.x,element.frame.center.y)
             val rect = RectF(element.x,element.y,element.frame.r,element.frame.b)
             if (bitmap == null) {
@@ -143,7 +147,7 @@ object RichDrawing {
                 paint.strokeWidth = element.width*.01f
                 canvas.drawLine(rect.left,rect.top,rect.right,rect.bottom,paint)
                 canvas.drawLine(rect.right,rect.top,rect.left,rect.bottom,paint)
-            } else canvas.drawBitmap(bitmap,null,rect,Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            } else canvas.drawBitmap(bitmap,null,rect,bitmapPaint.get())
         } finally { canvas.restoreToCount(saved) }
     }
 }

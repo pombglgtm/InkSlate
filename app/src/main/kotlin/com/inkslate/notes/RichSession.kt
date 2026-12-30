@@ -74,7 +74,11 @@ internal fun DocumentPaneSession.place(point: Vec2,w: Float,h: Float,infinite: B
 
 /** One conflated IO decoder and byte-bounded LRU shared by both views of this document.
  * The graphics thread only performs in-memory lookups. An evicted bitmap can still be on screen. */
-internal class SceneImages(private val files: ImageAssets,private val changed: (failed: Boolean) -> Unit) : Closeable {
+internal class SceneImages(
+    private val decode: (String,Int) -> Bitmap,
+    private val changed: (failed: Boolean) -> Unit
+) : Closeable {
+    constructor(files: ImageAssets,changed: (Boolean) -> Unit) : this(files::read,changed)
     private data class Entry(val edge: Int,val image: Bitmap)
     private val scope = CoroutineScope(SupervisorJob()+Dispatchers.IO)
     private val requests = Channel<Unit>(Channel.CONFLATED)
@@ -84,12 +88,11 @@ internal class SceneImages(private val files: ImageAssets,private val changed: (
     private val maximum = min(32L*1024*1024,Runtime.getRuntime().maxMemory()/12)
     private var bytes = maximum
     @Synchronized fun budget(visible: Int) {
-        bytes = maximum/visible.coerceAtLeast(1)
-        cache.clear()
-        windows.clear()
-        wanted = emptyMap()
-        failed.clear()
-        used = 0
+        val next = if (visible > 0) maximum/visible else 0L
+        if (closed || bytes == next) return
+        bytes = next
+        if (visible == 0) windows.clear()
+        replan()
     }
     private var used = 0L
     private var closed = false
@@ -100,7 +103,7 @@ internal class SceneImages(private val files: ImageAssets,private val changed: (
             for (request in requests) {
                 while (isActive) {
                     val (name,edge) = next() ?: break
-                    val bitmap = try { files.read(name,edge) }
+                    val bitmap = try { decode(name,edge) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { null }
                     catch (_: OutOfMemoryError) { null }
@@ -111,32 +114,42 @@ internal class SceneImages(private val files: ImageAssets,private val changed: (
         }
     }
 
-    @Synchronized private fun next() = wanted.entries.firstOrNull { (name,edge) ->
+    @Synchronized private fun next() = wanted.entries.filter { (name,edge) ->
         name !in failed && cache[name]?.edge != edge
-    }?.toPair()
+    }.minByOrNull { (name,edge) -> edge - (cache[name]?.edge ?: 0) }?.toPair()
 
     @Synchronized private fun publish(name: String,edge: Int,image: Bitmap?): Boolean {
         if (closed || wanted[name] != edge) return false
         if (image == null || image.allocationByteCount > bytes) return failed.add(name)
-        cache.remove(name)?.let { used -= it.image.allocationByteCount }
+        val delta = image.allocationByteCount - (cache[name]?.image?.allocationByteCount ?: 0)
+        trim(bytes - delta)
+        // Keep the last good resolution until its replacement is ready. A smaller image
+        // can always replace its predecessor while a split budget is converging.
+        if (delta > 0 && used+delta > bytes) return failed.add(name)
+        cache[name] = Entry(edge,image)
+        used += delta
+        return true
+    }
+
+    private fun trim(limit: Long) {
         val iter = cache.entries.iterator()
-        while (used+image.allocationByteCount > bytes && iter.hasNext()) {
+        while (used > limit && iter.hasNext()) {
             val item = iter.next()
-            if (item.key in wanted && item.value.edge == wanted[item.key]) continue
+            if (item.key in wanted) continue
             used -= item.value.image.allocationByteCount
             iter.remove()
         }
-        if (used+image.allocationByteCount > bytes) return failed.add(name)
-        cache[name] = Entry(edge,image)
-        used += image.allocationByteCount
-        return true
     }
 
     @Synchronized fun get(name: String): Bitmap? = cache[name]?.image
 
     @Synchronized fun plan(owner: Any,sizes: Map<String,Int>) {
-        if (closed || windows[owner] == sizes) return
+        if (closed || bytes == 0L || windows[owner] == sizes) return
         if (sizes.isEmpty()) windows.remove(owner) else windows[owner] = sizes
+        replan()
+    }
+
+    private fun replan() {
         val combined = mutableMapOf<String,Int>()
         for (window in windows.values) for ((name,edge) in window)
             combined[name] = max(combined[name] ?: 0,edge.coerceIn(1,2048))
@@ -144,9 +157,9 @@ internal class SceneImages(private val files: ImageAssets,private val changed: (
         val next = combined.mapValues { (_,size) ->
             min(limit,Integer.highestOneBit(max(127,size-1))*2)
         }
-        if (next == wanted) return
-        failed.retainAll(next.keys)
+        failed.removeAll { next[it] == null || next[it] != wanted[it] }
         wanted = next
+        trim(bytes)
         if (next.isNotEmpty()) requests.trySend(Unit)
     }
 

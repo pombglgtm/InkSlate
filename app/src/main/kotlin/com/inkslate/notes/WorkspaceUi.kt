@@ -2,10 +2,9 @@ package com.inkslate.notes
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.*
+import android.view.MotionEvent
+import android.view.ViewTreeObserver
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,14 +14,24 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.inkslate.storage.DocumentEntity
+import kotlin.math.roundToInt
 
 internal class BackupActions(val save: (DocumentEntity?) -> Unit,val restore: () -> Unit)
 internal val LocalBackup = staticCompositionLocalOf<BackupActions?> { null }
@@ -116,25 +125,97 @@ internal val LocalBackup = staticCompositionLocalOf<BackupActions?> { null }
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable internal fun PaneRow(model: NotebookModel,modifier: Modifier,content: @Composable (NotebookModel) -> Unit) {
     val space = model.desk
     val views = space?.visible ?: listOf(model)
-    var width by remember { mutableIntStateOf(1) }
-    Row(modifier.onSizeChanged { width = it.width.coerceAtLeast(1) }) {
-        for ((index,view) in views.withIndex()) key(view) {
-            if (index == 1 && space != null) {
-                Box(Modifier.width(16.dp).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainer)
-                    .draggable(rememberDraggableState { delta -> space.resize(space.ratio+delta/width) },
-                        Orientation.Horizontal,onDragStarted={ views.forEach { it.life.finishInput() } }),
-                    contentAlignment=Alignment.Center) {
-                    Box(Modifier.width(4.dp).height(54.dp).background(MaterialTheme.colorScheme.outline,RoundedCornerShape(4.dp)))
+    var size by remember { mutableStateOf(IntSize.Zero) }
+    val host = LocalView.current
+    val bar = with(LocalDensity.current) { 16.dp.roundToPx() }
+    val span = (size.width-bar).coerceAtLeast(1)
+    val drag = remember(views,model,size,bar,model.immersive,space?.ratio) { DividerDrag() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(host,lifecycle,drag) {
+        val observer = host.viewTreeObserver
+        val listener = ViewTreeObserver.OnWindowFocusChangeListener { if (!it) drag.cancel() }
+        val stop = LifecycleEventObserver { _,event -> if (event == Lifecycle.Event.ON_STOP) drag.cancel() }
+        lifecycle.addObserver(stop)
+        observer.addOnWindowFocusChangeListener(listener)
+        onDispose {
+            drag.cancel()
+            lifecycle.removeObserver(stop)
+            if (observer.isAlive) observer.removeOnWindowFocusChangeListener(listener)
+        }
+    }
+    Box(modifier.onSizeChanged { if (size != it) drag.cancel(); size = it }) {
+        Row(Modifier.fillMaxSize()) {
+            for ((index,view) in views.withIndex()) key(view) {
+                if (index == 1 && space != null) {
+                    Box(Modifier.width(16.dp).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainer)
+                        .pointerInteropFilter { event ->
+                            if (space.visible != views || space.current !== model) drag.cancel()
+                            else drag.handle(event,space,span)
+                            true
+                        },contentAlignment=Alignment.Center) {
+                        Box(Modifier.width(4.dp).height(54.dp).background(MaterialTheme.colorScheme.outline,RoundedCornerShape(4.dp)))
+                    }
+                }
+                val weight = if (space == null || views.size == 1) 1f else if (index == 0) space.ratio else 1f-space.ratio
+                val color = if (views.size > 1 && view === model) MaterialTheme.colorScheme.primary else Color.Transparent
+                Box(Modifier.weight(weight).fillMaxHeight().border(2.dp,color).padding(if (views.size > 1) 2.dp else 0.dp)) {
+                    content(view)
                 }
             }
-            val weight = if (space == null || views.size == 1) 1f else if (index == 0) space.ratio else 1f-space.ratio
-            val color = if (views.size > 1 && view === model) MaterialTheme.colorScheme.primary else Color.Transparent
-            Box(Modifier.weight(weight).fillMaxHeight().border(2.dp,color).padding(if (views.size > 1) 2.dp else 0.dp)) {
-                content(view)
-            }
         }
+        if (views.size == 2) DividerGuide(drag,span,bar)
+    }
+}
+
+// A cancelled Compose drag can also invoke onDragStopped. Only a real, single-pointer UP commits.
+private class DividerDrag {
+    private var down = 0f
+    private var initial = 0f
+    private var started = false
+    var guide by mutableStateOf<Float?>(null)
+        private set
+
+    fun cancel() { guide = null }
+
+    fun handle(event: MotionEvent,space: Workspace,span: Int) {
+        if (event.pointerCount != 1 || event.flags and MotionEvent.FLAG_CANCELED != 0 || !event.x.isFinite()) return cancel()
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                started = false
+                initial = space.ratio
+                down = event.x
+                guide = initial
+            }
+            MotionEvent.ACTION_MOVE,MotionEvent.ACTION_UP -> {
+                if (guide == null) return
+                if (space.ratio != initial) return cancel()
+                val ratio = (initial+(event.x-down)/span).coerceIn(.25f,.75f)
+                if (!started && ratio != initial) {
+                    started = true
+                    space.visible.forEach { it.life.finishInput() }
+                }
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    cancel()
+                    if (ratio != initial) space.resize(ratio)
+                } else guide = ratio
+            }
+            else -> cancel()
+        }
+    }
+}
+
+@Composable private fun BoxScope.DividerGuide(drag: DividerDrag,span: Int,bar: Int) {
+    val ratio = drag.guide ?: return
+    val percent = (ratio*100).roundToInt()
+    val x = (span*ratio).roundToInt()+bar/2
+    Box(Modifier.matchParentSize().offset { IntOffset(x-(span+bar)/2,0) },contentAlignment=Alignment.Center) {
+        Box(Modifier.fillMaxHeight().width(3.dp).background(MaterialTheme.colorScheme.primary))
+        Text("$percent% / ${100-percent}%",Modifier.align(Alignment.TopCenter).padding(top=12.dp)
+            .background(MaterialTheme.colorScheme.primary,RoundedCornerShape(12.dp)).padding(10.dp,6.dp),
+            color=MaterialTheme.colorScheme.onPrimary,style=MaterialTheme.typography.labelLarge)
     }
 }

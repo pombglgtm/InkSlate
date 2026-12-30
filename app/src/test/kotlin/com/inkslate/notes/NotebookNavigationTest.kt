@@ -403,7 +403,9 @@ class NotebookNavigationTest {
     @Test fun resizeZeroAtAttachAndInvalidHolderWaitForANonzeroValidSurface() {
         InkViewHarness(model, start = false).use { h ->
             assertTrue("no renderer before measurement", h.history.isEmpty())
-            h.resize(800, 1080)
+            h.advance()
+            assertTrue(h.history.isEmpty())
+            h.resize(800, 1080,waitMs=0)
             assertEquals(1, h.history.size)
             assertEquals(800 to 1080, h.current.width to h.current.height)
             for ((w, height, valid) in listOf(Triple(0, 0, true), Triple(800, 0, true),
@@ -434,6 +436,68 @@ class NotebookNavigationTest {
             val stroke = model.active!!.scene.elements.single() as StrokeElement
             assertEquals(listOf(1000L, 1020L), stroke.points.map { it.timestampMs })
         }
+    }
+
+    @Test fun resizeReleaseFenceHandlesLateDuplicateAndLostCallbacks() {
+        InkViewHarness(model).use { h ->
+            val old = h.current.apply { deferredRelease = true }
+            h.resize(700,980)
+            h.resize(680,950)
+            assertSame(old,h.current)
+            val release = old.completion!!
+            release()
+            release()
+            h.advance()
+            assertEquals(2,h.history.size)
+            assertEquals(680,h.current.width)
+            val stuck = h.current.apply { deferredRelease = true }
+            h.resize(650,900)
+            release()
+            h.advance(3100)
+            assertSame(stuck,h.current)
+            val retry = h.view.children.filterIsInstance<Button>().single()
+            assertTrue(retry.isShown)
+            retry.performClick()
+            h.advance()
+            val live = h.current
+            live.present()
+            stuck.completion!!()
+            release()
+            h.advance(3100)
+            assertEquals(3,h.history.size)
+            assertSame(live,h.current)
+            assertFalse(live.released)
+            assertFalse(retry.isShown)
+        }
+    }
+
+    @Test fun resizePendingWorkDiesWithSurfaceBackgroundZeroOrDetach() {
+        val h = InkViewHarness(model)
+        h.use {
+            h.resize(750,950,8)
+            h.destroySurface()
+            h.advance(200)
+            assertEquals(1,h.history.size)
+            h.surfaceChanged(750,950,waitMs=0)
+            assertEquals(2,h.history.size)
+            h.surfaceChanged(740,940,waitMs=8)
+            h.surfaceChanged(0,0)
+            assertEquals(2,h.history.size)
+            h.resize(720,920)
+            assertEquals(3,h.history.size)
+            h.resize(710,910,8)
+            h.background()
+            h.advance(500)
+            assertEquals(3,h.history.size)
+            h.foreground()
+            h.advance(160)
+            assertEquals(4,h.history.size)
+            assertFalse(h.current.released)
+            h.resize(600,800,8)
+        }
+        h.advance(3500)
+        assertEquals(4,h.history.size)
+        assertTrue(h.history.all { it.released })
     }
 
     @Test fun resizeParentLayoutRetiresIdleBuffersBeforeFinishingTheStroke() {

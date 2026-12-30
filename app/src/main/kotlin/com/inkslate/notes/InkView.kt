@@ -10,6 +10,10 @@ import android.widget.Button
 import android.widget.FrameLayout
 import androidx.core.view.isVisible
 import androidx.input.motionprediction.MotionEventPredictor
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.findViewTreeLifecycleOwner
 import com.inkslate.canvas.*
 import com.inkslate.pdf.*
 import kotlinx.coroutines.Dispatchers
@@ -32,22 +36,25 @@ internal class InkView(context: Context,
     // Both surfaces consume the same immutable samples on their own renderer threads.
     // Only the input owner ever edits the pane, queues a save or owns a predictor.
     private var mirrored: Sheet? = null
-    private fun mirror(pane: DocumentPaneSession,preview: Preview) {
+    private fun mirror(pane: DocumentPaneSession,preview: Preview,ink: Boolean) {
         if (gesture != null || !display.ready || reset != model.reset || zoom == null) return
         val sheet = display.frame.sheets.firstOrNull { it.pane === pane } ?: return endMirror()
         if (mirrored?.pane !== pane || mirrored?.transform != sheet.transform) {
             endMirror()
-            display.begin()
+            overlay.clear()
+            if (ink) display.begin()
             mirrored = sheet
         }
-        front(sheet,preview)
+        paintPreview(sheet,preview,ink)
     }
 
     private fun endMirror(commit: Boolean = false) {
         if (mirrored == null) return
         mirrored = null
         display.end(cancel=!commit)
-        if (commit) redraw(commit=true)
+        val restore = overlay.moving
+        if (commit) overlay.handoff(display.lastSubmission) else overlay.clear()
+        if (commit || restore) redraw(commit=commit)
     }
 
     internal fun bind(notebook: NotebookModel,owner: EditorLifecycle,dock: Boolean = false) {
@@ -73,13 +80,24 @@ internal class InkView(context: Context,
         text = "画布暂时不可用，点此重试"
         setOnClickListener { startSurface(retryRequested = true) }
     }
-    private val display = InkDisplay(this, { createBuffers(surface, it) }) { paused ->
+    internal val overlay = GestureOverlay(context,::overlayRecorded,::previewFailed)
+    private val display = InkDisplay(this, { createBuffers(surface, it) },overlay::presented) { paused ->
         if (paused) {
             finishForStop()
             retry.isVisible = true
         } else model.message = "画布绘制中断，正在恢复"
     }
     private var predictor: MotionEventPredictor? = null
+
+    private fun overlayRecorded(editing: Boolean) {
+        if (editing) redraw(commit=true) else display.end(cancel=true)
+    }
+
+    private fun previewFailed() {
+        if (mirrored != null) endMirror() else abort()
+        overlay.clear()
+        model.message = "画布预览中断，请重试"
+    }
     private val density = resources.displayMetrics.density
     private val guard = PalmGuard(density)
     private val gap = 12f*density
@@ -90,24 +108,59 @@ internal class InkView(context: Context,
     private var surfaceReady = false
     private var surfaceWidth = 0
     private var surfaceHeight = 0
+    private var foreground = true
+    private var owner: LifecycleOwner? = null
+    private var pendingResize: Runnable? = null
+    private val screenLifecycle = object : DefaultLifecycleObserver {
+        override fun onStop(owner: LifecycleOwner) {
+            foreground = false
+            stopSurface(keepSize=true)
+        }
+        override fun onStart(owner: LifecycleOwner) {
+            foreground = true
+            if (surfaceWidth > 0) bindSurface(surface.holder,surfaceWidth,surfaceHeight)
+        }
+    }
 
     private fun bindSurface(holder: SurfaceHolder, width: Int, height: Int) {
         val valid = width > 0 && height > 0 && holder.surface?.isValid == true
         if (!valid) return stopSurface()
-        if (display.ready) {
-            if (width == surfaceWidth && height == surfaceHeight) return
-            // Our callback runs first. Retire AndroidX before it swaps controls and can
-            // drop the old draw's completion, leaving a ticket in this renderer's FIFO.
-            stopSurface()
+        if (retry.isVisible) {
+            surfaceWidth = width
+            surfaceHeight = height
+            return
         }
-        surfaceReady = true
+        if ((surfaceReady || pendingResize != null) && width == surfaceWidth && height == surfaceHeight) return
+        val changing = surfaceReady || pendingResize != null
+        if (surfaceReady) stopSurface()
         surfaceWidth = width
         surfaceHeight = height
-        startSurface()
+        if (!foreground || !isAttachedToWindow) return
+        if (changing) settleSize()
+        else {
+            surfaceReady = true
+            startSurface()
+        }
+    }
+
+    private fun settleSize() {
+        pendingResize?.let { removeCallbacks(it) }
+        val task = object : Runnable {
+            override fun run() {
+                if (pendingResize !== this) return
+                pendingResize = null
+                if (!foreground || !isAttachedToWindow || width <= 0 || height <= 0 ||
+                    surfaceWidth <= 0 || surfaceHeight <= 0 || surface.holder.surface?.isValid != true) return
+                surfaceReady = true
+                startSurface()
+            }
+        }
+        pendingResize = task
+        postDelayed(task,100L)
     }
 
     private fun startSurface(retryRequested: Boolean = false) {
-        if (!surfaceReady || !isAttachedToWindow) return
+        if (!foreground || !surfaceReady || !isAttachedToWindow) return
         if (!retryRequested && retry.isVisible) return
         retry.isVisible = false
         // The AndroidX constructor may immediately draw on a valid Surface.
@@ -121,11 +174,15 @@ internal class InkView(context: Context,
         override fun surfaceDestroyed(holder: SurfaceHolder) = stopSurface()
     }
 
-    private fun stopSurface() {
+    private fun stopSurface(keepSize: Boolean = false) {
+        pendingResize?.let { removeCallbacks(it) }
+        pendingResize = null
         stopTravel()
         surfaceReady = false
-        surfaceWidth = 0
-        surfaceHeight = 0
+        if (!keepSize) {
+            surfaceWidth = 0
+            surfaceHeight = 0
+        }
         retry.isVisible = false
         requests?.clear()
         plannedPdf?.release(pdfWindow)
@@ -193,9 +250,11 @@ internal class InkView(context: Context,
     private var distance = 0f
     private var panX = 0f
     private var pinched = false
+    private var scaling = false
 
     init {
         addView(surface,LayoutParams(-1,-1))
+        addView(overlay,LayoutParams(-1,-1))
         addView(cursor,LayoutParams(-1,-1))
         addView(retry, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         isClickable = true
@@ -203,6 +262,9 @@ internal class InkView(context: Context,
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         lifecycle.bind(this,lower,finishInput)
+        owner = findViewTreeLifecycleOwner()
+        foreground = owner?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != false
+        owner?.lifecycle?.addObserver(screenLifecycle)
         fun current(pdf: PdfTiles) = surfaceReady && model.pdf?.tiles === pdf && reset == model.reset
         requests = TileRequests(Dispatchers.Main.immediate, PdfTiles::load,
             invalidate = { if (current(it)) display.invalidate() },
@@ -220,6 +282,8 @@ internal class InkView(context: Context,
     }
 
     override fun onDetachedFromWindow() {
+        owner?.lifecycle?.removeObserver(screenLifecycle)
+        owner = null
         stopSurface()
         requests?.close()
         requests = null
@@ -244,9 +308,14 @@ internal class InkView(context: Context,
         super.onSizeChanged(w,h,oldw,oldh)
         if (!::model.isInitialized) return
         // This parent may resize before its MATCH_PARENT SurfaceView dispatches surfaceChanged.
-        if (display.ready && (w != surfaceWidth || h != surfaceHeight)) stopSurface()
-        else finishForStop()
-        if (w <= 0 || h <= 0 || model.pages.isEmpty()) return
+        if (w <= 0 || h <= 0) return stopSurface()
+        if (!retry.isVisible && (surfaceReady || pendingResize != null) && (w != surfaceWidth || h != surfaceHeight)) {
+            if (surfaceReady) stopSurface()
+            surfaceWidth = w
+            surfaceHeight = h
+            settleSize()
+        }
+        if (model.pages.isEmpty()) return
         if (!lower && oldw > 0 && oldh > 0 && reset == model.reset && anchor in model.pages.indices) {
             tr = if (model.infinite) tr.pan(Vec2((w-oldw)*.5f,(h-oldh)*.5f))
                 else layoutForBook().reflow(anchor,Vec2(oldw.toFloat(),oldh.toFloat()),tr)
@@ -256,6 +325,7 @@ internal class InkView(context: Context,
 
     fun update(revision: Int, dark: Boolean, hoverEnabled: Boolean = model.settings.showHover,
                quality: PdfQuality = model.settings.pdfQuality) {
+        overlay.checkHandoff(model.rich?.crop)
         showHover = hoverEnabled
         if (!showHover) clearHover()
         val changed = pdfQuality != quality
@@ -267,6 +337,7 @@ internal class InkView(context: Context,
         if (reset != model.reset) {
             guard.cancel(SystemClock.uptimeMillis())
             endMirror()
+            overlay.clear()
             abort(restore=false)
             laser.clear()
             textTap = null
@@ -380,7 +451,7 @@ internal class InkView(context: Context,
         }
     }
 
-    private fun redraw(commit: Boolean = false,hideSelection: Boolean = false,hiddenId: String? = null) {
+    private fun redraw(commit: Boolean = false) {
         if (width <= 0 || height <= 0 || anchor !in model.pages.indices || reset != model.reset) return
         val reader = zoom
         if (lower) {
@@ -446,14 +517,15 @@ internal class InkView(context: Context,
                     needs[photo.assetName] = max(edge,needs[photo.assetName] ?: 0)
                 }
             }
-            val showSelection = !hideSelection || i != anchor
+            val showSelection = !overlay.hides(pane)
+            val hiddenId = if (showSelection) null else (overlay.preview as? Preview.Object)?.element?.id
             sheets.add(Sheet(pane,local,page.width,page.height,PageTemplate.valueOf(page.template),
                 if (showSelection) pane?.selectionBounds() else null,model.isDamaged(i),
                 pdf,keys.filter { it.page == page.sourcePdfPageIndex },model.infinite,images,
                 if (showSelection) pane?.selectedBox() else null,hiddenId,
                 if (i == anchor) model.rich?.crop else null))
         }
-        if (surfaceReady && images != null) {
+        if (surfaceReady && images != null && !scaling && !(lower && peer?.scaling == true) && !overlay.movingNow) {
             plannedImages = images
             images.plan(pdfWindow,needs)
         }
@@ -475,10 +547,12 @@ internal class InkView(context: Context,
     }
 
     private fun abort(restore: Boolean = true) {
+        endScaling(restore)
         captureStart = null
         excerpt.preview = null
         cursor.invalidate()
         gesture?.let {
+            overlay.clear()
             if (it.laser) {
                 laser.finish(cancel=true)
                 redrawLaser()
@@ -510,6 +584,7 @@ internal class InkView(context: Context,
             model.setTools(current.pane.tools.copy(tool=Tool.LASSO))
         // DocumentPaneSession invokes dirty synchronously, before the stop barrier can run.
         display.end(cancel = false)
+        if (inkOnly) overlay.clear() else overlay.handoff(display.lastSubmission)
         model.refresh()
         clearInput(commit=true)
         redraw(commit=true)
@@ -526,12 +601,15 @@ internal class InkView(context: Context,
         distance = 0f
         panX = 0f
         pinched = false
+        endScaling(surfaceReady)
         clearHover()
         textTap = null
         if (!lower) zoom?.release(cancel=true)
         if (peer?.gesture?.laser != true) laser.clear()
         redrawLaser()
         finish(inkOnly=true)
+        overlay.clear()
+        peer?.overlay?.takeIf { it.waiting }?.clear()
     }
 
     private fun isPen(e: MotionEvent,i: Int) = e.getToolType(i) == TOOL_TYPE_STYLUS || e.getToolType(i) == TOOL_TYPE_ERASER
@@ -667,14 +745,9 @@ internal class InkView(context: Context,
             return
         }
         val input = InkGesture(pane,tool,start,density,sheet.transform.scale,model.rich?.crop,temporary.preset)
-        if (input.dragSelection) {
-            // The moving front rectangle replaces the scene rectangle until UP or cancel.
-            redraw(commit=true,hideSelection=true,hiddenId=input.editedId)
-            display.invalidate()
-        }
         drawSheet = sheet
         gesture = input
-        if (input.laser) laser.begin(pane.pageId,temporary.preset) else display.begin()
+        if (input.laser) laser.begin(pane.pageId,temporary.preset) else if (tool == Tool.INK) display.begin()
         if (!input.laser && tool == Tool.INK && e.pointerCount == 1 && e.actionMasked == ACTION_DOWN) {
             // Prediction is optional when a display is changing or not yet associated.
             predictor = try { MotionEventPredictor.newInstance(surface) }
@@ -735,6 +808,7 @@ internal class InkView(context: Context,
                 abort()
                 return
             }
+            if (overlay.movingNow) showPreview(sheet,input.preview(null))
             finish(inkOnly=false)
             return
         }
@@ -758,16 +832,26 @@ internal class InkView(context: Context,
         showPreview(sheet,input.preview(forecast))
     }
 
-    private fun front(sheet: Sheet,preview: Preview) {
-        display.front(Segment(display.gestureId,sheet.transform,sheet.width,sheet.height,
-            preview,display.frame.dark && sheet.pdf == null,sheet.infinite,sheet.images))
+    private fun paintPreview(sheet: Sheet,preview: Preview,ink: Boolean) {
+        val packet = Segment(display.gestureId,sheet.transform,sheet.width,sheet.height,
+            preview,display.frame.dark && sheet.pdf == null,sheet.infinite,sheet.images)
+        if (ink) display.front(packet)
+        else overlay.show(checkNotNull(sheet.pane),packet)
     }
 
     private fun showPreview(sheet: Sheet,preview: Preview) {
-        front(sheet,preview)
-        if (zoom != null && sheet.pane != null &&
-            (preview is Preview.Trace || preview is Preview.Object && !preview.editing))
-            peer?.mirror(sheet.pane,preview)
+        val ink = preview is Preview.Trace && gesture?.tool == Tool.INK
+        paintPreview(sheet,preview,ink)
+        if (zoom != null && sheet.pane != null) peer?.mirror(sheet.pane,preview,ink)
+    }
+
+    private fun endScaling(restore: Boolean = true) {
+        if (!scaling) return
+        scaling = false
+        if (restore) {
+            redraw()
+            if (!lower && zoom != null) peer?.redraw()
+        }
     }
 
     private fun navigate(e: MotionEvent,indices: List<Int>,apply: Boolean) {
@@ -780,6 +864,7 @@ internal class InkView(context: Context,
         if (apply && previous != null && taps.moved) {
             val delta = center-previous
             val factor = if (distance > slop && span > slop) span/distance else 1f
+            if (factor != 1f) scaling = true
             if (abs(factor-1f) > .015f) pinched = true
             val (page,view) = if (model.infinite) anchor to InfiniteCanvas.navigate(tr,previous,delta,factor)
                 else layoutForBook().navigate(anchor,tr,previous,delta,factor)
@@ -826,6 +911,7 @@ internal class InkView(context: Context,
         if (action == ACTION_DOWN) {
             stopTravel()
             if (::model.isInitialized && reset != model.reset) syncViewport()
+            if (overlay.waiting) overlay.clear()
             abort()
             if (guard.penId != null) guard.cancel(e.eventTime)
             parent?.requestDisallowInterceptTouchEvent(true)
@@ -837,6 +923,7 @@ internal class InkView(context: Context,
         if (!::model.isInitialized || action == ACTION_CANCEL || model.busy || model.desk?.locked == true ||
             reset != model.reset || model.pages.isEmpty()) {
             if (::model.isInitialized) cancelTarget()
+            overlay.clear()
             guard.cancel(e.eventTime)
             abort()
             return true
@@ -920,6 +1007,7 @@ internal class InkView(context: Context,
                     0 -> if (!lower && !model.infinite && !model.continuous && !pinched && abs(panX) > max(72*density,width*.18f) &&
                         tr.scale <= layoutForBook().fitScale*1.05f) model.jump(anchor + if (panX < 0) 1 else -1)
                 }
+                endScaling()
             }
         }
         return true

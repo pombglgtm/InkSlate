@@ -44,7 +44,10 @@ internal class ComposePanel(content: @Composable () -> Unit) : AutoCloseable {
 
     private fun nodes(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::nodes)
 
-    fun inkView() = (screen.get().window.decorView as ViewGroup).descendants.filterIsInstance<InkView>().single()
+    val root get() = screen.get().window.decorView as ViewGroup
+    fun windowFocus(focused: Boolean) { screen.windowFocusChanged(focused); idle() }
+    fun inkViews() = root.descendants.filterIsInstance<InkView>().toList()
+    fun inkView() = inkViews().single()
 
     fun find(test: (SemanticsConfiguration) -> Boolean): SemanticsConfiguration {
         val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }

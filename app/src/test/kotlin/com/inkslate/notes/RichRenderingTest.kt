@@ -7,6 +7,7 @@ import com.inkslate.canvas.*
 import com.inkslate.storage.ImageAssets
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -45,6 +46,29 @@ class RichRenderingTest {
         }
     }
 
+    @Test fun visibleImageSurvivesIdenticalAndSplitBudgetsAndOrdinaryDrawSkipsClipPath() {
+        val saved = runBlocking { assets.import { image().inputStream() } }
+        SceneImages(assets) {}.use { cache ->
+            cache.plan("main",mapOf(saved.name to 100))
+            await { cache.get(saved.name) != null }
+            val first = cache.get(saved.name)!!
+            val item = ImageElement("i",Bounds(0f,0f,100f,100f),-1,1,saved.name)
+            var clips = 0
+            val canvas = object : Canvas(Bitmap.createBitmap(120,120,Bitmap.Config.ARGB_8888)) {
+                override fun clipPath(path: android.graphics.Path): Boolean { clips++; return super.clipPath(path) }
+            }
+            com.inkslate.pdf.RichDrawing.image(canvas,item,first)
+            cache.budget(1)
+            println("ordinary clips=$clips sameBudgetRetained=${cache.get(saved.name) === first}")
+            assertSame(first,cache.get(saved.name))
+            cache.budget(2)
+            assertSame(first,cache.get(saved.name))
+            assertEquals(0,clips)
+            com.inkslate.pdf.RichDrawing.image(canvas,item.copy(cropRect=Bounds(.1f,.2f,.6f,.7f)),first)
+            assertEquals(1,clips)
+        }
+    }
+
     @Test fun failedAssetRetriesAreBoundedAndUseBothWindowsWithoutRecycling() {
         val states = mutableListOf<Boolean>()
         val cache = SceneImages(assets,states::add)
@@ -71,6 +95,52 @@ class RichRenderingTest {
         assertNull(cache.get(name))
         assertEquals(Color.BLUE,small.getPixel(5,5))
         assertEquals(Color.GREEN,large.getPixel(390,390))
+    }
+
+    @Test fun visibleImageStaysAvailableThroughBlockedDecodeAndIsReleasedWhenTabHides() {
+        val started = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val results = mutableListOf<Boolean>()
+        val calls = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val cache = SceneImages({ _,edge ->
+            calls.add(edge)
+            if (edge == 512) {
+                started.countDown()
+                check(resume.await(8,TimeUnit.SECONDS))
+            }
+            if (edge > 512) throw java.io.IOException("synthetic failure")
+            Bitmap.createBitmap(edge,edge,Bitmap.Config.ARGB_8888)
+        },results::add)
+        cache.use {
+            cache.plan("owner",mapOf("img" to 100))
+            await { results.size == 1 }
+            val first = cache.get("img")!!
+            cache.plan("owner",mapOf("img" to 400))
+            try {
+                await { started.count == 0L }
+                repeat(120) {
+                    cache.budget(if (it < 60) 1 else 2)
+                    cache.plan("owner",mapOf("img" to 400))
+                    assertSame(first,cache.get("img"))
+                }
+            } finally { resume.countDown() }
+            await { results.size == 2 }
+            val second = cache.get("img")!!
+            assertEquals(512,second.width)
+            assertEquals(listOf(128,512),calls)
+            cache.plan("owner",mapOf("img" to 900))
+            await { results.size == 3 }
+            assertEquals(listOf(false,false,true),results)
+            assertSame(second,cache.get("img"))
+            cache.budget(0)
+            cache.plan("stale",mapOf("img" to 400))
+            assertNull(cache.get("img"))
+            assertFalse(first.isRecycled || second.isRecycled)
+            cache.budget(1)
+            cache.plan("owner",mapOf("img" to 100))
+            await { results.size == 4 }
+            assertEquals(listOf(128,512,1024,128),calls)
+        }
     }
 
     private val paper = 0xfffffefa.toInt()
@@ -151,7 +221,10 @@ class RichRenderingTest {
         fun forecast() = (185..220).any { y -> (545..560).any { x -> Color.alpha(canvas.getPixel(x,y))>0 } }
         assertTrue(forecast())
         assertTrue(stroke.hold())
-        packet(null)
+        renderer.front.end()
+        // AndroidX cancel removes the entire front buffer. Render the next frame on the View.
+        canvas.eraseColor(Color.TRANSPARENT)
+        PagePainter().drawPreview(front,600,400,Segment(1,view,600f,400f,stroke.preview(null),false))
         assertFalse(forecast())
         val live = (0..599).map { x -> Color.alpha(canvas.getPixel(x,180))>127 }
         assertTrue(live.zipWithNext().count { it.first!=it.second }>20)

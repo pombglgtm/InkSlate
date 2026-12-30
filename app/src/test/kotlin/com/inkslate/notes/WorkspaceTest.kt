@@ -7,6 +7,11 @@ import android.graphics.Path
 import android.os.Looper
 import android.view.*
 import android.view.MotionEvent.*
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import com.inkslate.canvas.*
@@ -57,6 +62,160 @@ class WorkspaceTest {
     }
     @Before fun start() { space.resize(.5f) }
     @After fun close() { store.clear(); app.library.close() }
+
+    @Test @Config(qualifiers="w1024dp-h780dp")
+    fun dividerKeepsBothViewsStableUntilUpAndDiscardsCancelledMovement() {
+        split()
+        ComposePanel { WorkspaceUi(space) }.use { panel ->
+            val panes = panel.inkViews()
+            assertEquals(2,panes.size)
+            val initial = panes.map { it.width }
+            assertTrue(initial.all { it > 0 })
+            val sizes = mutableListOf<Int>()
+            panes.forEach { pane -> pane.addOnLayoutChangeListener { _,l,_,r,_,old,_,end,_ ->
+                if (r-l != end-old) sizes.add(r-l)
+            } }
+            val position = IntArray(2)
+            panes.first().getLocationInWindow(position)
+            val x = panel.root.width*.5f
+            val y = position[1]+panes.first().height*.5f
+            val down = android.os.SystemClock.uptimeMillis()
+            fun send(action: Int,offset: Float) {
+                val e = MotionEvent.obtain(down,android.os.SystemClock.uptimeMillis(),action,x+offset,y,0)
+                try { panel.root.dispatchTouchEvent(e) } finally { e.recycle() }
+                panel.idle()
+            }
+            send(ACTION_DOWN,0f)
+            repeat(10) { send(ACTION_MOVE,x*(it+1)*.07f) }
+            println("divider moves=10 ratio=${space.ratio} paneWidthChanges=${sizes.size}")
+            assertEquals(.5f,space.ratio,0f)
+            assertTrue(sizes.isEmpty())
+            panel.label("75% / 25%")
+            send(ACTION_CANCEL,x*.7f)
+            assertEquals(.5f,space.ratio,0f)
+            assertTrue(runCatching { panel.label("75% / 25%") }.isFailure)
+            send(ACTION_DOWN,0f)
+            send(ACTION_MOVE,x*.7f)
+            panel.windowFocus(false)
+            send(ACTION_UP,x*.7f)
+            assertEquals(.5f,space.ratio,0f)
+            assertTrue(runCatching { panel.label("75% / 25%") }.isFailure)
+            panel.windowFocus(true)
+            send(ACTION_DOWN,0f)
+            send(ACTION_MOVE,x*.7f)
+            space.focus(space.visible.first { it !== space.current })
+            panel.idle()
+            send(ACTION_UP,x*.7f)
+            assertEquals(.5f,space.ratio,0f)
+            assertTrue(runCatching { panel.label("75% / 25%") }.isFailure)
+            send(ACTION_DOWN,0f)
+            send(ACTION_MOVE,-x*.4f)
+            send(ACTION_MOVE,-x*.8f)
+            assertEquals(.5f,space.ratio,0f)
+            panel.label("25% / 75%")
+            send(ACTION_UP,-x*.8f)
+            assertEquals(.25f,space.ratio,0f)
+            panel.label("左右分屏")
+            println("divider up sizes=$sizes before=$initial after=${panes.map { it.width }}")
+            assertEquals(2,sizes.size)
+            assertEquals(panes,panel.inkViews())
+            assertTrue(runCatching { panel.label("25% / 75%") }.isFailure)
+            val left = (panes[0].width-panes[1].width)*.5f
+            send(ACTION_DOWN,left)
+            send(ACTION_MOVE,x*.8f)
+            assertEquals(.25f,space.ratio,0f)
+            send(ACTION_UP,x*.8f)
+            panel.label("左右分屏")
+            assertEquals(.75f,space.ratio,0f)
+            assertEquals(4,sizes.size)
+            assertEquals(panes,panel.inkViews())
+        }
+    }
+
+    @Test @Config(qualifiers="w1024dp-h780dp")
+    fun dividerDropsUnfinishedRatioWhenParentChangesSizeOrPairCloses() {
+        split()
+        val height = mutableIntStateOf(300)
+        ComposePanel {
+            PaneRow(active,Modifier.fillMaxWidth().height(height.intValue.dp)) {}
+        }.use { panel ->
+            val x = panel.root.width*.5f
+            fun send(action: Int) {
+                val now = android.os.SystemClock.uptimeMillis()
+                val e = MotionEvent.obtain(now,now,action,if (action == ACTION_DOWN) x else x*1.8f,120f,0)
+                try { panel.root.dispatchTouchEvent(e) } finally { e.recycle() }
+                panel.idle()
+            }
+            repeat(2) { i ->
+                send(ACTION_DOWN)
+                send(ACTION_MOVE)
+                panel.label("75% / 25%")
+                if (i == 0) height.intValue = 400 else {
+                    space.toggle()
+                    settled()
+                    assertFalse(space.paired)
+                }
+                panel.idle()
+                assertTrue(runCatching { panel.label("75% / 25%") }.isFailure)
+                send(ACTION_UP)
+                assertEquals(.5f,space.ratio,0f)
+            }
+        }
+    }
+
+    @Test fun splitFocusRetiresHiddenObjectAndRejectsLateSceneCommit() {
+        val (a,b) = split()
+        InkViewHarness(a,lifecycle=a.life).use { h ->
+            val pane = a.active!!
+            val note = TextElement("n",Bounds(100f,110f,320f,370f),Color.BLACK,1,"note")
+            pane.add(note)
+            a.selectElement(pane,note.id)
+            h.view.update(a.revision,false)
+            val p = pane.viewport.screen(note.handles().first())
+            h.event(1000,ACTION_DOWN,true,p.x to p.y)
+            h.event(1010,ACTION_MOVE,true,p.x+18 to p.y+34)
+            h.view.overlay.draw(Canvas())
+            h.advance()
+            assertEquals(note.id,h.current.painter.frame.sheets.single().hiddenId)
+            space.focus(b)
+            assertNull(h.view.overlay.preview)
+            assertNull(h.current.painter.frame.sheets.single().hiddenId)
+            assertEquals(note,pane.selectedBox())
+            space.focus(a)
+            h.current.present()
+            h.advance()
+            assertNull(h.view.overlay.preview)
+            assertEquals(note,h.current.frames.last().sheets.single().selectedBox)
+            assertTrue(h.current.previews.isEmpty())
+        }
+    }
+
+    @Test fun resizeBurstCoalescesTwoPanesAndRetiresRealInkExactlyOnce() {
+        val (a,b) = split()
+        InkViewHarness(a,lifecycle=a.life).use { left ->
+            InkViewHarness(b,lifecycle=b.life).use { right ->
+                left.event(1000,ACTION_DOWN,true,110f to 140f)
+                left.event(1010,ACTION_MOVE,true,140f to 170f)
+                val views = listOf(left,right)
+                repeat(120) { i ->
+                    left.resize(801+i,1080,0)
+                    right.resize(799-i,1080,8)
+                }
+                println("resize 120x8ms creates=${views.map { it.history.size }} releases=${views.map { h -> h.history.count { it.released } }}")
+                assertEquals(listOf(1,1),views.map { it.history.size })
+                assertTrue(views.all { it.current.released && true !in it.current.commits })
+                left.advance(130)
+                assertEquals(listOf(2,2),views.map { it.history.size })
+                assertEquals(listOf(920,680),views.map { it.current.width })
+                assertTrue(views.all { it.current.commits == listOf(false) })
+                val stroke = a.active!!.scene.elements.single() as StrokeElement
+                assertEquals(listOf(1000L,1010L),stroke.points.map { it.timestampMs })
+                views.forEach { it.current.present() }
+                left.advance(3100)
+                assertTrue(views.all { it.history.size == 2 && !it.current.released })
+            }
+        }
+    }
 
     private fun openPdf(): NotebookModel {
         val doc = DocumentEntity("reader",null,"Lecture","PDF",600f,800f,"BLANK",PDF_DOCUMENT)

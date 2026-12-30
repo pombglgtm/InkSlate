@@ -29,7 +29,7 @@ internal inline fun guardRender(failed: (Throwable) -> Unit, draw: () -> Unit) {
 internal class InkRenderer(
     val presented: (Long) -> Unit = {},
     private val failed: (String, Throwable) -> Unit = { _, _ -> }
-) : CanvasFrontBufferedRenderer.Callback<Segment> {
+) : PagePainter(), CanvasFrontBufferedRenderer.Callback<Segment> {
     @Volatile var frame = Frame(emptyList(),false,-1)
     @Volatile var submission = 0L
     // Both graphics callbacks run on AndroidX's renderer thread. A Surface redraw can also
@@ -37,22 +37,11 @@ internal class InkRenderer(
     private val recorded = ArrayDeque<Long>()
     private val direct = Executor { it.run() }
     val front = FrontGeometry()
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private data class Shape(val path: Path,val fill: Boolean)
     private val paths = object : LruCache<String,Pair<StrokeElement,Shape>>(240000) {
         override fun sizeOf(key: String,value: Pair<StrokeElement,Shape>) = value.first.points.size + 24
     }
 
-    private fun inkColor(color: Int,dark: Boolean): Int {
-        if (!dark || Color.luminance(color) >= .38f) return color
-        fun lift(v: Int) = 148 + v*107/255
-        return Color.argb(Color.alpha(color),lift(Color.red(color)),lift(Color.green(color)),lift(Color.blue(color)))
-    }
-    private fun line(points: List<Vec2>,closed: Boolean) = Path().apply {
-        moveTo(points.first().x,points.first().y)
-        for (i in 1..points.lastIndex) lineTo(points[i].x,points[i].y)
-        if (closed) close()
-    }
     private fun shape(pen: Preset,part: Brush.Part): Shape = when (val geometry = pen.path(part)) {
         is InkPath.Dot -> Shape(Path().apply {
             addCircle(geometry.center.x,geometry.center.y,geometry.radius,Path.Direction.CW)
@@ -132,89 +121,17 @@ internal class InkRenderer(
         drawInk(canvas,InkStyle(pen,s.alpha),geometry,dark,committed=true)
     }
 
-    private fun selection(canvas: Canvas,box: Bounds,scale: Float) {
-        paint.reset()
-        paint.isAntiAlias = true
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 2f/scale
-        paint.color = 0xff3983dc.toInt()
-        canvas.drawRect(box.l,box.t,box.r,box.b,paint)
-    }
-
-    private fun content(canvas: Canvas,item: BoxElement,dark: Boolean,images: SceneImages?,uncropped: Boolean) {
-        when (item) {
-            is TextElement -> RichDrawing.text(canvas,item,inkColor(item.colorArgb,dark))
-            is ShapeElement -> RichDrawing.shape(canvas,item,inkColor(item.colorArgb,dark))
-            is ImageElement -> RichDrawing.image(canvas,
-                if (uncropped) item.copy(cropRect=null,cropPolygon=null) else item,images?.get(item.assetName))
-            is ExcerptCardElement -> RichDrawing.card(canvas,item,images?.get(item.assetName))
-        }
-    }
-
-    private fun controls(canvas: Canvas,item: BoxElement,scale: Float,crop: CropMode?,trace: List<Vec2> = emptyList()) {
-        paint.reset()
-        paint.isAntiAlias = true
-        paint.color = 0xff247be2.toInt()
-        paint.strokeWidth = 2f/scale
-        paint.style = Paint.Style.STROKE
-        val handles = if (item is ImageElement && crop != null) {
-            val nodes = item.cropHandles()
-            val mask = if (crop == CropMode.RECTANGLE) nodes.take(4) else trace.ifEmpty { item.outline }
-            val path = line(mask,trace.isEmpty()).apply { fillType = Path.FillType.EVEN_ODD }
-            if (mask.size >= 3) {
-                val saved = canvas.save()
-                try {
-                    canvas.clipPath(line(item.handles(),true))
-                    canvas.clipOutPath(path)
-                    canvas.drawColor(0x660a1735)
-                } finally { canvas.restoreToCount(saved) }
-            }
-            canvas.drawPath(path,paint)
-            if (crop == CropMode.RECTANGLE) nodes else emptyList()
-        } else item.handles()
-        for (point in handles) {
-            paint.style = Paint.Style.FILL
-            paint.color = Color.WHITE
-            canvas.drawCircle(point.x,point.y,6f/scale,paint)
-            paint.color = 0xff247be2.toInt()
-            paint.style = Paint.Style.STROKE
-            canvas.drawCircle(point.x,point.y,6f/scale,paint)
-        }
-    }
-
-    private inline fun page(canvas: Canvas, bufferWidth: Int, bufferHeight: Int,
-        tr: ViewportTransform, width: Float, height: Float, infinite: Boolean, draw: () -> Unit) {
-        if (bufferWidth <= 0 || bufferHeight <= 0 || width !in 1f..100000f || height !in 1f..100000f) return
-        // Reject offscreen pages before passing large translations to Skia.
-        if (!infinite && (tr.offset.x >= bufferWidth || tr.offset.y >= bufferHeight ||
-            tr.offset.x + width * tr.scale <= 0f || tr.offset.y + height * tr.scale <= 0f)) return
-        val depth = canvas.save()
-        try {
-            canvas.translate(tr.offset.x,tr.offset.y)
-            canvas.scale(tr.scale,tr.scale)
-            if (infinite || canvas.clipRect(0f,0f,width,height)) draw()
-        } finally {
-            canvas.restoreToCount(depth)
-        }
-    }
-
     override fun onDrawFrontBufferedLayer(canvas: Canvas,bufferWidth: Int,bufferHeight: Int,param: Segment) {
         guardRender({ failed("front", it) }) {
+            val preview = param.preview as? Preview.Trace ?: return
             val plan = front.plan(param) ?: return
             page(canvas, bufferWidth, bufferHeight, param.transform, param.width, param.height,param.infinite) {
                 val box = plan.dirty
                 if (box.l >= box.r || box.t >= box.b) return
                 canvas.withClip(box.l,box.t,box.r,box.b) {
                     drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR)
-                    when (val preview = param.preview) {
-                        is Preview.Object -> {
-                            content(this,preview.element,param.dark,param.images,preview.crop != null)
-                            if (preview.editing) controls(this,preview.element,param.transform.scale,preview.crop,preview.outline)
-                        }
-                        is Preview.Drag -> selection(this,checkNotNull(plan.selection),param.transform.scale)
-                        is Preview.Trace -> for (part in plan.parts)
-                            drawInk(this,preview.style,shape(preview.style.pen,part),param.dark)
-                    }
+                    for (part in plan.parts)
+                        drawInk(this,preview.style,shape(preview.style.pen,part),param.dark)
                 }
             }
         }
@@ -315,6 +232,110 @@ internal class InkRenderer(
                     }
                     sheet.selected?.let { selection(canvas,it,tr.scale) }
                     sheet.selectedBox?.let { controls(canvas,it,tr.scale,sheet.crop) }
+                }
+            }
+        }
+    }
+}
+
+/** Each drawing thread owns a painter. Never share mutable Paint or Path instances across views. */
+internal open class PagePainter {
+    protected val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    protected fun inkColor(color: Int,dark: Boolean): Int {
+        if (!dark || Color.luminance(color) >= .38f) return color
+        fun lift(v: Int) = 148 + v*107/255
+        return Color.argb(Color.alpha(color),lift(Color.red(color)),lift(Color.green(color)),lift(Color.blue(color)))
+    }
+    protected fun line(points: List<Vec2>,closed: Boolean) = Path().apply {
+        moveTo(points.first().x,points.first().y)
+        for (i in 1..points.lastIndex) lineTo(points[i].x,points[i].y)
+        if (closed) close()
+    }
+    protected fun selection(canvas: Canvas,box: Bounds,scale: Float) {
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2f/scale
+        paint.color = 0xff3983dc.toInt()
+        canvas.drawRect(box.l,box.t,box.r,box.b,paint)
+    }
+
+    protected fun content(canvas: Canvas,item: BoxElement,dark: Boolean,images: SceneImages?,uncropped: Boolean) {
+        when (item) {
+            is TextElement -> RichDrawing.text(canvas,item,inkColor(item.colorArgb,dark))
+            is ShapeElement -> RichDrawing.shape(canvas,item,inkColor(item.colorArgb,dark))
+            is ImageElement -> RichDrawing.image(canvas,
+                if (uncropped) item.copy(cropRect=null,cropPolygon=null) else item,images?.get(item.assetName))
+            is ExcerptCardElement -> RichDrawing.card(canvas,item,images?.get(item.assetName))
+        }
+    }
+
+    protected fun controls(canvas: Canvas,item: BoxElement,scale: Float,crop: CropMode?,trace: List<Vec2> = emptyList()) {
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.color = 0xff247be2.toInt()
+        paint.strokeWidth = 2f/scale
+        paint.style = Paint.Style.STROKE
+        val handles = if (item is ImageElement && crop != null) {
+            val nodes = item.cropHandles()
+            val mask = if (crop == CropMode.RECTANGLE) nodes.take(4) else trace.ifEmpty { item.outline }
+            val path = line(mask,trace.isEmpty()).apply { fillType = Path.FillType.EVEN_ODD }
+            if (mask.size >= 3) {
+                val saved = canvas.save()
+                try {
+                    canvas.clipPath(line(item.handles(),true))
+                    canvas.clipOutPath(path)
+                    canvas.drawColor(0x660a1735)
+                } finally { canvas.restoreToCount(saved) }
+            }
+            canvas.drawPath(path,paint)
+            if (crop == CropMode.RECTANGLE) nodes else emptyList()
+        } else item.handles()
+        for (point in handles) {
+            paint.style = Paint.Style.FILL
+            paint.color = Color.WHITE
+            canvas.drawCircle(point.x,point.y,6f/scale,paint)
+            paint.color = 0xff247be2.toInt()
+            paint.style = Paint.Style.STROKE
+            canvas.drawCircle(point.x,point.y,6f/scale,paint)
+        }
+    }
+
+    protected inline fun page(canvas: Canvas, bufferWidth: Int, bufferHeight: Int,
+        tr: ViewportTransform, width: Float, height: Float, infinite: Boolean, draw: () -> Unit) {
+        if (bufferWidth <= 0 || bufferHeight <= 0 || width !in 1f..100000f || height !in 1f..100000f) return
+        // Reject offscreen pages before passing large translations to Skia.
+        if (!infinite && (tr.offset.x >= bufferWidth || tr.offset.y >= bufferHeight ||
+            tr.offset.x + width * tr.scale <= 0f || tr.offset.y + height * tr.scale <= 0f)) return
+        val depth = canvas.save()
+        try {
+            canvas.translate(tr.offset.x,tr.offset.y)
+            canvas.scale(tr.scale,tr.scale)
+            if (infinite || canvas.clipRect(0f,0f,width,height)) draw()
+        } finally {
+            canvas.restoreToCount(depth)
+        }
+    }
+
+    fun drawPreview(canvas: Canvas,width: Int,height: Int,packet: Segment,trail: Path? = null) {
+        page(canvas,width,height,packet.transform,packet.width,packet.height,packet.infinite) {
+            when (val preview = packet.preview) {
+                is Preview.Object -> {
+                    content(canvas,preview.element,packet.dark,packet.images,preview.crop != null)
+                    if (preview.editing) controls(canvas,preview.element,packet.transform.scale,preview.crop,preview.outline)
+                }
+                is Preview.Drag -> selection(canvas,preview.bounds,packet.transform.scale)
+                is Preview.Trace -> {
+                    // Only the lasso and eraser guides use a regular View path.
+                    paint.reset()
+                    paint.isAntiAlias = true
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeCap = Paint.Cap.ROUND
+                    paint.strokeJoin = Paint.Join.ROUND
+                    paint.strokeWidth = preview.style.pen.width
+                    paint.color = inkColor(preview.style.pen.color,packet.dark)
+                    paint.alpha = (Color.alpha(paint.color)*preview.style.alpha).roundToInt()
+                    canvas.drawPath(checkNotNull(trail),paint)
                 }
             }
         }

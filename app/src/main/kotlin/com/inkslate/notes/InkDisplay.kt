@@ -14,7 +14,7 @@ internal interface InkBuffers {
     fun front(segment: Segment)
     fun scene(commit: Boolean)
     fun cancel()
-    fun release()
+    fun release(done: () -> Unit)
 }
 
 internal class HardwareInkBuffers(surface: SurfaceView, painter: InkRenderer) : InkBuffers {
@@ -24,13 +24,14 @@ internal class HardwareInkBuffers(surface: SurfaceView, painter: InkRenderer) : 
         if (commit) renderer.commit() else renderer.renderMultiBufferedLayer(emptyList())
     }
     override fun cancel() = renderer.cancel()
-    override fun release() = renderer.release(true)
+    override fun release(done: () -> Unit) = renderer.release(true,done)
 }
 
 /** Confined to the view thread. Drawing never waits for UI, storage, or the PDF renderer. */
 internal class InkDisplay(
     private val view: View,
     private val create: (InkRenderer) -> InkBuffers,
+    private val onPresented: (Long) -> Unit,
     private val report: (paused: Boolean) -> Unit
 ) {
     private val main = Handler(Looper.getMainLooper())
@@ -38,6 +39,16 @@ internal class InkDisplay(
     private val frames = FrameInvalidation()
     private var painter: InkRenderer? = null
     private var buffers: InkBuffers? = null
+    private var requested = false
+    private var retiring: InkBuffers? = null
+    private val releaseTimeout = Runnable {
+        // Do not allocate in a loop if the driver has stopped acknowledging releases.
+        retiring = null
+        if (requested) {
+            requested = false
+            report(true)
+        }
+    }
     private var posted = false
     private var drawing = false
     private var latest: Segment? = null
@@ -46,6 +57,8 @@ internal class InkDisplay(
     var frame = Frame(emptyList(), false, -1)
         private set
     val ready get() = buffers != null
+    var lastSubmission = 0L
+        private set
 
     private val tick = Runnable {
         posted = false
@@ -54,12 +67,14 @@ internal class InkDisplay(
     private val timeout = Runnable { recover(recovery.generation, "timeout", null) }
 
     fun start() {
-        if (ready) return
+        if (requested) return
+        requested = true
         recovery.restart()
         createBuffers()
     }
 
     private fun createBuffers() {
+        if (!requested || ready || retiring != null) return
         val generation = recovery.generation
         val notified = AtomicBoolean()
         fun fail(where: String, cause: Throwable) {
@@ -69,6 +84,7 @@ internal class InkDisplay(
             presented = { id -> main.post {
                 if (generation == recovery.generation && frames.presented(id)) {
                     main.removeCallbacks(timeout)
+                    onPresented(id)
                     // AndroidX hides the front layer when the scene transaction commits.
                     // A new stroke may have started while that transaction was in flight.
                     if (drawing) replay() else schedule()
@@ -86,6 +102,7 @@ internal class InkDisplay(
     }
 
     fun stop() {
+        requested = false
         recovery.restart()
         releaseBuffers()
         drawing = false
@@ -97,10 +114,27 @@ internal class InkDisplay(
         view.removeCallbacks(tick)
         posted = false
         frames.replaceSurface()
+        painter?.front?.end()
         val old = buffers
         buffers = null
         painter = null
-        guardRender({ Log.w("InkSlateCanvas", "release ${it.javaClass.simpleName}") }) { old?.release() }
+        if (old == null) return
+        retiring = old
+        main.postDelayed(releaseTimeout,3000)
+        // AndroidX detaches its holder callback synchronously, then frees native buffers
+        // on its renderer thread. Only the latest start request may outlive that fence.
+        fun released() {
+            main.post {
+                if (retiring === old) {
+                    main.removeCallbacks(releaseTimeout)
+                    retiring = null
+                    createBuffers()
+                }
+            }
+        }
+        guardRender({ Log.w("InkSlateCanvas", "release ${it.javaClass.simpleName}"); released() }) {
+            old.release(::released)
+        }
     }
 
     private fun recover(generation: Long, where: String, cause: Throwable?) {
@@ -108,6 +142,7 @@ internal class InkDisplay(
         if (action == Recovery.IGNORE) return
         // Never log a document, URI, exception message, stroke, page or screen coordinates.
         Log.w("InkSlateCanvas", "$where ${cause?.javaClass?.simpleName.orEmpty()} $action")
+        requested = action == Recovery.REBUILD
         releaseBuffers()
         report(action == Recovery.PAUSE)
         if (action == Recovery.REBUILD) createBuffers()
@@ -142,6 +177,7 @@ internal class InkDisplay(
     private fun submit() {
         if (drawing || !ready) return
         val ticket = frames.begin(frame.revision, frame.dark) ?: return
+        lastSubmission = ticket.id
         painter?.submission = ticket.id
         main.postDelayed(timeout, 3000)
         send("submit") { it.scene(ticket.commit) }
@@ -153,6 +189,7 @@ internal class InkDisplay(
     }
 
     fun front(segment: Segment) {
+        require(segment.preview is Preview.Trace)
         latest = segment
         send("preview") { it.front(segment) }
     }
@@ -163,6 +200,7 @@ internal class InkDisplay(
     }
 
     fun end(cancel: Boolean) {
+        if (!drawing) return
         painter?.front?.end()
         drawing = false
         latest = null

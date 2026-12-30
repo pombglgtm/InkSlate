@@ -56,7 +56,7 @@ internal class FrontGeometry {
     }
 
     fun plan(packet: Segment): FrontPlan? {
-        if (packet.gesture != active) return null
+        if (packet.gesture != active || packet.preview !is Preview.Trace) return null
         val current = stroke?.takeIf { it.id == packet.gesture }
             ?: Trail(packet.gesture).also { stroke = it }
         return current.advance(packet).takeIf { packet.gesture == active }
@@ -73,28 +73,7 @@ internal class FrontGeometry {
 
         fun advance(packet: Segment): FrontPlan? {
             val tr = packet.transform
-            val preview = packet.preview
-            if (preview is Preview.Object) {
-                if (preview.sequence <= consumed) return null
-                consumed = preview.sequence
-                val image = preview.element as? ImageElement
-                val extent = if (image == null) preview.element.bounds else Bounds.of(image.handles())
-                val current = extent.expand(16f/tr.scale)
-                val dirty = current.union(previous).union(realBounds).snapOut(tr)
-                realBounds = null
-                previous = current
-                return FrontPlan(dirty)
-            }
-            if (preview is Preview.Drag) {
-                if (preview.sequence <= consumed) return null
-                consumed = preview.sequence
-                // One pixel half-width plus three pixels of antialiasing/rounding allowance.
-                val current = preview.bounds.expand(4f/tr.scale)
-                val dirty = current.union(previous).snapOut(tr)
-                previous = current
-                return FrontPlan(dirty,selection=preview.bounds)
-            }
-            preview as Preview.Trace
+            val preview = packet.preview as? Preview.Trace ?: return null
             val style = preview.style
             val translucent = style.alpha < 1f || (style.pen.color ushr 24) < 255 ||
                 style.pen.brush == BrushType.DASHED // uninterrupted phase through incremental blocks
@@ -176,5 +155,28 @@ internal class FrontGeometry {
         }
 
         private companion object { const val BLOCK = 8 }
+    }
+}
+
+/** Damage for a moved selection in the View, independent of the incremental ink trail. */
+internal class SelectionGeometry {
+    private var active: Long? = null
+    private var previous: Bounds? = null
+    private var sequence = 0
+
+    fun begin(id: Long) {
+        active = id
+        previous = null
+        sequence = 0
+    }
+    fun end() { active = null }
+    fun plan(packet: Segment): FrontPlan? {
+        val drag = packet.preview as? Preview.Drag ?: return null
+        if (packet.gesture != active || drag.sequence <= sequence) return null
+        sequence = drag.sequence
+        val current = drag.bounds.expand(4f/packet.transform.scale)
+        val dirty = current.union(previous).snapOut(packet.transform)
+        previous = current
+        return FrontPlan(dirty,selection=drag.bounds)
     }
 }

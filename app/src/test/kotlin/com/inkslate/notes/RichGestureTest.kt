@@ -19,16 +19,25 @@ class RichGestureTest {
             val front = FrontGeometry().apply { begin(1) }
             fun preview() = Segment(1,ViewportTransform(),600f,800f,
                 input.preview(Vec2(400f,330f).sample(999)),false)
+            val damage = mutableListOf<Vec2>()
             repeat(50) {
                 input.append(Vec2(20f+it*4,20f+it*.04f).sample(it.toLong()))
-                assertNotNull(front.plan(preview()))
+                val packet = front.plan(preview())
+                assertNotNull(packet)
+                damage += packet!!.dirty.corners
             }
             val old = preview()
+            val late = preview()
             assertTrue(input.hold())
             val shape = preview()
-            val box = front.plan(shape)!!.dirty
+            // The last trace includes the complete forecast. Cancelling that front layer
+            // retires all of it, including any packet still queued when the shape takes over.
+            val box = Bounds.of(damage+front.plan(old)!!.dirty.corners)
             assertTrue(Vec2(20f,20f) in box && Vec2(400f,330f) in box)
+            assertNull(front.plan(shape))
+            front.end()
             assertNull(front.plan(old))
+            assertNull(front.plan(late))
             val line = (shape.preview as Preview.Object).element as ShapeElement
             assertEquals(ShapeKind.LINE,line.figure.kind)
             assertEquals(20f,line.figure.nodes.last().y,.001f)
