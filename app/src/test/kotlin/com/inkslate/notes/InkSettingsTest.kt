@@ -10,6 +10,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import com.inkslate.canvas.PageTemplate
 import com.inkslate.canvas.PaperSize
+import com.inkslate.canvas.BrushType
+import com.inkslate.canvas.Preset
 import com.inkslate.pdf.PdfQuality
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
@@ -25,6 +27,38 @@ import org.robolectric.annotation.Config
 class InkSettingsTest {
     private val app get() = RuntimeEnvironment.getApplication() as InkApplication
     private val prefs get() = app.getSharedPreferences("pens", Context.MODE_PRIVATE)
+
+    @Test fun threeFieldFavoritesSurviveNewMarkerFormatAndCorruptPreferencesFallBackSafely() {
+        val legacy = Preset(BrushType.HIGHLIGHTER,-128,13.5f)
+        val pen = Preset(BrushType.BALLPOINT,-600,2.5f)
+        prefs.edit {
+            putStringSet("favorites",setOf("HIGHLIGHTER|-128|13.5","BALLPOINT|-600|2.5","bad","DASHED|-1|NaN"))
+            putString("dock","floating")
+            putInt("dark",1)
+            putString("stylusOnly","false")
+            putString("brush.active","UNKNOWN")
+            putString("brush.FOUNTAIN_PEN","FOUNTAIN_PEN|-1|9999")
+            putFloat("brush.LASER",3f)
+        }
+        val marker = legacy.copy(markerOpacity=.15f)
+        InkSettings(prefs).use {
+            val box = it.readPen()
+            assertEquals(setOf(legacy,pen),box.favorites.toSet())
+            assertEquals(Preset(),box.preset)
+            assertEquals(BrushType.LASER.defaultPen(),it.remembered(BrushType.LASER))
+            assertTrue(box.stylusOnly)
+            assertFalse(it.dark)
+            assertEquals(Dock.TOP,it.dock)
+            it.savePen(box,box.copy(preset=marker,favorites=box.favorites+marker))
+        }
+        InkSettings(prefs).use {
+            assertEquals(setOf(legacy,pen,marker),it.readPen().favorites.toSet())
+            assertEquals(marker,it.readPen().preset)
+            assertEquals(.15f,marker.copy(markerOpacity=-5f).quantized().markerOpacity,0f)
+            assertEquals(.65f,marker.copy(markerOpacity=9f).quantized().markerOpacity,0f)
+            assertEquals(.38f,marker.copy(markerOpacity=Float.NaN).quantized().markerOpacity,0f)
+        }
+    }
 
     @Test fun pdfQualityDefaultsToHighPersistsAndTracksAnotherWindowWithoutChangingPalmPreferences() {
         InkSettings(prefs).use { first ->
@@ -75,6 +109,7 @@ class InkSettingsTest {
             }
             val life = EditorLifecycle()
             ComposePanel { Editor(model,requireNotNull(model.book),life) {} }.use { editor ->
+                editor.click("更多")
                 editor.click("设置")
                 editor.chosen("超清")
                 editor.click("标准")
@@ -155,6 +190,7 @@ class InkSettingsTest {
                     view.sendPointer(1120, ACTION_HOVER_MOVE, true, 86f to 102f)
                     assertEquals(1, view.rings().size)
                 }
+                it.click("更多")
                 it.changeSwitch(ToggleableState.On, ToggleableState.Off)
                 assertFalse(model.settings.showHover)
                 assertSame(view, it.inkView())

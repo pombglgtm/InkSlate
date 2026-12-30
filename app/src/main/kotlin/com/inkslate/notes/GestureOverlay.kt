@@ -10,6 +10,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 /** A normal window-buffered View above the SurfaceView. Only the UI thread touches its state. */
+@android.annotation.SuppressLint("ViewConstructor")
 internal class GestureOverlay(
     context: Context,
     private val recorded: (editing: Boolean) -> Unit,

@@ -4,7 +4,8 @@ import java.util.UUID
 import kotlin.math.*
 
 enum class Tool { INK, ERASER, LASSO }
-data class Preset(val brush: BrushType = BrushType.FOUNTAIN_PEN, val color: Int = 0xff18243a.toInt(), val width: Float = 4f)
+data class Preset(val brush: BrushType = BrushType.FOUNTAIN_PEN, val color: Int = 0xff18243a.toInt(),
+                  val width: Float = 4f, val markerOpacity: Float = .38f)
 data class PenBox(
     val tool: Tool = Tool.INK, val preset: Preset = Preset(), val eraser: EraseMode = EraseMode.STROKE,
     val stylusOnly: Boolean = true, val favorites: List<Preset> = emptyList()

@@ -22,11 +22,6 @@ internal fun NotebookModel.shortcut(event: KeyEvent,textFocus: Boolean): Boolean
     val shift = event.isShiftPressed
     val plain = !ctrl && !shift
     val pen = pane.tools
-    fun brush(type: BrushType,width: Float,color: Int = if (pen.preset.brush == BrushType.HIGHLIGHTER)
-        Preset().color else pen.preset.color) {
-        val next = if (pen.preset.brush == type) pen.preset else Preset(type,color,width)
-        setTools(pen.copy(tool=Tool.INK,preset=next))
-    }
     val action: () -> Unit = when {
         ctrl && key == KEYCODE_Z && !shift -> ({ edit { undo() } })
         ctrl && (key == KEYCODE_Y && !shift || key == KEYCODE_Z && shift) -> ({ edit { redo() } })
@@ -36,11 +31,11 @@ internal fun NotebookModel.shortcut(event: KeyEvent,textFocus: Boolean): Boolean
         })
         !plain -> return false
         else -> when (key) {
-            KEYCODE_1,KEYCODE_P -> ({ brush(BrushType.FOUNTAIN_PEN,4f) })
-            KEYCODE_2,KEYCODE_B -> ({ brush(BrushType.BALLPOINT,2.5f) })
-            KEYCODE_3,KEYCODE_H -> ({ brush(BrushType.HIGHLIGHTER,22f,HIGHLIGHT_YELLOW) })
-            KEYCODE_4,KEYCODE_D -> ({ brush(BrushType.DASHED,3f) })
-            KEYCODE_5,KEYCODE_L -> ({ brush(BrushType.LASER,4f,0xfff13355.toInt()) })
+            KEYCODE_1,KEYCODE_P -> ({ selectBrush(BrushType.FOUNTAIN_PEN) })
+            KEYCODE_2,KEYCODE_B -> ({ selectBrush(BrushType.BALLPOINT) })
+            KEYCODE_3,KEYCODE_H -> ({ selectBrush(BrushType.HIGHLIGHTER) })
+            KEYCODE_4,KEYCODE_D -> ({ selectBrush(BrushType.DASHED) })
+            KEYCODE_5,KEYCODE_L -> ({ selectBrush(BrushType.LASER) })
             KEYCODE_E -> ({ setTools(pen.copy(tool=Tool.ERASER)) })
             KEYCODE_S -> ({ setTools(pen.copy(tool=Tool.LASSO)) })
             KEYCODE_T -> ({ setTools(pen.copy(tool=Tool.LASSO)); rich?.placingText = true })

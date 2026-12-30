@@ -3,6 +3,7 @@ package com.inkslate.notes
 import android.os.Looper
 import android.view.MotionEvent.*
 import android.widget.Button
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.core.view.children
 import androidx.lifecycle.ViewModelProvider
@@ -208,8 +209,12 @@ class NotebookNavigationTest {
         await { !model.busy && model.active != null }
         fun ComposePanel.expect(add: Boolean, remove: Boolean, paper: Boolean) {
             idle()
-            for ((name, enabled) in listOf("加页" to add, "删页" to remove, "纸张模板" to paper))
+            click("更多")
+            val direction = if (model.continuous) "切换横向翻页" else "切换纵向连续滚动"
+            for ((name, enabled) in listOf("加页" to add, "删页" to remove, "纸张模板" to paper,
+                direction to add, "导出" to add))
                 assertEquals(name, enabled, SemanticsProperties.Disabled !in label(name))
+            click("关闭菜单")
         }
         val life = EditorLifecycle()
         ComposePanel { Editor(model, doc, life) {} }.use { editor ->
@@ -438,6 +443,50 @@ class NotebookNavigationTest {
         }
     }
 
+    @Test fun pdfAndPaperZoomChipUsesFitDeadZoneHidesInImmersiveAndAnimatesReset() {
+        for (ratio in listOf(.98f,1f,1.02f)) assertNull(zoomLabel(ratio*2,2f))
+        assertEquals(97,zoomLabel(1.94f,2f))
+        assertEquals(165,zoomLabel(3.3f,2f))
+        fun verify() {
+            InkViewHarness(model,lifecycle=model.life).use { h ->
+                val pane = checkNotNull(model.active)
+                val fit = pane.viewport
+                assertNull(model.zoomPercent)
+                h.pinch(1000)
+                val enlarged = pane.viewport.scale
+                assertTrue(enlarged > fit.scale)
+                val percent = checkNotNull(model.zoomPercent)
+                val caption = "$percent% · 复位"
+                ComposePanel { ZoomReset(model,model.life) }.use { ui ->
+                    ui.label(caption)
+                    model.immersive = true
+                    ui.idle()
+                    assertTrue(runCatching { ui.label(caption) }.isFailure)
+                    model.immersive = false
+                    ui.idle()
+                    assertTrue(ui.label(caption)[SemanticsActions.OnClick].action!!.invoke())
+                    // idleFor() can drain every nested Choreographer frame. Stop at the first movement.
+                    val clock = shadowOf(Looper.getMainLooper())
+                    var steps = 0
+                    while (pane.viewport.scale == enlarged && steps++ < 100) clock.runOneTask()
+                    assertTrue("fit=$fit enlarged=$enlarged mid=${pane.viewport} size=${pane.viewportSize}",
+                        pane.viewport.scale > fit.scale && pane.viewport.scale < enlarged)
+                    h.advance(240)
+                    ui.idle()
+                    assertEquals(fit,pane.viewport)
+                    assertNull(model.zoomPercent)
+                    assertTrue(runCatching { ui.label(caption) }.isFailure)
+                }
+            }
+        }
+        verify()
+        model.leave()
+        await { !model.busy && model.book == null }
+        model.create("Sheet",PaperSize.A4,600f,800f,PageTemplate.BLANK)
+        await { !model.busy && model.active != null }
+        verify()
+    }
+
     @Test fun resizeReleaseFenceHandlesLateDuplicateAndLostCallbacks() {
         InkViewHarness(model).use { h ->
             val old = h.current.apply { deferredRelease = true }
@@ -457,6 +506,8 @@ class NotebookNavigationTest {
             assertSame(stuck,h.current)
             val retry = h.view.children.filterIsInstance<Button>().single()
             assertTrue(retry.isShown)
+            assertFalse(h.view.veil.isShown)
+            assertNull(h.view.veil.snapshot)
             retry.performClick()
             h.advance()
             val live = h.current
@@ -474,29 +525,37 @@ class NotebookNavigationTest {
     @Test fun resizePendingWorkDiesWithSurfaceBackgroundZeroOrDetach() {
         val h = InkViewHarness(model)
         h.use {
+            h.resize(751,951,8)
             h.resize(750,950,8)
             h.destroySurface()
             h.advance(200)
-            assertEquals(1,h.history.size)
+            assertFalse(h.view.veil.isShown)
+            assertEquals(2,h.history.size)
             h.surfaceChanged(750,950,waitMs=0)
-            assertEquals(2,h.history.size)
-            h.surfaceChanged(740,940,waitMs=8)
-            h.surfaceChanged(0,0)
-            assertEquals(2,h.history.size)
-            h.resize(720,920)
             assertEquals(3,h.history.size)
+            h.surfaceChanged(740,940,waitMs=8)
+            h.surfaceChanged(732,932,waitMs=8)
+            h.surfaceChanged(0,0)
+            assertFalse(h.view.veil.isShown)
+            assertEquals(4,h.history.size)
+            h.resize(720,920)
+            assertEquals(5,h.history.size)
+            h.resize(711,911,8)
             h.resize(710,910,8)
             h.background()
             h.advance(500)
-            assertEquals(3,h.history.size)
+            assertFalse(h.view.veil.isShown)
+            assertEquals(6,h.history.size)
             h.foreground()
             h.advance(160)
-            assertEquals(4,h.history.size)
+            assertEquals(7,h.history.size)
             assertFalse(h.current.released)
+            h.resize(601,801,8)
             h.resize(600,800,8)
         }
         h.advance(3500)
-        assertEquals(4,h.history.size)
+        assertEquals(8,h.history.size)
+        assertNull(h.view.veil.snapshot)
         assertTrue(h.history.all { it.released })
     }
 
@@ -510,7 +569,8 @@ class NotebookNavigationTest {
             h.resize(720, 980)
             assertFalse("no commit to the outgoing Surface", old.commits.contains(true))
             assertTrue(old.released)
-            assertEquals(0, old.inkAtRelease)
+            assertEquals(1, old.inkAtRelease)
+            assertTrue(old.coveredAtRelease)
             assertEquals(2, h.history.size)
             assertEquals(720 to 980, h.current.width to h.current.height)
             assertEquals(listOf(false), h.current.commits)
@@ -572,7 +632,8 @@ class NotebookNavigationTest {
                 assertEquals(1, pane.scene.elements.size)
             }
             assertEquals(5, h.history.size)
-            assertEquals(0, h.history.first().inkAtRelease)
+            assertEquals(1, h.history.first().inkAtRelease)
+            assertFalse(h.history.first().commits.contains(true))
             h.event(1020, ACTION_UP, true, 180f to 212f)
             val stroke = pane.scene.elements.single() as StrokeElement
             assertEquals(listOf(1000L, 1010L), stroke.points.map { it.timestampMs })

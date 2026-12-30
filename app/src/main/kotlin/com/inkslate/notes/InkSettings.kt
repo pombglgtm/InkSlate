@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
+import com.inkslate.canvas.*
 import com.inkslate.pdf.PdfQuality
 import java.io.Closeable
 
@@ -25,11 +26,60 @@ internal enum class SideAction(val title: String) {
 }
 
 /** Per-window Compose state, shared on disk. Palm rejection is not a visual preference. */
-internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
+internal class InkSettings(private val prefs: SharedPreferences,
+                           private val penChanged: (PenBox) -> Unit = {}) : Closeable {
     private companion object {
         const val HOVER = "showStylusHover"
         const val QUALITY = "pdfQuality"
         const val HOLD = "holdToShape"
+        const val DARK = "dark"
+        const val DOCK = "dock"
+        const val STYLUS = "stylusOnly"
+        const val ACTIVE = "brush.active"
+        const val PREVIOUS = "brush.previous"
+        const val FAVORITES = "favorites"
+    }
+
+    private fun readDock() = Dock.entries.find { it.name == prefs.all[DOCK] } ?: Dock.TOP
+    var dark by mutableStateOf(prefs.all[DARK] as? Boolean ?: false)
+        private set
+    var dock by mutableStateOf(readDock())
+        private set
+    fun changeDark(value: Boolean) { prefs.edit { putBoolean(DARK,value) } }
+    fun changeDock(value: Dock) { prefs.edit { putString(DOCK,value.name) } }
+
+    private fun readBrush(key: String,fallback: BrushType) =
+        BrushType.entries.find { it.name == prefs.all[key] } ?: fallback
+
+    fun remembered(type: BrushType) = decodePen(prefs.all["brush.$type"],memory=true)?.takeIf {
+        it.brush == type
+    } ?: type.defaultPen()
+
+    fun previous(): Preset {
+        val active = readBrush(ACTIVE,BrushType.FOUNTAIN_PEN)
+        val fallback = if (active == BrushType.BALLPOINT) BrushType.FOUNTAIN_PEN else BrushType.BALLPOINT
+        return remembered(readBrush(PREVIOUS,fallback).takeUnless { it == active } ?: fallback)
+    }
+
+    fun readPen() = PenBox(
+        preset=remembered(readBrush(ACTIVE,BrushType.FOUNTAIN_PEN)),
+        stylusOnly=prefs.all[STYLUS] as? Boolean ?: true,
+        favorites=(prefs.all[FAVORITES] as? Set<*>)?.filterIsInstance<String>()?.sorted()
+            ?.mapNotNull { decodePen(it) }?.distinct().orEmpty()
+    )
+
+    fun savePen(old: PenBox,next: PenBox) {
+        if (old.preset == next.preset && old.stylusOnly == next.stylusOnly && old.favorites == next.favorites) return
+        prefs.edit {
+            if (old.preset != next.preset) {
+                val type = next.preset.brush
+                if (type != old.preset.brush) putString(PREVIOUS,old.preset.brush.name)
+                putString(ACTIVE,type.name)
+                putString("brush.$type",next.preset.encodePen())
+            }
+            if (old.stylusOnly != next.stylusOnly) putBoolean(STYLUS,next.stylusOnly)
+            if (old.favorites != next.favorites) putStringSet(FAVORITES,next.favorites.map { it.encodePen() }.toSet())
+        }
     }
 
     private fun readSide() = SideAction.entries.find { it.name == prefs.all["stylusPrimary"] } ?: SideAction.ERASE
@@ -55,6 +105,9 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
         private set
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == DARK || key == null) dark = prefs.all[DARK] as? Boolean ?: false
+        if (key == DOCK || key == null) dock = readDock()
+        if (key == null || key == STYLUS || key == FAVORITES || key.startsWith("brush.")) penChanged(readPen())
         if (key == "stylusPrimary" || key == null) side = readSide()
         if (key == HOVER || key == null) showHover = readHover()
         if (key == QUALITY || key == null) pdfQuality = readQuality()
@@ -83,9 +136,12 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
 @Composable internal fun SettingsAction(settings: InkSettings) {
     var open by rememberSaveable { mutableStateOf(false) }
     Action(Icons.Default.Settings, "设置") { open = true }
-    if (!open) return
+    if (open) SettingsDialog(settings) { open = false }
+}
+
+@Composable internal fun SettingsDialog(settings: InkSettings,close: () -> Unit) {
     AlertDialog(
-        onDismissRequest = { open = false },
+        onDismissRequest = close,
         title = { Text("设置") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -148,13 +204,13 @@ internal class InkSettings(private val prefs: SharedPreferences) : Closeable {
                 Text("按住侧键落笔会临时切换，悬停时单击可锁定。",style=MaterialTheme.typography.bodySmall)
                 LocalBackup.current?.let { actions ->
                     HorizontalDivider(Modifier.padding(vertical=8.dp))
-                    TextButton({ open=false; actions.save(null) }) { Text("整库备份（导出 .zip）") }
-                    TextButton({ open=false; actions.restore() }) { Text("从备份恢复（导入 .zip）") }
+                    TextButton({ close(); actions.save(null) }) { Text("整库备份（导出 .zip）") }
+                    TextButton({ close(); actions.restore() }) { Text("从备份恢复（导入 .zip）") }
                 }
                 Text("内存不足时会自动降低清晰度。仅影响屏幕显示。", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
-        confirmButton = { TextButton(onClick = { open = false }) { Text("完成") } }
+        confirmButton = { TextButton(onClick = close) { Text("完成") } }
     )
 }

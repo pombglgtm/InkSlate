@@ -19,6 +19,11 @@ internal class PageStrip(val sizes: List<Vec2>) {
     fun distance(from: Int, to: Int) = (tops[to] - tops[from]).toFloat()
 }
 
+internal fun zoomLabel(scale: Float,fit: Float): Int? {
+    val ratio = scale / fit
+    return if (!ratio.isFinite() || ratio in .98f..1.02f) null else (ratio*100).roundToInt()
+}
+
 /** Shared geometry for displayed pages, pointer hit testing and reflow. */
 internal class PageLayout(
     val window: Vec2,

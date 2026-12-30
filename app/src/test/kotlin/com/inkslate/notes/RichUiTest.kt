@@ -50,10 +50,20 @@ class RichUiTest {
             assertEquals("DOTTED",model.pages.single().template)
         }
         val lifecycle = EditorLifecycle()
-        ComposePanel { Editor(model,model.book!!,lifecycle) {} }.use { ui ->
+        ComposePanel { Editor(model,model.book!!,lifecycle) { fail("Empty board cannot export") } }.use { ui ->
             ui.click("回原点")
             ui.click("适配内容")
             ui.label("插入图片")
+            for (label in listOf("按内容导出 PDF","按内容导出 PNG")) {
+                ui.click("更多")
+                assertTrue(runCatching { ui.label("加页") }.isFailure)
+                ui.click("导出")
+                assertTrue(runCatching { ui.label(Output.STRIP.label) }.isFailure)
+                ui.click(label)
+                assertEquals("画布为空，请先添加内容",model.message)
+                model.dismissNotice()
+            }
+            ui.click("更多")
             ui.click("设置")
             ui.click("一笔成形")
             ui.click("完成")

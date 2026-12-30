@@ -36,12 +36,12 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     internal val catalog get() = dao
     internal val scope get() = viewModelScope
     private val epoch = host.store.generation
-    internal var previousBrush = Preset(BrushType.BALLPOINT,width=2.5f)
+    internal val previousBrush get() = settings.previous()
     private val dao = host.library.dao()
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = host.getSharedPreferences("pens",Context.MODE_PRIVATE)
     internal val palette = InkPalette(prefs)
-    internal val settings = InkSettings(prefs)
+    internal val settings = InkSettings(prefs,::applyPenPreferences)
     private val writer = PageWriter(io,{ doc,scene -> host.store.save(epoch,doc,scene) }) { e ->
         viewModelScope.launch {
             // drain() notifies observers before completing its save barrier. For a jump,
@@ -88,7 +88,10 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             readingMode = value
             sessions.values.forEach { it.continuous = value }
         }
-    var dark by mutableStateOf(false)
+    var dark: Boolean
+        get() = settings.dark
+        set(value) { if (value != settings.dark) settings.changeDark(value) }
+    internal var zoomPercent by mutableStateOf<Int?>(null)
     var immersive by mutableStateOf(false)
     var revision by mutableIntStateOf(0)
         private set
@@ -110,12 +113,19 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         if (message == navigationError) message = null
         navigationError = null
     }
-    private var tools = PenBox(favorites = prefs.getStringSet("favorites",emptySet()).orEmpty().sorted().mapNotNull {
-        runCatching {
-            val parts = it.split('|')
-            Preset(BrushType.valueOf(parts[0]),parts[1].toInt(),parts[2].toFloat()).quantized()
-        }.getOrNull()
-    }.distinct())
+    private var tools = settings.readPen()
+
+    private fun applyPenPreferences(shared: PenBox) {
+        val next = shared.copy(tool=tools.tool,eraser=tools.eraser)
+        if (tools == next) return
+        if (life.writing && (tools.preset != next.preset || tools.stylusOnly != next.stylusOnly)) life.finishInput()
+        tools = next
+        sessions.values.forEach { it.tools = next }
+        refresh()
+    }
+
+    internal fun selectBrush(type: BrushType) =
+        setTools(tools.copy(tool=Tool.INK,preset=settings.remembered(type)))
     val active get() = sessionAt(index)
     fun sessionAt(i: Int) = pages.getOrNull(i)?.let { sessions[it.id] }
     fun isDamaged(i: Int) = pages.getOrNull(i)?.id in damaged
@@ -322,7 +332,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         }
         book = doc
         renderers(1)
-        continuous = !infinite && prefs.getBoolean("continuous."+doc.id,true)
+        continuous = !infinite && (prefs.all["continuous."+doc.id] as? Boolean ?: true)
         select(0)
     }
     private var shares = 0
@@ -558,14 +568,11 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         rich?.placingText = false
         rich?.crop = null
         val next = requested.normalized()
-        if (next.favorites != tools.favorites) {
-            val encoded = next.favorites.map { "${it.brush}|${it.color}|${it.width}" }.toSet()
-            prefs.edit().putStringSet("favorites",encoded).apply()
-        }
-        if (next.preset != tools.preset) previousBrush = tools.preset
+        val old = tools
         rich?.capturing = false
         tools = next
         sessions.values.forEach { it.tools = next }
+        settings.savePen(old,next)
         refresh()
     }
     fun edit(change: DocumentPaneSession.() -> Unit) {

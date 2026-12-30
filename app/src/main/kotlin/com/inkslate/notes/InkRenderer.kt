@@ -208,7 +208,7 @@ internal class InkRenderer(
         }
     }
 
-    private fun drawScene(canvas: Canvas, bufferWidth: Int, bufferHeight: Int, snapshot: Frame) {
+    internal fun drawScene(canvas: Canvas, bufferWidth: Int, bufferHeight: Int, snapshot: Frame) {
         canvas.drawColor(if (snapshot.dark) 0xff10151b.toInt() else 0xffe4eaed.toInt())
         for (sheet in snapshot.sheets) {
             val tr = sheet.transform

@@ -77,6 +77,27 @@ class ZoomInkViewTest {
         }
     }
 
+    @Test fun rotatingReaderAndDockRequireTheirOwnNewFrameToUncover() = views(PDF_DOCUMENT) { upper,dock ->
+        val oldUpper = upper.current
+        val oldDock = dock.current
+        upper.resize(670,900,0)
+        dock.resize(670,340,0)
+        assertTrue(oldUpper.coveredAtRelease && oldDock.coveredAtRelease)
+        assertNotSame(oldUpper,upper.current)
+        assertNotSame(oldDock,dock.current)
+        oldUpper.present()
+        oldDock.present()
+        upper.advance(0)
+        assertTrue(upper.view.veil.isShown && dock.view.veil.isShown)
+        upper.current.present()
+        upper.advance(0)
+        assertFalse(upper.view.veil.isShown)
+        assertTrue(dock.view.veil.isShown)
+        dock.current.present()
+        upper.advance(0)
+        assertFalse(dock.view.veil.isShown)
+    }
+
     private fun checkWriting(upper: InkViewHarness,dock: InkViewHarness) {
         val top = pane.viewport
         val target = zoom.box!!

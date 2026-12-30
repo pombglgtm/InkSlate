@@ -1,19 +1,59 @@
 package com.inkslate.notes
 
 import android.content.Context
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.ViewGroup
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
+import androidx.core.view.descendants
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33], qualifiers = "w600dp-h900dp")
 class ColorPickerUiTest {
     private val prefs get() = RuntimeEnvironment.getApplication().getSharedPreferences("pens", Context.MODE_PRIVATE)
+
+    @Test fun draggingSaturationAndValueInsideScrollableMixerUpdatesHexAndSave() {
+        val picks = mutableListOf<Int>()
+        InkPalette(prefs).use { palette ->
+            ComposePanel {
+                InkColorPicker("颜色与粗细",0xffff0000.toInt(),palette,{}, { picks.add(it) })
+            }.use { panel ->
+                panel.click("调色与输入色值")
+                panel.edit { panel.label("色相滑块")[SemanticsActions.SetProgress].action!!(240f) }
+                val root = ShadowDialog.getLatestDialog().window!!.decorView as ViewGroup
+                val host = root.descendants.filterIsInstance<ViewRootForTest>().first()
+                fun nodes(n: SemanticsNode): List<SemanticsNode> = listOf(n)+n.children.flatMap(::nodes)
+                val box = nodes(host.semanticsOwner.rootSemanticsNode).single {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("饱和度与明度") == true
+                }.boundsInRoot
+                val down = SystemClock.uptimeMillis()
+                fun send(action: Int,x: Float,y: Float) {
+                    val e = MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,
+                        box.left+box.width*x,box.top+box.height*y,0)
+                    try { host.view.dispatchTouchEvent(e) } finally { e.recycle() }
+                    panel.idle()
+                }
+                send(MotionEvent.ACTION_DOWN,.5f,.5f)
+                panel.label("颜色预览 #404080")
+                send(MotionEvent.ACTION_MOVE,.75f,.25f)
+                send(MotionEvent.ACTION_UP,.75f,.25f)
+                panel.label("颜色预览 #3030BF")
+                assertEquals("#3030BF",panel.find { SemanticsActions.SetText in it }[SemanticsProperties.EditableText].text)
+                panel.click("保存并使用")
+                assertEquals(listOf(0xff3030bf.toInt()),picks)
+                assertEquals(picks,palette.custom)
+            }
+        }
+    }
 
     @Test fun mixerValidatesInputAndSavesTheSliderPreviewExactlyOnce() {
         val picks = mutableListOf<Int>()
@@ -32,10 +72,11 @@ class ColorPickerUiTest {
                 assertTrue(palette.custom.isEmpty())
                 enter("#1266af")
                 panel.label("颜色预览 #1266AF")
-                panel.edit { panel.label("蓝色通道")[SemanticsActions.SetProgress].action!!(57f) }
-                panel.label("颜色预览 #126639")
+                panel.label("饱和度与明度")
+                panel.edit { panel.label("色相滑块")[SemanticsActions.SetProgress].action!!(120f) }
+                panel.label("颜色预览 #12AF12")
                 panel.click("保存并使用")
-                assertEquals(listOf(0xff126639.toInt()), picks)
+                assertEquals(listOf(0xff12af12.toInt()), picks)
                 assertEquals(picks, palette.custom)
                 assertEquals(1, closed)
             }

@@ -48,9 +48,8 @@ import kotlinx.coroutines.*
 }
 
 @Composable internal fun DocumentTools(model: NotebookModel, doc: DocumentEntity,
-    launch: (Output) -> Unit, finishInput: () -> Unit) {
+    finishInput: () -> Unit) {
     var panel by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
-    var export by remember { mutableStateOf(false) }
     if (!model.infinite) Action(Icons.Default.GridView, "页面与目录", enabled = !model.busy) {
         finishInput()
         model.clearNavigationError()
@@ -85,28 +84,6 @@ import kotlinx.coroutines.*
         finishInput()
         model.clearNavigationError()
         panel = "search"
-    }
-    Box {
-        Action(Icons.Default.FileUpload, "导出", enabled = !model.busy) { export = true }
-        val backup = LocalBackup.current
-        DropdownMenu(export, { export = false }) {
-            if (backup != null) DropdownMenuItem({ Text("导出单本备份（.zip）") },{
-                export=false
-                finishInput()
-                backup.save(doc)
-            })
-            Output.entries.filterNot { model.infinite && it == Output.STRIP }.forEach { output ->
-                val label = if (!model.infinite) output.label else
-                    if (output == Output.VECTOR) "按内容导出 PDF" else "按内容导出 PNG"
-                DropdownMenuItem({ Text(label) }, {
-                    export = false
-                    finishInput()
-                    if (model.infinite && model.active?.scene?.contentBounds() == null)
-                        model.message = "画布为空，请先添加内容"
-                    else launch(output)
-                })
-            }
-        }
     }
     val current = panel ?: return
     val close = { panel = null }
@@ -270,6 +247,87 @@ private fun flatten(nodes: List<PdfOutlineNode>, depth: Int = 0): List<Pair<Int,
             ListItem(supportingContent = { Text(hit.snippet, maxLines = 4, overflow = TextOverflow.Ellipsis) },
                 modifier = Modifier.clickable { model.jump(hit) }) {
                 Text(if (hit.textIndex == null) "$page · PDF 原文" else "$page · 文本框")
+            }
+        }
+    }
+}
+
+private enum class MenuPage(val label: String) {
+    MAIN("更多"), TEMPLATE("纸张模板"), EXPORT("导出"), SETTINGS("设置")
+}
+
+@Composable internal fun MoreTools(model: NotebookModel,doc: DocumentEntity,launch: (Output) -> Unit,
+                                   finishInput: () -> Unit) {
+    var menu by remember(doc.id) { mutableStateOf<MenuPage?>(null) }
+    var removing by remember(doc.id) { mutableStateOf<Int?>(null) }
+    val index = model.index
+    val total = model.pages.size
+    val paper = model.pages.getOrNull(index)
+    val canChangePaper = !model.busy && paper != null && paper.sourcePdfPageIndex == null
+    val backup = LocalBackup.current
+    Action(Icons.Default.MoreHoriz,"更多") { finishInput(); menu = MenuPage.MAIN }
+    removing?.let { page ->
+        if (!model.busy && total > 1 && page == index) ConfirmDelete("删除第 ${page+1} 页？",
+            { removing=null }) { removing=null; model.deletePage(page) }
+    }
+    val page = menu ?: return
+    if (page == MenuPage.SETTINGS) {
+        SettingsDialog(model.settings) { menu = null }
+        return
+    }
+    fun close() { menu = null }
+    fun back() { menu = if (page == MenuPage.MAIN) null else MenuPage.MAIN }
+    Dialog(onDismissRequest=::back,properties=DialogProperties(usePlatformDefaultWidth=false)) {
+        Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Spacer(Modifier.matchParentSize().clickable { close() })
+            Surface(Modifier.align(Alignment.TopEnd).padding(12.dp).widthIn(max=300.dp).fillMaxWidth(),
+                shape=MaterialTheme.shapes.large,tonalElevation=6.dp) {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical=6.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(start=16.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Text(page.label,Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                        Action(Icons.Default.Close,"关闭菜单",click=::close)
+                    }
+                    HorizontalDivider()
+                    when (page) {
+                        MenuPage.MAIN -> {
+                            if (!model.infinite) {
+                                DropdownMenuItem({Text("加页")},{ close(); model.addPage() },enabled=!model.busy)
+                                DropdownMenuItem({Text("删页")},{ close(); removing=index },enabled=!model.busy && total>1)
+                                DropdownMenuItem({Text(if (model.continuous) "切换横向翻页" else "切换纵向连续滚动")},
+                                    { close(); model.toggleLayout() },enabled=!model.busy)
+                            }
+                            DropdownMenuItem({Text("纸张模板")},{ menu=MenuPage.TEMPLATE },enabled=canChangePaper,
+                                trailingIcon={Icon(Icons.Default.ChevronRight,null)})
+                            DropdownMenuItem({Text("切换护眼模式")},{ model.dark=!model.dark; close() },
+                                trailingIcon={ if (model.dark) Icon(Icons.Default.Check,null) })
+                            HorizontalDivider()
+                            DropdownMenuItem({Text("导出")},{ menu=MenuPage.EXPORT },enabled=!model.busy,
+                                trailingIcon={Icon(Icons.Default.ChevronRight,null)})
+                            if (backup != null) DropdownMenuItem({Text("导出单本备份（.zip）")},
+                                { close(); backup.save(doc) },enabled=!model.busy)
+                            DropdownMenuItem({Text("设置")},{ menu=MenuPage.SETTINGS })
+                        }
+                        MenuPage.TEMPLATE -> PageTemplate.entries.filterNot {
+                            model.infinite && it == PageTemplate.CORNELL
+                        }.forEach { template ->
+                            DropdownMenuItem({Text(templateLabels[template.ordinal])},
+                                { close(); model.template(template) }, enabled=canChangePaper,
+                                trailingIcon={ if (paper?.template == template.name) Icon(Icons.Default.Check,null) })
+                        }
+                        MenuPage.EXPORT -> Output.entries.filterNot { model.infinite && it == Output.STRIP }.forEach { output ->
+                            val label = if (!model.infinite) output.label else
+                                if (output == Output.VECTOR) "按内容导出 PDF" else "按内容导出 PNG"
+                            DropdownMenuItem({Text(label)},{
+                                close()
+                                if (model.infinite && model.active?.scene?.contentBounds() == null)
+                                    model.message = "画布为空，请先添加内容"
+                                else launch(output)
+                            },enabled=!model.busy)
+                        }
+                        MenuPage.SETTINGS -> Unit
+                    }
+                    if (page != MenuPage.MAIN) TextButton(onClick=::back) { Text("返回更多") }
+                }
             }
         }
     }

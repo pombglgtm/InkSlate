@@ -52,7 +52,9 @@ internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock:
     val history = mutableListOf<Buffers>()
     val current get() = history.last()
     val view = InkView(screen.get(), surface) { child, painter ->
-        Buffers(painter, child.width, child.height).also(history::add)
+        Buffers(painter, child.width, child.height) {
+            (child.parent as InkView).veil.visibility == View.VISIBLE
+        }.also(history::add)
     }
     init {
         view.bind(model, lifecycle,dock)
@@ -63,13 +65,14 @@ internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock:
         }
     }
 
-    class Buffers(val painter: InkRenderer, val width: Int, val height: Int) : InkBuffers {
+    class Buffers(val painter: InkRenderer, val width: Int, val height: Int, val covered: () -> Boolean) : InkBuffers {
         val tickets = mutableListOf<Long>()
         val commits = mutableListOf<Boolean>()
         val previews = mutableListOf<Segment>()
         val frames = mutableListOf<Frame>()
         var released = false
         var inkAtRelease: Int? = null
+        var coveredAtRelease = false
         var fail = false
         override fun front(segment: Segment) {
             check(!released)
@@ -88,6 +91,7 @@ internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock:
         var completion: (() -> Unit)? = null
         override fun release(done: () -> Unit) {
             check(!released)
+            coveredAtRelease = covered()
             inkAtRelease = painter.frame.sheets.firstOrNull()?.pane?.scene?.elements?.size
             released = true
             if (deferredRelease) completion = done else done()

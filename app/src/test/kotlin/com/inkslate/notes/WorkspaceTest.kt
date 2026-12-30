@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -202,18 +203,183 @@ class WorkspaceTest {
                     right.resize(799-i,1080,8)
                 }
                 println("resize 120x8ms creates=${views.map { it.history.size }} releases=${views.map { h -> h.history.count { it.released } }}")
-                assertEquals(listOf(1,1),views.map { it.history.size })
-                assertTrue(views.all { it.current.released && true !in it.current.commits })
-                left.advance(130)
                 assertEquals(listOf(2,2),views.map { it.history.size })
+                assertTrue(views.all { it.history.all { previous -> previous.released && true !in previous.commits } })
+                assertTrue(views.all { it.view.veil.isShown })
+                left.advance(130)
+                assertEquals(listOf(3,3),views.map { it.history.size })
                 assertEquals(listOf(920,680),views.map { it.current.width })
                 assertTrue(views.all { it.current.commits == listOf(false) })
                 val stroke = a.active!!.scene.elements.single() as StrokeElement
                 assertEquals(listOf(1000L,1010L),stroke.points.map { it.timestampMs })
                 views.forEach { it.current.present() }
                 left.advance(3100)
-                assertTrue(views.all { it.history.size == 2 && !it.current.released })
+                assertTrue(views.all { it.history.size == 3 && !it.current.released && !it.view.veil.isShown })
             }
+        }
+    }
+
+    @Test fun isolatedResizeRebuildsAsSoonAsOldBuffersRetire() {
+        val note = create("resize")
+        InkViewHarness(note).use { h ->
+            val old = h.current
+            old.present()
+            h.advance()
+            assertFalse(h.view.veil.isShown)
+            h.resize(720,980,0)
+            println("isolated t=0 retired=${old.released} created=${h.history.size}")
+            assertTrue(old.released)
+            assertTrue(old.coveredAtRelease)
+            assertTrue(h.view.veil.isShown)
+            val snapshot = checkNotNull(h.view.veil.snapshot)
+            assertEquals(2,h.history.size)
+            assertEquals(1,h.current.tickets.size)
+            old.present()
+            h.advance(30)
+            assertSame(snapshot,h.view.veil.snapshot)
+            h.current.present()
+            h.advance(0)
+            assertFalse(h.view.veil.isShown)
+            assertNull(h.view.veil.snapshot)
+            assertFalse(snapshot.isRecycled)
+        }
+    }
+
+    @Test fun resizeTimesOutAt900msAndNeverAllocatesDuringLostRelease() {
+        val note = create("no release")
+        val h = InkViewHarness(note)
+        h.use {
+            val old = h.current.apply { deferredRelease = true }
+            old.present()
+            h.advance()
+            h.surfaceChanged(740,1000,waitMs=0)
+            h.advance(899)
+            assertTrue(h.view.veil.isShown)
+            h.advance(1)
+            assertFalse(h.view.veil.isShown)
+            assertNull(h.view.veil.snapshot)
+            h.advance(2010)
+            h.resize(710,1000,8)
+            h.resize(700,1000,120)
+            assertEquals(1,h.history.size)
+            val retry = (0 until h.view.childCount).map { h.view.getChildAt(it) }
+                .filterIsInstance<android.widget.Button>().single()
+            assertTrue(retry.isShown)
+            assertFalse(h.view.veil.isShown)
+            retry.performClick()
+            h.advance()
+            assertEquals(2,h.history.size)
+            old.completion!!()
+            h.current.present()
+            h.advance()
+            assertEquals(2,h.history.size)
+            h.resize(680,990,0)
+            assertTrue(h.view.veil.isShown)
+        }
+        assertNull(h.view.veil.snapshot)
+        assertEquals(View.INVISIBLE,h.view.veil.visibility)
+    }
+
+    @Test fun keyboardBrushRoundTripPreservesEachWidthAndColor() {
+        val note = create("brush")
+        val pen = Preset(BrushType.FOUNTAIN_PEN,Color.RED,7.5f)
+        note.setTools(PenBox(preset=pen))
+        assertTrue(note.shortcut(KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_H),false))
+        assertTrue(note.shortcut(KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_P),false))
+        println("keyboard roundtrip=${note.active!!.tools.preset}")
+        assertEquals(pen,note.active!!.tools.preset)
+    }
+
+    @Test fun splitEditorsShareEyeModeAndInputPreferenceWithoutSharingScenes() {
+        val (a,b) = split()
+        a.dark = true
+        a.setTools(a.active!!.tools.copy(stylusOnly=false))
+        println("other pane dark=${b.dark} stylusOnly=${b.active!!.tools.stylusOnly}")
+        assertTrue(b.dark)
+        assertFalse(b.active!!.tools.stylusOnly)
+        assertNotSame(a.active!!.scene,b.active!!.scene)
+        assertNotSame(a.active!!.history,b.active!!.history)
+    }
+
+    @Test fun fiveBrushMemoriesSurviveRestartAndTemporarySideDoesNotOverwriteTheActivePen() {
+        val (a,b) = split()
+        space.focus(a)
+        val prefs = app.getSharedPreferences("pens",0)
+        val pens = BrushType.entries.mapIndexed { i,type ->
+            Preset(type,Color.rgb(10+i,70+i,100+i),i+2.5f,if (type==BrushType.HIGHLIGHTER) .62f else .38f)
+        }
+        for (pen in pens) a.setTools(a.active!!.tools.copy(preset=pen))
+        for ((i,pen) in pens.withIndex()) {
+            assertTrue(key(KeyEvent.KEYCODE_1+i))
+            assertEquals(pen,a.active!!.tools.preset)
+            assertEquals(pen,b.active!!.tools.preset)
+        }
+        assertTrue(key(KeyEvent.KEYCODE_H))
+        assertTrue(key(KeyEvent.KEYCODE_P))
+        a.settings.changeSide(SideAction.PREVIOUS)
+        InkViewHarness(a,lifecycle=a.life).use { h ->
+            h.sideSample(100,ACTION_DOWN)
+            h.sideSample(130,ACTION_MOVE)
+            h.sideSample(160,ACTION_UP)
+            val stroke = a.active!!.scene.elements.single() as StrokeElement
+            assertEquals(pens[2].color,stroke.colorArgb)
+            assertEquals(.62f,stroke.alpha,0f)
+            assertEquals(pens.first(),a.settings.readPen().preset)
+        }
+        a.setTools(a.sideTools(a.active!!.tools,true))
+        assertEquals(pens[2],b.active!!.tools.preset)
+        a.toggleLayout()
+        settled()
+        a.dark = true
+        a.setTools(a.active!!.tools.copy(stylusOnly=false))
+        for (dock in Dock.entries) {
+            a.settings.changeDock(dock)
+            assertEquals(dock,b.settings.dock)
+            InkSettings(prefs).use { restored ->
+                assertEquals(dock,restored.dock)
+                assertTrue(restored.dark)
+                assertFalse(restored.readPen().stylusOnly)
+                assertEquals(pens,BrushType.entries.map(restored::remembered))
+                assertEquals(pens[2],restored.readPen().preset)
+                assertEquals(pens.first(),restored.previous())
+            }
+        }
+        assertFalse(prefs.getBoolean("continuous."+a.book!!.id,true))
+        assertTrue(b.continuous)
+    }
+
+    @Test @Config(qualifiers="w420dp-h840dp")
+    fun quickPensChangeOnFirstTapReopenSelectedColorAndSyncMarkerOpacity() {
+        val note = create("tools")
+        val pane = note.active!!
+        ComposePanel { Editor(note,note.book!!,note.life) {} }.use { ui ->
+            for (color in listOf("#18243A","#225DD4","#C63D48","#FFBF25")) ui.label("快捷颜色 $color")
+            ui.click("快捷颜色 #225DD4")
+            ui.click("快捷粗细 8")
+            val pen = pane.tools.preset
+            assertEquals(Preset(color=0xff225dd4.toInt(),width=8f),pen)
+            ui.click("快捷颜色 #225DD4")
+            ui.label("调色与输入色值")
+            ui.click("关闭取色器")
+            ui.click("荧光笔")
+            ui.click("快捷粗细 32")
+            ui.click("颜色与粗细")
+            for (percent in listOf(15,65)) {
+                ui.edit { ui.label("荧光笔透明度")[SemanticsActions.SetProgress].action!!(percent.toFloat()) }
+                ui.label("荧光笔透明度  $percent%")
+                assertEquals(percent/100f,pane.tools.preset.markerOpacity,0f)
+            }
+            ui.click("朱红 #C63D48")
+            assertEquals(.65f,pane.tools.preset.markerOpacity,0f)
+            ui.click("压感钢笔")
+            assertEquals(pen,pane.tools.preset)
+            ui.click("荧光笔")
+            assertEquals(Preset(BrushType.HIGHLIGHTER,0xffc63d48.toInt(),32f,.65f),pane.tools.preset)
+            ui.click("仅手写笔，点击允许手指书写")
+            ui.click("更多")
+            ui.click("切换护眼模式")
+            assertTrue(note.dark)
+            assertFalse(note.settings.readPen().stylusOnly)
         }
     }
 

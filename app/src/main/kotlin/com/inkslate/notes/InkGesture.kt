@@ -51,7 +51,10 @@ internal class InkGesture(
     val editedId get() = drag?.start?.id
     private val radius = 13f*unit
     private val style = when (tool) {
-        Tool.INK -> InkStyle(brush,if (brush.brush == BrushType.HIGHLIGHTER) .38f else 1f)
+        Tool.INK -> if (brush.brush == BrushType.HIGHLIGHTER)
+            InkStyle(brush.copy(color=brush.color or 0xff000000.toInt()),
+                brush.markerOpacity.takeIf { it.isFinite() }?.coerceIn(.15f,.65f) ?: .38f)
+        else InkStyle(brush,1f)
         Tool.ERASER -> InkStyle(Preset(BrushType.BALLPOINT,0xff7998ae.toInt(),2*radius),.32f)
         Tool.LASSO -> InkStyle(Preset(BrushType.BALLPOINT,0xff3689ef.toInt(),1.5f*density/scale),1f)
     }

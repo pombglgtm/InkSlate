@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ColorCodeTest {
+    @Test fun hsvRoundTripsOpaqueColorsIncludingGreysWrapAndBoundaries() {
+        for (r in 0..255 step 5) for (g in 0..255 step 5) for (b in 0..255 step 5) {
+            val rgb = 0xff000000.toInt() or (r shl 16) or (g shl 8) or b
+            assertEquals(rgb,hsvToRgb(rgbToHsv(rgb)))
+        }
+        assertEquals("#FF0000",rgbHex(hsvToRgb(Hsv(360f,1f,1f))))
+        assertEquals("#0000FF",rgbHex(hsvToRgb(Hsv(-120f,1f,1f))))
+        assertEquals("#000000",rgbHex(hsvToRgb(Hsv(87f,1f,-1f))))
+        assertEquals("#FFFFFF",rgbHex(hsvToRgb(Hsv(80f,-1f,2f))))
+        assertEquals("#008080",rgbHex(hsvToRgb(Hsv(180f,1f,.5f))))
+    }
+
     @Test fun onlyHashAndSixAsciiHexDigitsProduceOpaqueSrgb() {
         assertEquals(0xff000000.toInt(), parseRgb("#000000"))
         assertEquals(-1, parseRgb("#ffffff"))

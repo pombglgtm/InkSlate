@@ -18,18 +18,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.semantics.selected
+import kotlin.math.roundToInt
 import com.inkslate.canvas.*
 import com.inkslate.storage.DocumentEntity
 
-private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT("左边"),RIGHT("右边") }
+internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT("左边"),RIGHT("右边") }
 
 @Composable internal fun Editor(model: NotebookModel,doc: DocumentEntity,lifecycle: EditorLifecycle,
     export: (Output) -> Unit) {
-    var dock by rememberSaveable { mutableStateOf(Dock.TOP) }
-    var removing by remember { mutableStateOf(false) }
-    var showTemplate by remember { mutableStateOf(false) }
+    val dock = model.settings.dock
     val rev = model.revision
-    val dark = model.dark
     val pane = model.active
     val full = model.immersive
     val index = model.index
@@ -43,75 +42,59 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
     BackHandler { if (full) fullscreen(false) else leave() }
     val toolbox = @Composable {
         if (!full) {
-            if (pane != null) Toolbox(model,pane,rev,dock) { dock=it }
+            if (pane != null) Toolbox(model,pane,rev,dock,model.settings::changeDock)
             else if (dock == Dock.LEFT || dock == Dock.RIGHT) Spacer(Modifier.width(48.dp))
             else Spacer(Modifier.height(48.dp))
         }
     }
     Column(Modifier.fillMaxSize()) {
         if (!full) {
-            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-                Action(Icons.AutoMirrored.Filled.ArrowBack,"返回书库") { leave() }
-                val desk = model.desk
-                if (desk != null) {
-                    TabBar(desk,Modifier.weight(2f))
-                    Action(Icons.Default.Add,"打开其他文档") { leave() }
-                    Action(Icons.Default.VerticalSplit,"左右分屏",desk.paired,caption="双开") { desk.toggle() }
-                } else Text(doc.title,Modifier.weight(1f).padding(horizontal=4.dp),
-                    style=MaterialTheme.typography.titleMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
-                Row(Modifier.weight(4f).horizontalScroll(rememberScrollState()),
-                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
-                    DocumentTools(model,doc,export,lifecycle::finishInput)
-                    if (model.pdf != null) Action(Icons.Default.Crop,"摘录框选",model.rich?.capturing==true,
-                        enabled=!model.busy,caption="摘录") {
-                        lifecycle.finishInput()
-                        model.rich?.let { it.zoom.close(); it.capturing = !it.capturing; it.placingText = false }
-                        model.refresh()
-                    }
-                    InsertTools(model,lifecycle::finishInput)
-                    Action(Icons.Default.CenterFocusStrong,"局部放大书写",selected=model.rich?.zoom?.enabled==true,
-                        enabled=!model.busy && pane!=null,caption="放大窗") {
-                        lifecycle.finishInput()
-                        model.toggleZoom()
-                    }
-                    if (model.infinite) {
-                        Action(Icons.Default.MyLocation,"回原点",enabled=!model.busy,caption="原点") {
-                            lifecycle.finishInput()
-                            model.boardView(BoardView.HOME)
-                        }
-                        Action(Icons.Default.FitScreen,"适配内容",enabled=!model.busy,caption="适配") {
-                            lifecycle.finishInput()
-                            model.boardView(BoardView.CONTENT)
-                        }
-                    } else {
-                        Action(Icons.Default.ChevronLeft,"上一页",enabled=index>0) { lifecycle.finishInput(); model.jump(index-1) }
-                        Text("${index+1} / $total",style=MaterialTheme.typography.labelLarge)
-                        Action(Icons.Default.ChevronRight,"下一页",enabled=index+1<total) { lifecycle.finishInput(); model.jump(index+1) }
-                        Action(Icons.AutoMirrored.Filled.NoteAdd,"加页",enabled=!model.busy) { lifecycle.finishInput(); model.addPage() }
-                        Action(Icons.Default.DeleteOutline,"删页",enabled=!model.busy && total>1) { removing=true }
-                        Action(if (model.continuous) Icons.Default.SwapVert else Icons.Default.SwapHoriz,
-                            if (model.continuous) "切换横向翻页" else "切换纵向连续滚动",
-                            caption=if (model.continuous) "纵滚" else "横翻") { lifecycle.finishInput(); model.toggleLayout() }
-                    }
-                    Box {
-                        Action(Icons.Default.GridOn,"纸张模板",
-                            enabled=!model.busy && model.pages.getOrNull(index)?.sourcePdfPageIndex == null) { showTemplate=true }
-                        DropdownMenu(showTemplate,{showTemplate=false}) {
-                            PageTemplate.entries.filterNot { model.infinite && it == PageTemplate.CORNELL }.forEach { template ->
-                                DropdownMenuItem({ Text(templateLabels[template.ordinal]) },{
-                                    model.template(template)
-                                    showTemplate=false
-                                },trailingIcon={ if (model.pages.getOrNull(index)?.template == template.name) Icon(Icons.Default.Check,null) })
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val narrow = maxWidth < 540.dp
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                    Action(Icons.AutoMirrored.Filled.ArrowBack,"返回书库") { leave() }
+                    val center = if (narrow) Modifier.weight(1f).horizontalScroll(rememberScrollState()) else Modifier.weight(1f)
+                    Row(center,verticalAlignment=Alignment.CenterVertically) {
+                        val desk = model.desk
+                        if (desk != null) {
+                            TabBar(desk,if (narrow) Modifier.widthIn(max=122.dp) else Modifier.weight(2f))
+                            Action(Icons.Default.VerticalSplit,"左右分屏",desk.paired,caption="双开") { desk.toggle() }
+                        } else Text(doc.title,(if (narrow) Modifier.widthIn(max=112.dp) else Modifier.weight(1f)).padding(horizontal=4.dp),
+                            style=MaterialTheme.typography.titleMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Row(if (narrow) Modifier else Modifier.weight(4f).horizontalScroll(rememberScrollState()),
+                            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
+                            DocumentTools(model,doc,lifecycle::finishInput)
+                            if (model.pdf != null) Action(Icons.Default.Crop,"摘录框选",model.rich?.capturing==true,
+                                enabled=!model.busy,caption="摘录") {
+                                lifecycle.finishInput()
+                                model.rich?.let { it.zoom.close(); it.capturing = !it.capturing; it.placingText = false }
+                                model.refresh()
+                            }
+                            InsertTools(model,lifecycle::finishInput)
+                            Action(Icons.Default.CenterFocusStrong,"局部放大书写",selected=model.rich?.zoom?.enabled==true,
+                                enabled=!model.busy && pane!=null,caption="放大窗") {
+                                lifecycle.finishInput()
+                                model.toggleZoom()
+                            }
+                            if (model.infinite) {
+                                Action(Icons.Default.MyLocation,"回原点",enabled=!model.busy,caption="原点") {
+                                    lifecycle.finishInput()
+                                    model.boardView(BoardView.HOME)
+                                }
+                                Action(Icons.Default.FitScreen,"适配内容",enabled=!model.busy,caption="适配") {
+                                    lifecycle.finishInput()
+                                    model.boardView(BoardView.CONTENT)
+                                }
+                            } else {
+                                Action(Icons.Default.ChevronLeft,"上一页",enabled=index>0) { lifecycle.finishInput(); model.jump(index-1) }
+                                Action(Icons.Default.ChevronRight,"下一页",enabled=index+1<total) { lifecycle.finishInput(); model.jump(index+1) }
                             }
                         }
                     }
-                    Action(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,"切换护眼模式") {
-                        model.dark = !dark
-                        desk?.home?.dark = !dark
-                        desk?.visible?.forEach { it.dark = !dark; it.refresh() }
-                    }
-                    SettingsAction(model.settings)
+                    if (!model.infinite) Text("${index+1} / $total",Modifier.padding(horizontal=4.dp),
+                        style=MaterialTheme.typography.labelLarge,maxLines=1)
                     Action(Icons.Default.Fullscreen,"全屏沉浸") { fullscreen(true) }
+                    MoreTools(model,doc,export,lifecycle::finishInput)
                 }
             }
             HorizontalDivider()
@@ -139,6 +122,7 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
                                 model.rich?.crop == CropMode.FREEHAND -> "在图片上圈出保留区域，抬笔完成"
                                 else -> null
                             }
+                            if (hint == null) ZoomReset(model,lifecycle,Modifier.align(Alignment.TopEnd))
                             if (!full && hint != null) Surface(Modifier.align(Alignment.TopCenter).padding(8.dp),
                                 shape=MaterialTheme.shapes.large,tonalElevation=4.dp) {
                                 Row(verticalAlignment=Alignment.CenterVertically) {
@@ -185,49 +169,63 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
         }
         if (dock == Dock.BOTTOM) toolbox()
     }
-    if (removing && !model.busy) ConfirmDelete("删除第 ${index+1} 页？",{removing=false}) { model.deletePage() }
     model.rich?.draft?.let { TextDialog(model,it) }
+}
+
+@Composable internal fun ZoomReset(model: NotebookModel,lifecycle: EditorLifecycle,modifier: Modifier = Modifier) {
+    val percent = model.zoomPercent ?: return
+    if (model.immersive || model.infinite || model.busy) return
+    Surface(onClick=lifecycle::resetViewport,modifier=modifier.padding(8.dp).heightIn(min=48.dp),
+        shape=CircleShape,tonalElevation=3.dp,shadowElevation=1.dp) {
+        Box(contentAlignment=Alignment.Center) {
+            Text("$percent% · 复位",Modifier.padding(horizontal=12.dp),
+                style=MaterialTheme.typography.labelLarge,maxLines=1)
+        }
+    }
 }
 
 @Composable private fun Toolbox(model: NotebookModel,pane: DocumentPaneSession,revision: Int,dock: Dock,move: (Dock)->Unit) {
     val state = remember(pane,revision) { pane.tools }
     val preset = state.preset
-    fun use(p: Preset) = model.setTools(state.copy(tool=Tool.INK,preset=p))
+    fun use(p: Preset) = model.setTools(pane.tools.copy(tool=Tool.INK,preset=p))
     var paletteOpen by rememberSaveable { mutableStateOf(false) }
     var docking by remember { mutableStateOf(false) }
     var favorites by remember { mutableStateOf(false) }
     val contents = @Composable {
-        Action(Icons.Default.Create,"压感钢笔",state.tool==Tool.INK && preset.brush==BrushType.FOUNTAIN_PEN,caption="钢笔") {
-            use(if (preset.brush==BrushType.FOUNTAIN_PEN) preset else Preset(BrushType.FOUNTAIN_PEN,if (preset.brush==BrushType.HIGHLIGHTER) Preset().color else preset.color,4f))
+        @Composable fun brush(type: BrushType,icon: androidx.compose.ui.graphics.vector.ImageVector,name: String) {
+            Action(icon,if (type == BrushType.FOUNTAIN_PEN) "压感钢笔" else name,
+                state.tool==Tool.INK && preset.brush==type,caption=name) { model.selectBrush(type) }
         }
-        Action(Icons.Default.Draw,"圆珠笔",state.tool==Tool.INK && preset.brush==BrushType.BALLPOINT,caption="圆珠笔") {
-            use(if (preset.brush==BrushType.BALLPOINT) preset else Preset(BrushType.BALLPOINT,if (preset.brush==BrushType.HIGHLIGHTER) Preset().color else preset.color,2.5f))
-        }
-        Action(Icons.Default.Brush,"荧光笔",state.tool==Tool.INK && preset.brush==BrushType.HIGHLIGHTER,caption="荧光笔") {
-            use(if (preset.brush==BrushType.HIGHLIGHTER) preset else Preset(BrushType.HIGHLIGHTER,HIGHLIGHT_YELLOW,22f))
-        }
-        Action(Icons.Default.MoreHoriz,"虚线笔",state.tool==Tool.INK && preset.brush==BrushType.DASHED,caption="虚线笔") {
-            use(if (preset.brush==BrushType.DASHED) preset else Preset(BrushType.DASHED,
-                if (preset.brush==BrushType.HIGHLIGHTER) Preset().color else preset.color,3f))
-        }
-        Action(Icons.Default.Flare,"激光笔",state.tool==Tool.INK && preset.brush==BrushType.LASER,caption="激光笔") {
-            use(if (preset.brush==BrushType.LASER) preset else Preset(BrushType.LASER,0xfff13355.toInt(),4f))
-        }
+        brush(BrushType.FOUNTAIN_PEN,Icons.Default.Create,"钢笔")
+        brush(BrushType.BALLPOINT,Icons.Default.Draw,"圆珠笔")
+        brush(BrushType.HIGHLIGHTER,Icons.Default.Brush,"荧光笔")
+        brush(BrushType.DASHED,Icons.Default.MoreHoriz,"虚线笔")
+        brush(BrushType.LASER,Icons.Default.Flare,"激光笔")
+        QuickPens(preset,::use) { paletteOpen=true }
         Box {
-            IconButton(onClick={paletteOpen=true}) {
-                Box(Modifier.size(24.dp).background(Color(preset.color),CircleShape)
-                    .border(2.dp,MaterialTheme.colorScheme.outline,CircleShape).semantics { contentDescription="颜色与粗细" })
-            }
+            Action(Icons.Default.Palette,"颜色与粗细",caption="调色") { paletteOpen=true }
             if (paletteOpen) InkColorPicker("颜色与粗细", preset.color, model.palette,
-                dismiss = { paletteOpen = false }, pick = { model.setTools(state.withInkColor(it)) }) {
+                dismiss = { paletteOpen = false }, pick = { model.setTools(pane.tools.withInkColor(it)) }) {
                 Text("粗细  ${widthLabel(preset.width)}")
                 val slider = rememberSliderState(value=preset.width,steps=93,trackRange=1f..48f)
+                SideEffect { slider.value = preset.width }
                 Slider(slider,{
                     val width = quantizeWidth(it)
                     slider.value = width
-                    if (width != preset.width) use(preset.copy(width=width))
+                    if (width != pane.tools.preset.width) use(pane.tools.preset.copy(width=width))
                 },
-                    modifier=Modifier.fillMaxWidth())
+                    modifier=Modifier.fillMaxWidth().semantics { contentDescription="笔刷粗细" })
+                if (preset.brush == BrushType.HIGHLIGHTER) {
+                    val percent = (preset.markerOpacity*100).roundToInt()
+                    Text("荧光笔透明度  $percent%")
+                    val opacity = rememberSliderState(value=percent.toFloat(),steps=49,trackRange=15f..65f)
+                    SideEffect { opacity.value=percent.toFloat() }
+                    Slider(opacity,{ value ->
+                        val next = value.roundToInt().coerceIn(15,65)
+                        opacity.value = next.toFloat()
+                        if (percent != next) use(pane.tools.preset.copy(markerOpacity=next/100f))
+                    },modifier=Modifier.fillMaxWidth().semantics { contentDescription="荧光笔透明度" })
+                }
             }
         }
         Box {
@@ -246,7 +244,8 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
                         BrushType.DASHED -> "虚线笔"
                         BrushType.LASER -> "激光笔"
                     }
-                    DropdownMenuItem({Text("$name · ${widthLabel(p.width)}")},
+                    val alpha = if (p.brush == BrushType.HIGHLIGHTER) " · ${(p.markerOpacity*100).roundToInt()}%" else ""
+                    DropdownMenuItem({Text("$name · ${widthLabel(p.width)}$alpha")},
                         {use(p);favorites=false},leadingIcon={Box(Modifier.size(18.dp).background(Color(p.color),CircleShape))})
                 }
             }
@@ -278,5 +277,38 @@ private enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT
         if (dock==Dock.TOP || dock==Dock.BOTTOM)
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),Arrangement.Center,Alignment.CenterVertically) { contents() }
         else Column(Modifier.fillMaxHeight().verticalScroll(rememberScrollState()),Arrangement.Center,Alignment.CenterHorizontally) { contents() }
+    }
+}
+
+@Composable private fun QuickPens(preset: Preset,use: (Preset) -> Unit,palette: () -> Unit) {
+    val colors = listOf(0,2,4,10).map { builtInInks[it].color }
+    for (color in colors) {
+        val current = preset.color == color
+        IconButton({ if (current) palette() else use(preset.copy(color=color)) },
+            Modifier.semantics { contentDescription="快捷颜色 ${rgbHex(color)}"; selected=current }) {
+            Box(Modifier.size(30.dp).border(if (current) 2.dp else 1.dp,
+                if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                CircleShape).padding(4.dp).background(Color(color),CircleShape))
+        }
+    }
+    val widths = when (preset.brush) {
+        BrushType.HIGHLIGHTER -> listOf(12f,22f,32f)
+        BrushType.BALLPOINT -> listOf(1f,2.5f,5f)
+        BrushType.DASHED -> listOf(1.5f,3f,6f)
+        else -> listOf(2f,4f,8f)
+    }
+    widths.forEachIndexed { i,value ->
+        val current = value == preset.width
+        IconButton({ use(preset.copy(width=value)) },Modifier.semantics {
+            contentDescription="快捷粗细 ${widthLabel(value)}"; selected=current
+        },colors=IconButtonDefaults.iconButtonColors(containerColor=if (current)
+            MaterialTheme.colorScheme.primaryContainer else Color.Transparent)) {
+            Column(horizontalAlignment=Alignment.CenterHorizontally) {
+                Box(Modifier.height(14.dp),contentAlignment=Alignment.Center) {
+                    Box(Modifier.width(23.dp).height((2+3*i).dp).background(LocalContentColor.current,CircleShape))
+                }
+                Text(widthLabel(value),style=MaterialTheme.typography.labelSmall)
+            }
+        }
     }
 }

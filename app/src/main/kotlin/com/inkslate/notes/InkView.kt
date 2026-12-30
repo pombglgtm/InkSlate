@@ -22,9 +22,9 @@ import kotlin.math.*
 /** UI thread owns the gesture. The graphics callback receives immutable segment copies. */
 internal class InkView(context: Context,
     private val surface: SurfaceView,
-    createBuffers: (SurfaceView, InkRenderer) -> InkBuffers
+    createBuffers: ((SurfaceView, InkRenderer) -> InkBuffers)?
 ) : FrameLayout(context) {
-    constructor(context: Context) : this(context, SurfaceView(context), ::HardwareInkBuffers)
+    constructor(context: Context) : this(context, InkSurface(context), null)
 
     private lateinit var model: NotebookModel
     private lateinit var lifecycle: EditorLifecycle
@@ -80,9 +80,16 @@ internal class InkView(context: Context,
         text = "画布暂时不可用，点此重试"
         setOnClickListener { startSurface(retryRequested = true) }
     }
+    internal val veil = ResizeVeil(context)
     internal val overlay = GestureOverlay(context,::overlayRecorded,::previewFailed)
-    private val display = InkDisplay(this, { createBuffers(surface, it) },overlay::presented) { paused ->
+    private val display = InkDisplay(this, {
+        createBuffers?.invoke(surface,it) ?: HardwareInkBuffers(surface as InkSurface,it,veil)
+    }, { generation,id ->
+        veil.presented(generation,id)
+        overlay.presented(id)
+    }) { paused ->
         if (paused) {
+            veil.clear()
             finishForStop()
             retry.isVisible = true
         } else model.message = "画布绘制中断，正在恢复"
@@ -111,6 +118,8 @@ internal class InkView(context: Context,
     private var foreground = true
     private var owner: LifecycleOwner? = null
     private var pendingResize: Runnable? = null
+    private var awaitingLayout = false
+    private var lastResize: Long? = null
     private val screenLifecycle = object : DefaultLifecycleObserver {
         override fun onStop(owner: LifecycleOwner) {
             foreground = false
@@ -130,33 +139,54 @@ internal class InkView(context: Context,
             surfaceHeight = height
             return
         }
-        if ((surfaceReady || pendingResize != null) && width == surfaceWidth && height == surfaceHeight) return
-        val changing = surfaceReady || pendingResize != null
-        if (surfaceReady) stopSurface()
+        if (surfaceReady || pendingResize != null || awaitingLayout) {
+            if (width != surfaceWidth || height != surfaceHeight) resizeTo(width,height)
+            if (awaitingLayout) startAfterLayout()
+            return
+        }
         surfaceWidth = width
         surfaceHeight = height
         if (!foreground || !isAttachedToWindow) return
-        if (changing) settleSize()
-        else {
-            surfaceReady = true
-            startSurface()
-        }
+        veil.cover(Frame(emptyList(),model.dark,-1),0,0,display.generation,display.lastSubmission)
+        surfaceReady = true
+        startSurface()
     }
 
-    private fun settleSize() {
+    private fun resizeTo(w: Int,h: Int) {
+        val now = SystemClock.uptimeMillis()
+        val burst = lastResize?.let { now-it < 100L } == true
+        lastResize = now
+        if (surfaceReady) stopSurface(resizing=true)
+        else veil.extend()
+        surfaceWidth = w
+        surfaceHeight = h
+        awaitingLayout = !burst
         pendingResize?.let { removeCallbacks(it) }
+        pendingResize = null
+        if (!burst) return
         val task = object : Runnable {
             override fun run() {
                 if (pendingResize !== this) return
                 pendingResize = null
-                if (!foreground || !isAttachedToWindow || width <= 0 || height <= 0 ||
-                    surfaceWidth <= 0 || surfaceHeight <= 0 || surface.holder.surface?.isValid != true) return
-                surfaceReady = true
-                startSurface()
+                startAfterLayout()
             }
         }
         pendingResize = task
         postDelayed(task,100L)
+    }
+
+    private fun startAfterLayout() {
+        awaitingLayout = false
+        if (!foreground || !isAttachedToWindow || width <= 0 || height <= 0 ||
+            surfaceWidth <= 0 || surfaceHeight <= 0 || surface.holder.surface?.isValid != true) return
+        surfaceReady = true
+        startSurface()
+    }
+
+    override fun onLayout(changed: Boolean,left: Int,top: Int,right: Int,bottom: Int) {
+        super.onLayout(changed,left,top,right,bottom)
+        // The AndroidX constructor reads the child dimensions, not the parent's measure spec.
+        if (awaitingLayout) startAfterLayout()
     }
 
     private fun startSurface(retryRequested: Boolean = false) {
@@ -165,7 +195,7 @@ internal class InkView(context: Context,
         retry.isVisible = false
         // The AndroidX constructor may immediately draw on a valid Surface.
         syncViewport()
-        display.start()
+        display.start(retryRequested)
     }
     private val surfaceEvents = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) { display.invalidate() }
@@ -174,11 +204,22 @@ internal class InkView(context: Context,
         override fun surfaceDestroyed(holder: SurfaceHolder) = stopSurface()
     }
 
-    private fun stopSurface(keepSize: Boolean = false) {
+    private fun stopSurface(keepSize: Boolean = false,resizing: Boolean = false) {
         pendingResize?.let { removeCallbacks(it) }
         pendingResize = null
+        awaitingLayout = false
+        if (!resizing) {
+            lastResize = null
+            veil.clear()
+        }
         stopTravel()
         surfaceReady = false
+        val old = display.frame
+        val generation = display.generation
+        display.stop {
+            finishForStop()
+            if (resizing) veil.cover(old,surfaceWidth,surfaceHeight,generation,display.lastSubmission)
+        }
         if (!keepSize) {
             surfaceWidth = 0
             surfaceHeight = 0
@@ -189,9 +230,6 @@ internal class InkView(context: Context,
         plannedPdf = null
         plannedImages?.release(pdfWindow)
         plannedImages = null
-        // Finishing ink updates the page and queues a save. Never commit it to old buffers.
-        display.stop()
-        finishForStop()
     }
     private var showHover = false
     private var hover: Vec2? = null
@@ -254,6 +292,7 @@ internal class InkView(context: Context,
 
     init {
         addView(surface,LayoutParams(-1,-1))
+        addView(veil,LayoutParams(-1,-1))
         addView(overlay,LayoutParams(-1,-1))
         addView(cursor,LayoutParams(-1,-1))
         addView(retry, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
@@ -309,12 +348,8 @@ internal class InkView(context: Context,
         if (!::model.isInitialized) return
         // This parent may resize before its MATCH_PARENT SurfaceView dispatches surfaceChanged.
         if (w <= 0 || h <= 0) return stopSurface()
-        if (!retry.isVisible && (surfaceReady || pendingResize != null) && (w != surfaceWidth || h != surfaceHeight)) {
-            if (surfaceReady) stopSurface()
-            surfaceWidth = w
-            surfaceHeight = h
-            settleSize()
-        }
+        if (!retry.isVisible && (surfaceReady || pendingResize != null || awaitingLayout) &&
+            (w != surfaceWidth || h != surfaceHeight)) resizeTo(w,h)
         if (model.pages.isEmpty()) return
         if (!lower && oldw > 0 && oldh > 0 && reset == model.reset && anchor in model.pages.indices) {
             tr = if (model.infinite) tr.pan(Vec2((w-oldw)*.5f,(h-oldh)*.5f))
@@ -384,7 +419,12 @@ internal class InkView(context: Context,
         travel = null
     }
 
-    private fun enterExcerpt(destination: ViewportTransform) {
+    fun resetViewport() {
+        if (lower || model.infinite || model.busy || !surfaceReady || reset != model.reset) return
+        animateTo(layoutForBook().fit(anchor))
+    }
+
+    private fun animateTo(destination: ViewportTransform) {
         stopTravel()
         val initial = tr
         val start = SystemClock.uptimeMillis()
@@ -413,7 +453,7 @@ internal class InkView(context: Context,
             val area = Bounds(rect.l*pane.scene.width,rect.t*pane.scene.height,rect.r*pane.scene.width,rect.b*pane.scene.height)
             val scale = minOf(layout.window.x*.8f/area.width,layout.window.y*.75f/area.height)
                 .coerceIn(layout.fitScale,ViewportTransform.MAX)
-            enterExcerpt(layout.centered(anchor,ViewportTransform(scale,layout.window*.5f-area.center*scale)))
+            animateTo(layout.centered(anchor,ViewportTransform(scale,layout.window*.5f-area.center*scale)))
             state.highlight = null
             excerpt.flash(pane.pageId,area)
         }
@@ -447,6 +487,7 @@ internal class InkView(context: Context,
         if (reset != model.reset) return syncViewport()
         if (tr != view || model.pages.getOrNull(anchor)?.id != zoom?.pageId) {
             if (gesture != null) finishForStop()
+            if (overlay.waiting) overlay.clear()
             redraw()
         }
     }
@@ -479,7 +520,10 @@ internal class InkView(context: Context,
                 }
             }
         }
-        if (!lower && model.infinite) boardPosition.update(tr,layout.window)
+        if (!lower) {
+            model.zoomPercent = if (model.infinite) null else zoomLabel(tr.scale,layout.fitScale)
+            if (model.infinite) boardPosition.update(tr,layout.window)
+        }
         val sheets = mutableListOf<Sheet>()
         val images = model.rich?.images
         val needs = mutableMapOf<String,Int>()
