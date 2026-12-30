@@ -6,6 +6,8 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.view.View
+import androidx.core.graphics.createBitmap
+import androidx.core.view.isVisible
 
 /** One UI-thread raster, retained at native scale through a whole burst of layout changes. */
 internal class ResizeVeil(context: Context) : View(context) {
@@ -22,11 +24,11 @@ internal class ResizeVeil(context: Context) : View(context) {
     init { visibility = INVISIBLE }
 
     fun cover(frame: Frame,w: Int,h: Int,oldGeneration: Long,lastSubmitted: Long,
-              allocate: (Int,Int) -> Bitmap = { x,y -> Bitmap.createBitmap(x,y,Bitmap.Config.ARGB_8888) }) {
+              allocate: (Int,Int) -> Bitmap = { x,y -> createBitmap(x,y) }) {
         generation = oldGeneration
         submission = lastSubmitted
         extend()
-        if (snapshot != null && visibility == VISIBLE) return
+        if (snapshot != null && isVisible) return
         backgroundInk = if (frame.dark) 0xff10151b.toInt() else 0xffe4eaed.toInt()
         visibility = VISIBLE
         val runtime = Runtime.getRuntime()
@@ -54,7 +56,7 @@ internal class ResizeVeil(context: Context) : View(context) {
 
     /** Hardware release follows the first covered window frame. Cancelling also drains the fence. */
     fun afterWindowFrame(release: () -> Unit) {
-        if (!isHardwareAccelerated || visibility != VISIBLE || !isAttachedToWindow) return release()
+        if (!isHardwareAccelerated || !isVisible || !isAttachedToWindow) return release()
         val task = object : Runnable {
             override fun run() {
                 if (fence !== this) return
