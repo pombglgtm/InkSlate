@@ -280,6 +280,56 @@ class WorkspaceTest {
         assertEquals(View.INVISIBLE,h.view.veil.visibility)
     }
 
+    @Test fun pageJumpDuringResizeDropsOldRasterAndRejectsItsTicketBeforeOrAfterViewUpdate() {
+        val note = create("turn")
+        note.addPage()
+        settled()
+        InkViewHarness(note,lifecycle=note.life).use { h ->
+            h.current.present()
+            h.advance()
+            for ((i,early) in listOf(false,true).withIndex()) {
+                val from = note.index
+                h.resize(702+i,899,0)
+                val current = h.current
+                val bitmap = checkNotNull(h.view.veil.snapshot)
+                val previous = current.tickets.last()
+                note.jump(1-from)
+                settled()
+                assertNotEquals(from,note.index)
+                fun verifyCovered() {
+                    assertTrue(h.view.veil.isShown)
+                    assertNull(h.view.veil.snapshot)
+                    assertFalse(bitmap.isRecycled)
+                }
+                if (early) {
+                    current.painter.presented(previous)
+                    h.advance(0)
+                    verifyCovered()
+                }
+                h.view.update(note.revision,note.dark)
+                verifyCovered()
+                current.painter.presented(previous)
+                h.advance(40)
+                verifyCovered()
+                assertTrue(current.tickets.last()>previous)
+                assertSame(note.active,current.frames.last().sheets.first().pane)
+                current.present()
+                h.advance(120)
+                assertFalse(h.view.veil.isShown)
+            }
+            // A holder callback can also arrive after a jump but before the Compose update.
+            note.jump(1-note.index)
+            settled()
+            h.resize(730,899,0)
+            assertTrue(h.view.veil.isShown)
+            assertNull(h.view.veil.snapshot)
+            assertSame(note.active,h.current.frames.last().sheets.first().pane)
+            h.current.present()
+            h.advance(0)
+            assertFalse(h.view.veil.isShown)
+        }
+    }
+
     @Test fun keyboardBrushRoundTripPreservesEachWidthAndColor() {
         val note = create("brush")
         val pen = Preset(BrushType.FOUNTAIN_PEN,Color.RED,7.5f)
@@ -316,6 +366,12 @@ class WorkspaceTest {
         }
         assertTrue(key(KeyEvent.KEYCODE_H))
         assertTrue(key(KeyEvent.KEYCODE_P))
+        // A colour or width adjustment is not another brush switch.
+        for (style in listOf(pens.first().copy(width=9f),pens.first().copy(color=Color.GREEN),pens.first())) {
+            a.setTools(a.active!!.tools.copy(preset=style))
+            assertEquals(pens[2],a.previousBrush)
+            assertEquals(pens[2],b.previousBrush)
+        }
         a.settings.changeSide(SideAction.PREVIOUS)
         InkViewHarness(a,lifecycle=a.life).use { h ->
             h.sideSample(100,ACTION_DOWN)

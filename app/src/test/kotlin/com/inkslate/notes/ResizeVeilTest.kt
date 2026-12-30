@@ -1,8 +1,11 @@
 package com.inkslate.notes
 
+import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -10,15 +13,18 @@ import com.inkslate.canvas.*
 import com.inkslate.pdf.*
 import com.tom_roush.pdfbox.pdmodel.*
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[33],application=InkApplication::class)
@@ -52,15 +58,74 @@ class ResizeVeilTest {
         })
         val copied = (callbacks - before).single() as SurfaceHolder.Callback2
         copied.surfaceChanged(holder,1,800,900)
+        copied.surfaceRedrawNeeded(holder)
         copied.surfaceRedrawNeededAsync(holder) { completed++ }
+        assertEquals(2,redraws)
+        assertEquals(1,completed)
         registration.retire()
         assertEquals(before,callbacks.toSet())
         copied.surfaceChanged(holder,1,700,900)
         copied.surfaceDestroyed(holder)
+        copied.surfaceRedrawNeeded(holder)
         copied.surfaceRedrawNeededAsync(holder) { completed++ }
         assertEquals(1,sizes)
-        assertEquals(1,redraws)
+        assertEquals(2,redraws)
         assertEquals(2,completed)
+    }
+
+    @Test fun capturedCoverCommitReleasesOnceEvenAfterTimeoutOrDetach() {
+        val looper = shadowOf(Looper.getMainLooper())
+        for (delivery in listOf("commit","timeout","detach")) {
+            val screen = Robolectric.buildActivity(Activity::class.java).setup()
+            try {
+                val view = ResizeVeil(screen.get())
+                screen.get().setContentView(view)
+                looper.idleFor(40,TimeUnit.MILLISECONDS)
+                assertTrue(view.isAttachedToWindow)
+                val start = SystemClock.uptimeMillis()
+                view.cover(frame,100,100,1,1)
+                assertNotNull(view.snapshot)
+                var releases = 0
+                // API 33 Robolectric has no hardware window. Capture the real observer callback
+                // like ViewRootImpl, restoring the flag before any window traversal.
+                val info = ReflectionHelpers.getField<Any>(view,"mAttachInfo")
+                val original = view.isHardwareAccelerated
+                val captured = try {
+                    ReflectionHelpers.setField(info,"mHardwareAccelerated",true)
+                    view.afterWindowFrame { releases++ }
+                    assertEquals(0,releases)
+                    ReflectionHelpers.callInstanceMethod<List<Runnable>>(
+                        view.viewTreeObserver,"captureFrameCommitCallbacks").single()
+                } finally {
+                    ReflectionHelpers.setField(info,"mHardwareAccelerated",original)
+                }
+                when (delivery) {
+                    "commit" -> {
+                        captured.run()
+                        assertEquals(1,releases)
+                        assertTrue(view.isShown)
+                        view.presented(2,2)
+                    }
+                    "timeout" -> {
+                        // Native drawing can itself advance the simulated clock.
+                        val elapsed = SystemClock.uptimeMillis()-start
+                        looper.idleFor(899-elapsed,TimeUnit.MILLISECONDS)
+                        assertTrue(view.isShown)
+                        assertEquals(0,releases)
+                        looper.idleFor(1,TimeUnit.MILLISECONDS)
+                    }
+                    "detach" -> screen.get().setContentView(View(screen.get()))
+                }
+                assertEquals(1,releases)
+                assertEquals(View.INVISIBLE,view.visibility)
+                assertNull(view.snapshot)
+                repeat(2) { captured.run() }
+                looper.idleFor(1100,TimeUnit.MILLISECONDS)
+                assertEquals(1,releases)
+            } finally {
+                screen.pause().stop().destroy()
+            }
+        }
     }
 
     @Test fun snapshotIsCenteredWithoutStretchingAndSurvivesStaleTickets() {

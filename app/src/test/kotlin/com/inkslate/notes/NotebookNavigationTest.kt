@@ -413,18 +413,26 @@ class NotebookNavigationTest {
             h.resize(800, 1080,waitMs=0)
             assertEquals(1, h.history.size)
             assertEquals(800 to 1080, h.current.width to h.current.height)
+            assertEquals(1,h.current.tickets.size)
+            assertTrue(h.view.veil.isShown)
+            assertNull(h.view.veil.snapshot)
             for ((w, height, valid) in listOf(Triple(0, 0, true), Triple(800, 0, true),
                 Triple(0, 1080, true), Triple(800, 1080, false))) {
                 val old = h.current
                 val count = h.history.size
                 h.surfaceChanged(w, height, valid)
                 assertTrue(old.released)
+                assertFalse(h.view.veil.isShown)
                 h.advance(3100)
                 assertEquals(count, h.history.size)
                 h.surfaceChanged(800, 1080)
                 assertEquals(count + 1, h.history.size)
                 assertEquals(1, h.current.tickets.size)
                 assertFalse(h.current.released)
+                assertTrue(h.view.veil.isShown)
+                h.current.present()
+                h.advance(0)
+                assertFalse(h.view.veil.isShown)
             }
         }
     }

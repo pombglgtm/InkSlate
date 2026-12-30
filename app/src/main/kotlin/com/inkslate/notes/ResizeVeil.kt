@@ -29,7 +29,7 @@ internal class ResizeVeil(context: Context) : View(context) {
         submission = lastSubmitted
         extend()
         if (snapshot != null && isVisible) return
-        backgroundInk = if (frame.dark) 0xff10151b.toInt() else 0xffe4eaed.toInt()
+        backgroundInk = backgroundFor(frame.dark)
         visibility = VISIBLE
         val runtime = Runtime.getRuntime()
         val headroom = runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()
@@ -52,6 +52,17 @@ internal class ResizeVeil(context: Context) : View(context) {
     fun extend() {
         removeCallbacks(expire)
         postDelayed(expire,900L)
+    }
+
+    private fun backgroundFor(dark: Boolean) = if (dark) 0xff10151b.toInt() else 0xffe4eaed.toInt()
+
+    /** A page jump can race the first transaction on the replacement surface. Keep the
+     * opaque cover but discard the prior page and require a later submission to reveal it. */
+    fun discardContent(dark: Boolean,lastSubmitted: Long) {
+        snapshot = null
+        backgroundInk = backgroundFor(dark)
+        submission = lastSubmitted
+        invalidate()
     }
 
     /** Hardware release follows the first covered window frame. Cancelling also drains the fence. */

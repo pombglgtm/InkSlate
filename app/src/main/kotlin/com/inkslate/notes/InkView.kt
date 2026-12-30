@@ -84,10 +84,7 @@ internal class InkView(context: Context,
     internal val overlay = GestureOverlay(context,::overlayRecorded,::previewFailed)
     private val display = InkDisplay(this, {
         createBuffers?.invoke(surface,it) ?: HardwareInkBuffers(surface as InkSurface,it,veil)
-    }, { generation,id ->
-        veil.presented(generation,id)
-        overlay.presented(id)
-    }) { paused ->
+    }, ::scenePresented) { paused ->
         if (paused) {
             veil.clear()
             finishForStop()
@@ -95,6 +92,24 @@ internal class InkView(context: Context,
         } else model.message = "画布绘制中断，正在恢复"
     }
     private var predictor: MotionEventPredictor? = null
+    private var framePage: String? = null
+
+    private fun isFrameCurrent(): Boolean {
+        val page = if (reset == model.reset) anchor else model.index
+        return framePage == model.pages.getOrNull(page)?.id && display.frame.dark == model.dark
+    }
+
+    private fun discardStaleCover() {
+        if (veil.isVisible && !isFrameCurrent())
+            veil.discardContent(model.dark,display.lastSubmission)
+    }
+
+    private fun scenePresented(generation: Long,id: Long) {
+        // A committed callback may reach the UI thread before Compose updates this view.
+        discardStaleCover()
+        veil.presented(generation,id)
+        overlay.presented(id)
+    }
 
     private fun overlayRecorded(editing: Boolean) {
         if (editing) redraw(commit=true) else display.end(cancel=true)
@@ -214,11 +229,15 @@ internal class InkView(context: Context,
         }
         stopTravel()
         surfaceReady = false
-        val old = display.frame
+        // A jump may already have retired the old page's image and PDF windows.
+        val old = if (resizing && !isFrameCurrent()) Frame(emptyList(),model.dark,-1) else display.frame
         val generation = display.generation
         display.stop {
             finishForStop()
-            if (resizing) veil.cover(old,surfaceWidth,surfaceHeight,generation,display.lastSubmission)
+            if (resizing) {
+                veil.cover(old,surfaceWidth,surfaceHeight,generation,display.lastSubmission)
+                discardStaleCover()
+            }
         }
         if (!keepSize) {
             surfaceWidth = 0
@@ -360,6 +379,7 @@ internal class InkView(context: Context,
 
     fun update(revision: Int, dark: Boolean, hoverEnabled: Boolean = model.settings.showHover,
                quality: PdfQuality = model.settings.pdfQuality) {
+        discardStaleCover()
         overlay.checkHandoff(model.rich?.crop)
         showHover = hoverEnabled
         if (!showHover) clearHover()
@@ -573,6 +593,8 @@ internal class InkView(context: Context,
             plannedImages = images
             images.plan(pdfWindow,needs)
         }
+        discardStaleCover()
+        framePage = model.pages[anchor].id
         display.update(Frame(sheets,model.dark,model.revision), commit)
         cursor.invalidate()
         if (surfaceReady && tiles != null) requests?.submit(tiles, keys) else requests?.clear()
