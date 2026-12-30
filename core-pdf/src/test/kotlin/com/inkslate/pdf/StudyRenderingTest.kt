@@ -89,6 +89,50 @@ class StudyRenderingTest {
         }
     }
 
+    @Test fun unstyledV1TasksKeepTheirOriginalOriginBaselineAndWrapWidth() {
+        val plain = cards.first().copy(markdownText="- [ ] WWWW",fill=NoteFill.TRANSPARENT,border=false)
+        val advance = RichLayout(plain).runs.single().paint.measureText("WW")
+        val item = plain.copy(frame=Bounds(30f,10f,30f+25.6f+advance+.5f,140f))
+        val layout = RichLayout(item)
+        assertEquals(0f,item.cardInset,0f)
+        assertEquals(listOf("WW","WW"),layout.runs.map { it.value })
+        assertEquals(listOf(30f,57f),layout.runs.map { it.baseline })
+        for (run in layout.runs) assertEquals(55.6f,run.x,.001f)
+        val marker = layout.markers.single().box
+        assertEquals(31.6f,marker.l,.001f)
+        assertEquals(14.8f,marker.t,.001f)
+        assertEquals(0,item.taskAt(marker.center))
+    }
+
+    @Test fun narrowCardsYieldPaddingBeforeTruncatingATaskOrWrappingOffTheBottom() {
+        for (card in cards) for (content in listOf("W","Study")) {
+            val sample = card.copy(markdownText="- [ ] $content",rotation=.62f)
+            val advance = RichLayout(sample).runs.single().paint.measureText(content)
+            val tight = sample.copy(frame=Bounds(10f,8f,10f+25.6f+advance+4f,39f))
+            val layout = RichLayout(tight)
+            assertEquals(content,layout.runs.single().value)
+            val run = layout.runs.single()
+            val box = layout.markers.single().box
+            assertTrue(box.l > tight.x+tight.borderWidth)
+            assertTrue("last glyph must fit inside the edge",run.x+advance <= tight.frame.r-tight.borderWidth)
+            assertTrue(run.baseline+run.paint.descent() <= tight.frame.b-tight.borderWidth)
+            assertEquals(0,tight.taskAt(tight.toWorld(box.center)))
+        }
+    }
+
+    @Test fun styledCardsReserveVerticalRoomForTheActualLastDescender() {
+        for (card in cards) for (style in listOf(card,card.copy(border=false),card.copy(fill=NoteFill.TRANSPARENT))) {
+            val sample = style.copy(markdownText="Study\nStudy")
+            val descent = RichLayout(sample).runs.last().paint.descent()
+            val item = sample.copy(frame=Bounds(20f,10f,220f,10f+47f+descent+4f))
+            val lines = RichLayout(item).runs
+            assertEquals(listOf("Study","Study"),lines.map { it.value })
+            assertTrue(lines.first().baseline > item.y+item.fontSize)
+            assertTrue(lines.last().baseline+descent <= item.frame.b-1.2f)
+            assertTrue(lines.all { it.x > item.x+1.2f && it.x+it.paint.measureText(it.value) < item.frame.r-1.2f })
+        }
+    }
+
     private fun verifyCardPixels(pixel: (Int,Int)->Int) {
         for (card in cards) {
             val y = card.y.toInt()
@@ -101,6 +145,14 @@ class StudyRenderingTest {
             }
             val ink = (y+3..y+53).sumOf { v -> start.count { Color.red(pixel(it,v))<90 } }
             assertTrue("missing glyphs in ${card.alignment}: $ink",ink>260)
+            // Check the actual PNG and all four PDF rasters, including the edges of both rows.
+            for (row in listOf(y+3..y+31,y+32..y+61)) {
+                val columns = (25..358).filter { x -> row.any { v -> Color.red(pixel(x,v)) < 90 } }
+                assertTrue("ink touching the frame in ${card.alignment}",columns.first() >= 29 && columns.last() <= 354)
+            }
+            for (v in (y+1..y+4)+(y+71..y+74)) {
+                assertFalse((25..358).any { x -> Color.red(pixel(x,v)) < 90 })
+            }
             val marker=RichLayout(card).markers.first().box
             val edge=marker.l.roundToInt()
             assertTrue((edge-1..edge+1).any { Color.red(pixel(it,marker.center.y.toInt())) < 155 })

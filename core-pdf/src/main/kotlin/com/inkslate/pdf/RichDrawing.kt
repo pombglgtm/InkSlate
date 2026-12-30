@@ -24,15 +24,36 @@ internal class RichLayout(element: TextElement) {
     val markers = mutableListOf<ListMarker>()
 
     init {
-        // Keep legacy transparent frames flush. In a card, leave breathing room
-        // beside the strokes without consuming a line in short text boxes.
+        val lines = Markdown.parse(element.markdownText)
         val inset = element.cardInset
+        val fits = arrange(element,lines,inset)
+        if (inset > 0f && (!fits || inkBottom(element) > element.frame.b-inset)) {
+            // Tight cards must not lose a glyph or a whole line to decoration. Wrap
+            // at the original width, then use only the space each row can spare.
+            runs.clear()
+            markers.clear()
+            arrange(element,lines,0f)
+            val dy = min(inset,(element.frame.b-inkBottom(element))/2f)
+            if (dy > 0f) {
+                for (i in runs.indices) runs[i] = runs[i].copy(baseline=runs[i].baseline+dy)
+                for (i in markers.indices) markers[i] = markers[i].copy(box=markers[i].box.move(Vec2(0f,dy)))
+            }
+        }
+    }
+
+    private fun inkBottom(element: TextElement) = maxOf(
+        runs.lastOrNull()?.let { it.baseline+it.paint.descent() } ?: element.y,
+        markers.lastOrNull()?.let { it.box.b+it.weight/2f } ?: element.y)
+
+    private fun arrange(element: TextElement,lines: List<MarkdownLine>,inset: Float): Boolean {
         val x0 = element.x+inset
         val right = element.frame.r-inset
-        var y = element.y+min(inset,max(0f,(element.height-element.fontSize*1.35f)/2))
-        val bottom = element.frame.b
-        for ((index,line) in Markdown.parse(element.markdownText).withIndex()) {
-            if (y >= bottom) break
+        val extra = element.cardInset-inset
+        var y = element.y+inset
+        val bottom = element.frame.b-inset
+        var fits = true
+        for ((index,line) in lines.withIndex()) {
+            if (y >= bottom) return false
             val size = element.fontSize * when (line.heading) {
                 1 -> 1.6f
                 2 -> 1.35f
@@ -50,11 +71,13 @@ internal class RichLayout(element: TextElement) {
             // Align each visible line after shaping and wrapping. Its bullet or task box
             // moves with the first run, including an otherwise empty task.
             fun finishLine() {
+                if (x > right) fits = false
                 val spare = (right-x).coerceAtLeast(0f)
+                val pad = min(extra,spare/2f)
                 val dx = when (element.alignment) {
-                    TextAlignment.LEFT -> 0f
+                    TextAlignment.LEFT -> pad
                     TextAlignment.CENTER -> spare/2f
-                    TextAlignment.RIGHT -> spare
+                    TextAlignment.RIGHT -> spare-pad
                 }
                 if (dx > 0f) {
                     for (i in firstRun until runs.size) runs[i] = runs[i].copy(x=runs[i].x+dx)
@@ -69,7 +92,10 @@ internal class RichLayout(element: TextElement) {
                 y += size*1.35f
             }
             for (span in line.runs) {
-                if (left >= right || y >= bottom) break
+                if (left >= right || y >= bottom) {
+                    fits = false
+                    break
+                }
                 val bold = span.bold || line.heading > 0
                 val face = when {
                     bold && span.italic -> Typeface.BOLD_ITALIC
@@ -97,9 +123,11 @@ internal class RichLayout(element: TextElement) {
                     start = end
                     if (start < value.length) finishLine()
                 }
+                if (start < value.length) fits = false
             }
             finishLine()
         }
+        return fits
     }
 }
 

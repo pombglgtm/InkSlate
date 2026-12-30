@@ -254,6 +254,7 @@ internal class InkView(context: Context,
     }
     private var showHover = false
     private var hover: Vec2? = null
+    private var hoverDot = false
     private var hoverEraser = false
     private var hoverSide = false
     private lateinit var laser: LaserTrails
@@ -263,13 +264,18 @@ internal class InkView(context: Context,
     }
     private val excerpt = ExcerptOverlay()
     private var captureStart: Pair<Sheet,Vec2>? = null
-    private var sideClick = false
+    private var sidePressedAt: Long? = null
     private val boardPosition = BoardPosition(density)
     private val cursor = object : View(context) {
         private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xff3689ef.toInt()
             strokeWidth = 1.6f*density
             style = Paint.Style.STROKE
+        }
+        private val eraser = Paint(pen).apply { strokeWidth = 2f*density }
+        private fun drawRange(canvas: Canvas,p: Vec2,radius: Float,sheet: Sheet) {
+            eraser.color = if (this@InkView.display.frame.darkInk(sheet)) 0xffffbf72.toInt() else 0xffad410a.toInt()
+            canvas.drawCircle(p.x,p.y,radius*sheet.transform.scale,eraser)
         }
         override fun onDraw(canvas: Canvas) {
             if (!lower && excerpt.draw(canvas,this@InkView.display.frame,density)) postInvalidateOnAnimation()
@@ -279,22 +285,22 @@ internal class InkView(context: Context,
                 boardPosition.draw(canvas)
             val guide = this@InkView.overlay.preview as? Preview.Trace
             val tip = guide?.eraserTip
-            val tr = (drawSheet ?: mirrored)?.transform
-            if (tip != null && tr != null) {
-                val p = tr.screen(tip)
-                canvas.drawCircle(p.x,p.y,guide.style.pen.width*.5f*tr.scale,pen)
+            val target = drawSheet ?: mirrored
+            if (tip != null && target != null) {
+                drawRange(canvas,target.transform.screen(tip),guide.style.pen.width*.5f,target)
             } else hover?.let { p ->
                 val sheet = hitSheet(p)
                 val tools = sheet?.pane?.tools ?: model.active?.tools
                 val erasing = hoverEraser || if (hoverSide) model.settings.side == SideAction.ERASE
                     else tools?.tool == Tool.ERASER
-                if (!erasing) canvas.drawCircle(p.x,p.y,3f*density,pen)
-                else if (sheet != null && tools != null)
-                    canvas.drawCircle(p.x,p.y,tools.eraserRadius*sheet.transform.scale,pen)
+                if (erasing) {
+                    if (sheet != null && tools != null) drawRange(canvas,p,tools.eraserRadius,sheet)
+                } else if (hoverDot) canvas.drawCircle(p.x,p.y,3f*density,pen)
             }
         }
     }
     private fun clearHover() {
+        sidePressedAt = null
         if (hover == null) return
         hover = null
         cursor.invalidate()
@@ -399,7 +405,11 @@ internal class InkView(context: Context,
         discardStaleCover()
         overlay.checkHandoff(model.rich?.crop)
         showHover = hoverEnabled
-        if (!showHover) clearHover()
+        // A stationary stylus can switch tools. Only a fresh hover may restore a disabled dot.
+        if (hover != null) {
+            if (!showHover) hoverDot = false
+            cursor.invalidate()
+        }
         val changed = pdfQuality != quality
         if (changed) {
             pdfQuality = quality
@@ -408,6 +418,7 @@ internal class InkView(context: Context,
         if (width == 0 || height == 0 || model.pages.isEmpty()) return
         if (reset != model.reset) {
             guard.cancel(SystemClock.uptimeMillis())
+            clearHover()
             endMirror()
             overlay.clear()
             abort(restore=false)
@@ -681,7 +692,6 @@ internal class InkView(context: Context,
         endMirror()
         captureStart = null
         excerpt.preview = null
-        sideClick = false
         guard.cancel(SystemClock.uptimeMillis(),windowLost=true)
         taps.reset(SystemClock.uptimeMillis())
         lastCenter = null
@@ -703,13 +713,22 @@ internal class InkView(context: Context,
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (::model.isInitialized && event.actionButton == BUTTON_STYLUS_PRIMARY && isPen(event,0)) {
-            if (event.actionMasked == ACTION_BUTTON_PRESS) sideClick = guard.penId == null
+            // Some pens deliver a button transition without another HOVER_MOVE.
+            if (hover != null) {
+                hoverSide = event.actionMasked == ACTION_BUTTON_PRESS
+                cursor.invalidate()
+            }
+            if (event.actionMasked == ACTION_BUTTON_PRESS) sidePressedAt = event.eventTime.takeIf { guard.penId == null }
             if (event.actionMasked == ACTION_BUTTON_RELEASE) {
-                if (sideClick && guard.penId == null && !model.busy && model.desk?.locked != true) {
+                // Only a click locks the eraser. A held preview, pen down or exit is temporary.
+                val pressed = sidePressedAt
+                sidePressedAt = null
+                val click = pressed != null && (model.settings.side != SideAction.ERASE ||
+                    event.eventTime-pressed in 0L until ViewConfiguration.getLongPressTimeout().toLong())
+                if (click && guard.penId == null && !model.busy && model.desk?.locked != true) {
                     model.desk?.focus(model)
                     model.active?.let { model.setTools(model.sideTools(it.tools,true)) }
                 }
-                sideClick = false
             }
             return true
         }
@@ -726,8 +745,9 @@ internal class InkView(context: Context,
             abort()
             lastCenter = null
         }
-        if (showHover && active && guard.penId == null && event.x.isFinite() && event.y.isFinite()) {
+        if (active && guard.penId == null && event.x.isFinite() && event.y.isFinite()) {
             hover = Vec2(event.x, event.y)
+            hoverDot = showHover
             hoverEraser = event.getToolType(0) == TOOL_TYPE_ERASER
             hoverSide = event.buttonState and BUTTON_STYLUS_PRIMARY != 0
             cursor.invalidate()
@@ -1037,7 +1057,6 @@ internal class InkView(context: Context,
         val up = action == ACTION_UP || action == ACTION_POINTER_UP
         val cancelled = e.flags and FLAG_CANCELED != 0
         if (down && !cancelled && isPen(e,i)) {
-            sideClick = false
             model.desk?.focus(model)
             // A new pen may take over a suppressed palm stream or a provisional finger stroke.
             abort()

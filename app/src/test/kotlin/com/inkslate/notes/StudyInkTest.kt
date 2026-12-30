@@ -3,6 +3,9 @@ package com.inkslate.notes
 import android.graphics.*
 import android.os.Looper
 import android.view.MotionEvent.*
+import android.view.SurfaceView
+import android.view.View
+import androidx.core.view.children
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import com.inkslate.canvas.*
@@ -337,6 +340,44 @@ class StudyInkTest {
             assertSame(originals.last(),pane.scene)
             for (i in 2 downTo 0) { pane.undo(); assertEquals(originals[i],pane.scene) }
             for (i in 1..3) { pane.redo(); assertEquals(originals[i],pane.scene) }
+        }
+    }
+
+    @Test fun temporaryEraserHasVisibleRangeOnBothPapersAndReleasesToUnchangedPixels() {
+        note().use { h ->
+            assertFalse(model.settings.showHover)
+            pane.add(line("line",250f,BrushType.BALLPOINT,Color.BLACK,3f,1f))
+            model.setTools(pane.tools.copy(eraserRadius=Eraser.LARGE))
+            val painter = h.current.painter
+            fun capture() = Bitmap.createBitmap(800,1080,Bitmap.Config.ARGB_8888).apply {
+                val canvas = Canvas(this)
+                painter.drawScene(canvas,width,height,painter.frame)
+                h.view.children.filter { it !is SurfaceView && it.visibility == View.VISIBLE }.forEach { it.draw(canvas) }
+            }
+            for ((index,dark) in listOf(false,true).withIndex()) {
+                model.dark = dark
+                h.show()
+                val tr = pane.viewport
+                val p = tr.screen(Vec2(215f,250f))
+                val time = 1000L+500L*index
+                h.event(time,ACTION_HOVER_ENTER,true,p.x to p.y)
+                val before = capture()
+                h.view.sendPointer(time+20,ACTION_HOVER_MOVE,true,p.x to p.y,buttons=BUTTON_STYLUS_PRIMARY)
+                val guide = capture()
+                guide.save(if (dark) "eraser-night" else "eraser-day")
+                val x = p.x.toInt()
+                val y = (p.y-Eraser.LARGE*tr.scale).roundToInt()
+                val paper = Color.luminance(before.getPixel(x,y))
+                val contrast = (y-2..y+2).maxOf {
+                    val ink = Color.luminance(guide.getPixel(x,it))
+                    (max(ink,paper)+.05f)/(min(ink,paper)+.05f)
+                }
+                assertTrue("working ring contrast $contrast",contrast >= 3f)
+                h.event(time+40,ACTION_HOVER_MOVE,true,p.x to p.y)
+                assertTrue(before.sameAs(capture()))
+                h.event(time+60,ACTION_HOVER_EXIT,true,p.x to p.y)
+                assertTrue(h.current.previews.isEmpty())
+            }
         }
     }
 

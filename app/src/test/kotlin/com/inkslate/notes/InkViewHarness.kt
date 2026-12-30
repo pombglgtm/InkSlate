@@ -194,9 +194,15 @@ internal fun InkView.sendPointer(time: Long, action: Int, pen: Boolean, vararg x
     val event = MotionEvent.obtain(time / 100 * 100, time, action, xy.size, props, coords,
         0, buttons, 1f, 1f, 1, 0, if (pen) InputDevice.SOURCE_STYLUS else InputDevice.SOURCE_TOUCHSCREEN, flags)
     try {
-        if (action == ACTION_HOVER_ENTER || action == ACTION_HOVER_MOVE || action == ACTION_HOVER_EXIT)
-            onHoverEvent(event)
-        else onTouchEvent(event)
+        when (action) {
+            ACTION_HOVER_ENTER, ACTION_HOVER_MOVE, ACTION_HOVER_EXIT -> onHoverEvent(event)
+            ACTION_BUTTON_PRESS, ACTION_BUTTON_RELEASE -> {
+                // The framework sets actionButton separately from the remaining held buttons.
+                MotionEvent::class.java.getMethod("setActionButton",Integer.TYPE).invoke(event,BUTTON_STYLUS_PRIMARY)
+                onGenericMotionEvent(event)
+            }
+            else -> onTouchEvent(event)
+        }
     } finally { event.recycle() }
 }
 

@@ -7,6 +7,7 @@ import android.graphics.Path
 import android.os.Looper
 import android.view.MotionEvent.*
 import android.view.SurfaceView
+import android.view.ViewConfiguration
 import androidx.core.view.children
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -420,6 +421,22 @@ class ZoomInkViewTest {
         assertTrue(pane.scene.elements.isEmpty())
     }
 
+    // Ignore the two filled circles of the Zoom target grip.
+    private fun InkView.outlines() = rings().filter { it.style == Paint.Style.STROKE }
+
+    private fun InkView.assertEraserRing(radius: Float,at: Vec2? = null) {
+        val visible = outlines()
+        assertEquals("one eraser outline at radius $radius",1,visible.size)
+        val ring = visible.single()
+        assertNotEquals("the eraser range is not the optional pen dot",0xff3689ef.toInt(),ring.color)
+        assertEquals(255,Color.alpha(ring.color))
+        assertEquals(radius,ring.radius,.001f)
+        if (at != null) {
+            assertEquals(at.x,ring.x,.001f)
+            assertEquals(at.y,ring.y,.001f)
+        }
+    }
+
     @Test fun sideAndTipEraseWithExactlyTheDisplayedRadiusOnBothCamerasEvenWithHoverOff() =
         views(PAGED_NOTEBOOK) { upper,dock ->
             val center = zoom.box!!.center
@@ -429,10 +446,7 @@ class ZoomInkViewTest {
             val cameras = listOf(upper to upperScale,dock to dockScale)
             fun update() = cameras.forEach { it.first.view.update(model.revision,model.dark) }
             fun rings(radius: Float) {
-                for ((camera,scale) in cameras) {
-                    val ring = camera.view.rings().single { it.color == 0xff3689ef.toInt() }
-                    assertEquals(radius*scale,ring.radius,.001f)
-                }
+                for ((camera,scale) in cameras) camera.view.assertEraserRing(radius*scale)
             }
             fun line(id: String,brush: BrushType,dy: Float) = StrokeElement(id,brush,Color.BLACK,2f,.5f,
                 listOf(-70f,70f).map { StrokePoint(center.x+it,center.y+dy,.5f,0f,0f,0L) },1)
@@ -444,20 +458,25 @@ class ZoomInkViewTest {
             update()
             fun side(t: Long,action: Int) =
                 dock.view.sendPointer(t,action,true,450f to 135f,buttons=BUTTON_STYLUS_PRIMARY)
+            assertFalse(model.settings.showHover)
             side(1000,ACTION_HOVER_ENTER)
-            assertTrue(dock.view.rings().isEmpty())
+            dock.view.assertEraserRing(16f*dockScale,Vec2(450f,135f))
             model.settings.changeHover(true)
             update()
             side(1020,ACTION_HOVER_MOVE)
-            assertEquals(16f*dockScale,dock.view.rings().single().radius,.001f)
+            dock.view.assertEraserRing(16f*dockScale)
             model.settings.changeHover(false)
             update()
-            assertTrue(dock.view.rings().isEmpty())
+            dock.view.assertEraserRing(16f*dockScale)
+            side(1060,ACTION_BUTTON_PRESS)
             side(1100,ACTION_DOWN)
             rings(16f)
             side(1120,ACTION_MOVE)
             rings(16f)
             side(1140,ACTION_UP)
+            side(1150,ACTION_HOVER_ENTER)
+            dock.view.assertEraserRing(16f*dockScale)
+            dock.view.sendPointer(1160,ACTION_BUTTON_RELEASE,true,450f to 135f)
             assertEquals(Tool.INK,pane.tools.tool)
             assertTrue(dock.view.rings().isEmpty())
             assertSame(ink,pane.element("black"))
@@ -470,13 +489,120 @@ class ZoomInkViewTest {
             val p = pane.viewport.screen(center)
             fun tip(t: Long,action: Int) = upper.view.sendPointer(t,action,true,p.x to p.y,eraser=true)
             tip(2000,ACTION_HOVER_ENTER)
-            assertEquals(Eraser.LARGE*upperScale,upper.view.rings().single { it.color == 0xff3689ef.toInt() }.radius,.001f)
+            upper.view.assertEraserRing(Eraser.LARGE*upperScale,p)
             tip(2020,ACTION_DOWN)
             rings(Eraser.LARGE)
             tip(2040,ACTION_UP)
             assertEquals(4,pane.scene.elements.filterIsInstance<StrokeElement>().count { it.brushType == BrushType.HIGHLIGHTER })
             assertSame(ink,pane.element("black"))
             assertTrue(cameras.all { it.first.current.previews.isEmpty() })
+        }
+
+    @Test fun selectedPhysicalAndHeldEraserHoverFollowTheCameraIndependentlyOfThePenDot() =
+        views(PAGED_NOTEBOOK) { upper,dock ->
+            var time = 1000L
+            for (enabled in listOf(false,true)) {
+                model.settings.changeHover(enabled)
+                for (camera in listOf(upper,dock)) {
+                    val view = camera.view
+                    val tr = camera.current.painter.frame.sheets.single().transform
+                    val point = tr.screen(zoom.box!!.center)
+                    fun update() = view.update(model.revision,model.dark)
+                    fun send(action: Int,tip: Boolean = false,held: Boolean = false) {
+                        time += 20
+                        view.sendPointer(time,action,true,point.x to point.y,eraser=tip,
+                            buttons=if (held) BUTTON_STYLUS_PRIMARY else 0)
+                    }
+                    fun pen() {
+                        if (!enabled) assertTrue(view.outlines().isEmpty())
+                        else assertEquals(Ring(point.x,point.y,3f*view.resources.displayMetrics.density,
+                            0xff3689ef.toInt(),Paint.Style.STROKE),view.outlines().single())
+                    }
+                    for (mode in EraseMode.entries) {
+                        model.setTools(pane.tools.copy(tool=Tool.ERASER,eraser=mode,eraserRadius=Eraser.SMALL))
+                        update()
+                        send(ACTION_HOVER_ENTER)
+                        view.assertEraserRing(Eraser.SMALL*tr.scale,point)
+                        model.setTools(pane.tools.copy(eraserRadius=18.5f))
+                        update()
+                        view.assertEraserRing(18.5f*tr.scale,point)
+                        model.setTools(pane.tools.copy(tool=Tool.INK))
+                        update()
+                        pen()
+                        send(ACTION_HOVER_MOVE,tip=true)
+                        view.assertEraserRing(18.5f*tr.scale,point)
+                        send(ACTION_HOVER_MOVE)
+                        pen()
+                        send(ACTION_HOVER_MOVE,held=true)
+                        view.assertEraserRing(18.5f*tr.scale,point)
+                        send(ACTION_HOVER_MOVE)
+                        pen()
+                        send(ACTION_HOVER_MOVE,held=true)
+                        send(ACTION_BUTTON_RELEASE)
+                        pen()
+                        assertEquals(Tool.INK,pane.tools.tool)
+                        send(ACTION_HOVER_MOVE,tip=true)
+                        send(ACTION_HOVER_EXIT)
+                        assertTrue(view.outlines().isEmpty())
+                    }
+                    send(ACTION_HOVER_ENTER,tip=true)
+                    view.assertEraserRing(18.5f*tr.scale,point)
+                    view.onWindowFocusChanged(false)
+                    assertTrue(view.outlines().isEmpty())
+                    view.onWindowFocusChanged(true)
+                    assertTrue(view.outlines().isEmpty())
+                }
+            }
+        }
+
+    @Test fun aStationaryPenCanClickToLockOrUnlockErasingWithoutLosingPalmRejection() =
+        views(INFINITE_CANVAS) { upper,dock ->
+            val before = pane.viewport
+            val radius = pane.tools.eraserRadius*before.scale
+            fun send(t: Long,action: Int,held: Boolean = false) =
+                upper.view.sendPointer(t,action,true,120f to 182f,
+                    buttons=if (held) BUTTON_STYLUS_PRIMARY else 0)
+            send(1000,ACTION_HOVER_ENTER)
+            assertTrue(upper.view.outlines().isEmpty())
+            model.settings.changeSide(SideAction.SELECT)
+            send(1020,ACTION_HOVER_MOVE,true)
+            assertTrue(upper.view.outlines().isEmpty())
+            send(1040,ACTION_HOVER_MOVE)
+            model.settings.changeSide(SideAction.ERASE)
+            send(1100,ACTION_BUTTON_PRESS,true)
+            upper.view.assertEraserRing(radius)
+            send(1120,ACTION_BUTTON_RELEASE)
+            assertEquals(Tool.ERASER,pane.tools.tool)
+            upper.view.assertEraserRing(radius)
+            upper.pinch(1600)
+            assertEquals(before,pane.viewport)
+            send(1700,ACTION_BUTTON_PRESS,true)
+            send(1720,ACTION_BUTTON_RELEASE)
+            assertEquals(Tool.INK,pane.tools.tool)
+            assertTrue(upper.view.outlines().isEmpty())
+            send(1800,ACTION_HOVER_MOVE,true)
+            upper.view.assertEraserRing(radius)
+            dock.event(1820,ACTION_HOVER_ENTER,true,450f to 135f)
+            assertTrue(upper.view.outlines().isEmpty())
+            dock.event(1900,ACTION_HOVER_EXIT,true,450f to 135f)
+            upper.pinch(2249)
+            assertEquals(before,pane.viewport)
+            upper.pinch(2450)
+            assertTrue(pane.viewport.scale > before.scale)
+            // Releasing a long hover hold or a press abandoned on exit is not a lock click.
+            val release = 3000L+ViewConfiguration.getLongPressTimeout()+1L
+            send(2900,ACTION_HOVER_ENTER)
+            send(3000,ACTION_BUTTON_PRESS,true)
+            send(3020,ACTION_HOVER_MOVE,true)
+            upper.view.assertEraserRing(pane.tools.eraserRadius*pane.viewport.scale)
+            send(release,ACTION_BUTTON_RELEASE)
+            assertEquals(Tool.INK,pane.tools.tool)
+            assertTrue(upper.view.outlines().isEmpty())
+            send(release+100,ACTION_BUTTON_PRESS,true)
+            send(release+110,ACTION_HOVER_EXIT,true)
+            send(release+120,ACTION_BUTTON_RELEASE)
+            assertEquals(Tool.INK,pane.tools.tool)
+            assertTrue(upper.view.outlines().isEmpty())
         }
 
     @Test fun mirroredTurnUsesEachWindowsOwnAcknowledgementAndFocusLossCancelsTheNextTurn() =
