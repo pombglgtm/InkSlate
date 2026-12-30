@@ -108,9 +108,14 @@ internal class InkView(context: Context,
 
     private fun scenePresented(generation: Long,id: Long) {
         // A committed callback may reach the UI thread before Compose updates this view.
+        val stale = veil.isVisible && !isFrameCurrent()
         discardStaleCover()
         veil.presented(generation,id)
         overlay.presented(id)
+        // A just-completed PDF preview can already have queued another transaction.
+        // Replace its scene before InkDisplay schedules it, or the old theme/page
+        // could otherwise receive a new ticket and expose the wrong pixels.
+        if (stale && surfaceReady) syncViewport()
     }
 
     private fun overlayRecorded(editing: Boolean) {
@@ -348,6 +353,7 @@ internal class InkView(context: Context,
         owner?.lifecycle?.addObserver(screenLifecycle)
         fun current(pdf: PdfTiles) = surfaceReady && model.pdf?.tiles === pdf && reset == model.reset
         requests = TileRequests(Dispatchers.Main.immediate, PdfTiles::load,
+            current = PdfTiles::isCurrent,
             invalidate = { if (current(it)) display.invalidate() },
             failed = { pdf, e ->
                 if (current(pdf)) {
@@ -583,7 +589,7 @@ internal class InkView(context: Context,
                 i to local else null
         }.sortedBy { abs(it.first - anchor) }
         val tiles = model.pdf?.tiles
-        val keys = if (surfaceReady && tiles != null) {
+        val request = if (surfaceReady && tiles != null) {
             // The peer can synchronize its camera before Compose updates its local
             // revision. Never let that stale value retire the new plan for both views.
             tiles.setQuality(model.settings.pdfQuality)
@@ -592,8 +598,11 @@ internal class InkView(context: Context,
                 page.sourcePdfPageIndex?.let { PdfViewport(it, page.width, page.height, local) }
             }
             plannedPdf = tiles
-            tiles.plan(regions,width,height,pdfWindow,split=reader!=null)
-        } else emptyList()
+            tiles.request(regions,width,height,pdfWindow,split=reader!=null) { offset ->
+                model.pages.getOrNull(anchor + offset)?.planned()
+            }
+        } else null
+        val keys = request?.visible.orEmpty()
         for ((i, local) in visiblePages) {
             val page = model.pages.getOrNull(i) ?: continue
             val pane = model.sessionAt(i)
@@ -628,7 +637,9 @@ internal class InkView(context: Context,
         display.update(Frame(sheets,model.dark,model.revision,model.settings.pdfNight), commit)
         overlay.updateColors(display.frame)
         cursor.invalidate()
-        if (surfaceReady && tiles != null) requests?.submit(tiles, keys) else requests?.clear()
+        if (tiles != null && request != null)
+            requests?.submit(tiles, keys, request.prefetch, tr, request.generation)
+        else requests?.clear()
         if (!lower && reader != null) peer?.syncDock()
     }
 

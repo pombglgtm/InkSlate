@@ -62,10 +62,13 @@ internal class PdfSession(private val dao: LibraryDao, val source: File, private
                 val total = pdfPages.size
                 var count = total - pending.size
                 status = "正在索引 $count / $total"
-                if (pending.isNotEmpty()) SourcePdf.extract(source, pending.keys.toList()) { i, text ->
-                    ensureActive()
-                    files.index(epoch,pending.getValue(i),text)
-                    status = "正在索引 ${++count} / $total"
+                if (pending.isNotEmpty()) {
+                    tiles.awaitBackground()
+                    SourcePdf.extract(source, pending.keys.toList(), tiles::awaitBackground) { i, text ->
+                        ensureActive()
+                        files.index(epoch,pending.getValue(i),text)
+                        status = "正在索引 ${++count} / $total"
+                    }
                 }
                 status = "索引已完成"
             } catch (e: CancellationException) {

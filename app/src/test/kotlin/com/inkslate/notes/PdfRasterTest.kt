@@ -160,12 +160,17 @@ class PdfRasterTest {
         val views = reading.pages.sortedBy { kotlin.math.abs(it.index-2) }
             .map { PdfViewport(it.index,it.paper.x,it.paper.y,it.tr) }
         PdfTiles(chart("preview.pdf",2),PdfMemory(256,512L shl 20)).use { pdf ->
+            // Restore normal resolution from a pressure preview. Entering a neighbouring
+            // page alone must no longer change the whole-page key.
+            assertTrue(pdf.reduceMemory())
             val single = pdf.plan(views.take(1),1800,2800).first()
             runBlocking { pdf.load(listOf(single)) {} }
             val original = requireNotNull(pdf.peek(single))
+            pdf.setQuality(PdfQuality.ULTRA)
             val keys = pdf.plan(views,1800,2800)
             val next = keys.first()
             assertNotEquals(single.height,next.height)
+            assertTrue(next.height > single.height)
             assertNull(pdf.peek(next))
             assertSame(original,pdf.drawable(next)?.second)
             assertNull(pdf.drawable(keys.first { it.page == 1 }))

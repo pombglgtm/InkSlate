@@ -117,7 +117,7 @@ class PdfClarityTest {
                     min(window.x.toInt(),ceil(end.x).toInt()), min(window.y.toInt(), ceil(end.y).toInt()))
                 val own = keys.filter { it.page == p.index }
                 val preview = own.single { it.preview }
-                assertEquals(2048, max(preview.width,preview.height))
+                assertEquals(1024, max(preview.width,preview.height))
                 val blocks = own.filterIsInstance<PdfPatch>()
                 assertTrue(reading.id, blocks.isNotEmpty())
                 covered(bounds, blocks)

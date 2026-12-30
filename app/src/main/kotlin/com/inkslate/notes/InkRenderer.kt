@@ -43,6 +43,16 @@ internal class InkRenderer(
     val front = FrontGeometry()
     /** Draw PDF pixels before entering the world-space transform used by ink and selection. */
     private val nightFilter by lazy(LazyThreadSafetyMode.NONE) { ColorMatrixColorFilter(pdfNightMatrix()) }
+    private val dimFilter by lazy(LazyThreadSafetyMode.NONE) {
+        // Equivalent to the former 0x2a08111a film on opaque PDF pixels, with
+        // premultiplied byte offsets. Do not touch the cache or tint the ink.
+        val k = 213f / 255f
+        ColorMatrixColorFilter(floatArrayOf(
+            k,0f,0f,0f,1f,
+            0f,k,0f,0f,2f,
+            0f,0f,k,0f,4f,
+            0f,0f,0f,1f,0f))
+    }
     private fun drawPdf(canvas: Canvas, sheet: Sheet, frame: Frame) {
         val pdf = sheet.pdf ?: return
         val tr = sheet.transform
@@ -52,10 +62,18 @@ internal class InkRenderer(
         val depth = canvas.save()
         try {
             if (!canvas.clipRect(origin.x, origin.y, origin.x + w, origin.y + h)) return
-            val smart = frame.dark && frame.night == PdfNight.SMART
-            canvas.drawColor(if (smart) NIGHT_PAPER else Color.WHITE)
             paint.reset()
-            if (smart) paint.colorFilter = nightFilter
+            when {
+                !frame.dark -> canvas.drawColor(Color.WHITE)
+                frame.night == PdfNight.SMART -> {
+                    canvas.drawColor(NIGHT_PAPER)
+                    paint.colorFilter = nightFilter
+                }
+                else -> {
+                    canvas.drawColor(0xffd6d7d9.toInt())
+                    paint.colorFilter = dimFilter
+                }
+            }
             val ready = sheet.keys.mapNotNull { pdf.drawable(it) }.filter { (key, image) ->
                 !image.isRecycled && image.width == key.width && image.height == key.height
             }
@@ -90,7 +108,6 @@ internal class InkRenderer(
                     }
                 }
             }
-            if (frame.dark && !smart) canvas.drawColor(0x2a08111a)
         } finally { canvas.restoreToCount(depth) }
     }
 

@@ -156,11 +156,13 @@ object SourcePdf {
         return siblings(root.firstChild, 0)
     }
 
-    suspend fun extract(source: File, indices: List<Int>, consume: suspend (Int, String) -> Unit) {
+    suspend fun extract(source: File, indices: List<Int>, beforePage: suspend () -> Unit = {},
+                        consume: suspend (Int, String) -> Unit) {
         PDDocument.load(source, memory()).use { pdf ->
             val stripper = PDFTextStripper().apply { sortByPosition = true }
             for (i in indices) {
                 currentCoroutineContext().ensureActive()
+                beforePage()
                 require(i in 0 until pdf.numberOfPages)
                 stripper.startPage = i + 1
                 stripper.endPage = i + 1

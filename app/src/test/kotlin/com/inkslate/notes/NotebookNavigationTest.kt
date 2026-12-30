@@ -20,6 +20,7 @@ import com.inkslate.pdf.PdfNight
 import com.inkslate.pdf.PdfPatch
 import com.inkslate.pdf.PdfQuality
 import com.inkslate.pdf.PdfTiles
+import com.inkslate.pdf.PdfTileKey
 import com.inkslate.storage.*
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
@@ -27,6 +28,7 @@ import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
@@ -935,6 +937,140 @@ class NotebookNavigationTest {
                 assertFalse(h.view.veil.isShown)
                 assertFalse(output.released)
             }
+        }
+    }
+
+    @Test @Config(shadows=[SoftwarePdf::class,SoftwarePage::class])
+    fun aQueuedPdfRepaintCannotResubmitTheOldNightFrameWhileComposeIsBehind() {
+        val pdf = reopenOnTablet()
+        model.dark = true
+        InkViewHarness(model,lifecycle=model.life).use { h ->
+            h.current.present()
+            h.advance()
+            h.resize(711,961,0)
+            val output = h.current
+            val old = output.tickets.last()
+            val keys = output.painter.frame.sheets.flatMap { it.keys }
+            assertTrue(keys.any { it is PdfPatch })
+            h.awaitRender { keys.all { pdf.peek(it) != null } }
+            h.advance(20)
+            assertEquals(old,output.tickets.last())
+            assertNotNull(h.view.veil.snapshot)
+            model.settings.changePdfNight(PdfNight.DIM)
+            output.painter.presented(old)
+            // A PDF invalidation is already queued. Let Choreographer run before Compose.
+            h.advance(40)
+            h.view.update(model.revision,true)
+            h.advance(40)
+            assertTrue(h.view.veil.isShown)
+            assertNull(h.view.veil.snapshot)
+            assertTrue(output.tickets.last() > old)
+            assertEquals(PdfNight.DIM,output.frames.last().night)
+            output.present()
+            h.advance()
+            assertFalse(h.view.veil.isShown)
+        }
+    }
+
+    @Test @Config(shadows=[SoftwarePdf::class,SoftwarePage::class])
+    fun attachedInkViewReadsLogicalNeighboursAfterDetailAndReusesThemOnReturn() {
+        val pdf = reopenOnTablet()
+        val backend = pdf.software()
+        model.dark = true
+        if (model.continuous) model.toggleLayout()
+        await { !model.busy && !model.continuous }
+        fun cached(i: Int) = pdf.drawable(PdfTileKey(i,1,1,0,0,true))?.second
+        InkViewHarness(model,lifecycle=model.life).use { h ->
+            h.awaitRender { cached(2)!=null }
+            val seen = java.util.concurrent.CopyOnWriteArrayList<Int>()
+            backend.beforeRender = { page,_,_ -> seen.add(page) }
+            fun jump(index: Int) {
+                model.jump(index)
+                await { !model.busy && model.index==index }
+                h.view.update(model.revision,model.dark)
+                h.current.present()
+                h.advance(20)
+            }
+            jump(5)
+            h.awaitRender { (3..7).all { cached(it)!=null } }
+            val page = h.current.painter.frame.sheets.single()
+            assertTrue(page.keys.all { it.page==5 && pdf.peek(it)!=null })
+            val current = checkNotNull(cached(5))
+            val next = checkNotNull(cached(6))
+            val order = seen.toList()
+            println("INK_READ anchor=5 order=$order")
+            assertEquals(page.keys.size,order.takeWhile { it==5 }.size)
+            assertEquals(listOf(6,4,7,3),order.drop(page.keys.size))
+            seen.clear()
+            jump(6)
+            assertSame(next,pdf.peek(h.current.painter.frame.sheets.single().keys.first()))
+            jump(5)
+            assertSame(current,pdf.peek(h.current.painter.frame.sheets.single().keys.first()))
+            assertTrue("no rendering on cached fast jumps: $seen",seen.isEmpty())
+        }
+    }
+
+    @Test @Config(shadows=[SoftwarePdf::class,SoftwarePage::class])
+    fun movingInkViewPublishesTheInFlightPreviewBeforeUpAndDefersEveryCrop() {
+        val pdf = reopenOnTablet()
+        val backend = pdf.software()
+        model.dark = true
+        assertTrue(model.continuous)
+        InkViewHarness(model,lifecycle=model.life).use { h ->
+            fun visible() = h.current.painter.frame.sheets.flatMap { it.keys }
+            h.awaitRender { pdf.drawable(PdfTileKey(2,1,1,0,0,true))!=null }
+            val started = CountDownLatch(1)
+            val gate = CountDownLatch(1)
+            val calls = java.util.concurrent.CopyOnWriteArrayList<Int>()
+            backend.beforeRender = { page,_,_ ->
+                calls += page
+                if (page==5 && started.count!=0L) {
+                    started.countDown()
+                    check(gate.await(5,TimeUnit.SECONDS))
+                }
+            }
+            try {
+                model.jump(5)
+                await { !model.busy && model.index==5 }
+                h.view.update(model.revision,true)
+                assertTrue(started.await(5,TimeUnit.SECONDS))
+                val key = visible().single { it.preview && it.page==5 }
+                val positions = mutableSetOf<Float>()
+                h.event(2000,ACTION_DOWN,false,300f to 710f)
+                repeat(30) { i ->
+                    h.event(2008L+8*i,ACTION_MOVE,false,300f to (655f-i*3.375f))
+                    h.current.present()
+                    h.advance(8)
+                    positions += h.current.painter.frame.sheets.first { it.keys.contains(key) }.transform.offset.y
+                }
+                assertEquals(30,positions.size)
+                assertNull(pdf.peek(key))
+                repeat(2) { h.current.present(); h.advance(17) }
+                val before = h.current.frames.size
+                gate.countDown()
+                await { visible().filter { it.preview }.all { pdf.peek(it)!=null } }
+                // No new MOVE, UP or model update: only a PDF cache notification can
+                // request this repaint. Stay below 75 ms since the final input sample.
+                var ticks=0
+                var next=System.nanoTime()
+                await {
+                    if (ticks<25 && System.nanoTime()>=next) {
+                        h.advance(1)
+                        ticks++
+                        next=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(8)
+                    }
+                    h.current.frames.size>before
+                }
+                val previews=visible().filter { it.preview }
+                val crops=visible().filterNot { it.preview }
+                assertEquals(listOf(5,6),previews.map { it.page })
+                assertEquals(listOf(5,6),calls.toList())
+                assertTrue(crops.isNotEmpty() && crops.none { pdf.peek(it)!=null })
+                assertTrue(h.current.previews.isEmpty())
+                println("INK_MOVE offsets=${positions.size} native=$calls newFrames=${h.current.frames.size-before} cropsWhileMoving=0")
+                h.event(2260,ACTION_UP,false,300f to (655f-29*3.375f))
+                h.awaitRender { crops.all { pdf.peek(it)!=null } }
+            } finally { gate.countDown() }
         }
     }
 }

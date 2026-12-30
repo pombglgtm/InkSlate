@@ -6,11 +6,6 @@ import android.os.ParcelFileDescriptor
 import java.io.Closeable
 import java.io.File
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlin.math.*
 
 /** Crop in renderer coordinates without allocating a bitmap for the entire page. */
@@ -67,31 +62,12 @@ internal fun PdfRenderer.Page.renderRegion(bitmap: Bitmap, w: Int, h: Int, x: In
     render(bitmap, area.clip, area.matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 }
 
-/** A native page already rendering cannot be preempted. Recheck priority *after* taking
- * the mutex so older queued thumbnails cannot delay a newly visible page. */
-internal class PdfRenderQueue {
-    private val lock = Mutex()
-    private val visible = MutableStateFlow(0)
-
-    suspend fun <T> foreground(block: suspend () -> T): T {
-        visible.update { it + 1 }
-        try { return block() }
-        finally { visible.update { it - 1 } }
-    }
-
-    suspend fun <T> page(thumbnail: Boolean, draw: suspend () -> T): T {
-        while (true) {
-            if (thumbnail) visible.first { it == 0 }
-            lock.withLock {
-                currentCoroutineContext().ensureActive()
-                if (!thumbnail || visible.value == 0) return draw()
-            }
-        }
-    }
-}
-
 /** Identity only. No references to a View, Activity or its lifecycle. */
 class PdfWindow(val dock: Boolean = false)
+
+class PdfWindowPlan internal constructor(
+    val visible: List<PdfRasterKey>, val prefetch: List<PdfTileKey>, val generation: Long
+)
 
 /** One renderer, queue and cache set per open document. The UI never waits for PDFium. */
 class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
@@ -102,13 +78,16 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
     private var generation = 0L
     private var pressure = 0
     private val single = PdfWindow()
-    private val windows = mutableMapOf<PdfWindow,Set<PdfRasterKey>>()
+    private val windows = mutableMapOf<PdfWindow, PdfWindowPlan>()
+    private var prefetchWanted: Set<PdfTileKey> = emptySet()
     private var wanted: Set<PdfRasterKey> = emptySet()
     private fun cache(bytes: Long) = ByteLru<PdfRasterKey, Bitmap>(max(1, bytes)) { it.allocationByteCount.toLong() }
     private val previews = cache(memory.previews)
     private val detail = cache(memory.detail)
     private val thumbs = cache(memory.thumbnails)
     private val cleanup = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    @Synchronized fun isCurrent(epoch: Long) = !closed && generation == epoch
 
     @Synchronized fun setQuality(value: PdfQuality) {
         if (closed || quality == value) return
@@ -134,35 +113,62 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
     private fun resetWindows() {
         windows.clear()
         wanted = emptySet()
+        prefetchWanted = emptySet()
     }
 
     @Synchronized fun release(owner: PdfWindow) {
-        if (windows.remove(owner) != null) wanted = windows.values.flatten().toSet()
+        if (windows.remove(owner) != null) refreshWants()
     }
 
-    @Synchronized fun plan(pages: List<PdfViewport>, width: Int, height: Int,
-                           owner: PdfWindow = single, split: Boolean = false): List<PdfRasterKey> {
-        if (closed) return emptyList()
+    private fun refreshWants() {
+        wanted = windows.values.flatMapTo(linkedSetOf()) { it.visible }
+        val slots = (memory.previewSlots - wanted.count { it.preview }).coerceAtLeast(0)
+        prefetchWanted = windows.values.asSequence().flatMap { it.prefetch }
+            .filterNot { it in wanted }.distinct().take(slots).toSet()
+        // Keep active pixels ahead of stale pages, even when a new neighbour arrives.
+        wanted.forEach { cache(it).get(it) }
+    }
+
+    fun plan(pages: List<PdfViewport>, width: Int, height: Int,
+             owner: PdfWindow = single, split: Boolean = false): List<PdfRasterKey> =
+        request(pages, width, height, owner, split).visible
+
+    /** Resolve offsets against logical document rows, never PDF source-page arithmetic.
+     * Only the main view chooses neighbours. Either view can finish the shared plan. */
+    @Synchronized fun request(pages: List<PdfViewport>, width: Int, height: Int,
+                              owner: PdfWindow = single, split: Boolean = false,
+                              neighbour: (Int) -> PlannedPage? = { null }): PdfWindowPlan {
+        if (closed) return PdfWindowPlan(emptyList(), emptyList(), generation)
         val thirds = when { owner.dock -> 1; split -> 2; else -> 3 }
         val keys = memory.plan(pages, width, height, quality, generation, pressure, thirds)
-        windows[owner] = keys.toSet()
-        wanted = if (windows.size == 1) windows.getValue(owner) else windows.values.flatten().toSet()
-        // Touch retained visible entries before inserting anything. A stale neighbour is
-        // always evicted before a main-page hit, even when only part of a plan is new.
-        wanted.forEach { cache(it).get(it) }
-        return keys
+        val nearby = buildList {
+            if (!owner.dock && pressure == 0 && width > 0 && height > 0) {
+                val radius = if (memory.previewSlots >= 7) 2 else 1
+                for (n in 1..radius) for (offset in listOf(n, -n)) {
+                    val row = neighbour(offset) ?: continue
+                    val index = row.sourcePdfPageIndex ?: continue
+                    memory.preview(index, row.width, row.height, pressure)?.let { add(it) }
+                }
+            }
+        }
+        windows[owner] = PdfWindowPlan(keys, nearby, generation)
+        refreshWants()
+        return PdfWindowPlan(keys, prefetchWanted.toList(), generation)
     }
 
     private fun cache(key: PdfRasterKey) = if (key.preview) previews else detail
     // A retired draw must not promote off-screen entries ahead of the latest visible set.
     @Synchronized fun peek(key: PdfRasterKey) = if (key in wanted) cache(key).get(key) else null
 
-    /** On smaller heaps a neighbour entering the window can change the preview dimensions.
-     * Reuse only the same page for drawing during the transition, never as a load hit. */
+    /** An older frame or a newly exposed sheet can draw a whole page between plans.
+     * Never promote retired entries, count a substitute as a load hit, or borrow
+     * another crop's pixels for a detail key. */
     @Synchronized fun drawable(key: PdfRasterKey): Pair<PdfRasterKey, Bitmap>? {
-        if (key !in wanted) return null
-        cache(key).get(key)?.let { return key to it }
-        return if (key.preview) previews.find { it.page == key.page } else null
+        if (closed) return null
+        if (key in wanted) cache(key).get(key)?.let { return key to it }
+        if (!key.preview) return null
+        return previews.find { it == key } ?: previews.find { it.page == key.page }
+            ?: thumbs.find { it.page == key.page }
     }
 
     /** Called under the page queue's mutex. Keep one page open for a group of visible blocks. */
@@ -172,12 +178,21 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
         return pdf.openPage(index)
     }
 
+    private fun priority(key: PdfRasterKey): PdfPriority? = when {
+        key in wanted -> if (key.preview) PdfPriority.VISIBLE else PdfPriority.DETAIL
+        key in prefetchWanted -> PdfPriority.PREFETCH
+        else -> null
+    }
+
+    /** Called under the page mutex. Check membership immediately before allocation
+     * and again after PDFium returns: cancellation does not interrupt a native draw. */
     private suspend fun render(page: PdfRenderer.Page, key: PdfRasterKey,
-                               target: ByteLru<PdfRasterKey, Bitmap>): Bitmap? {
+                               rank: PdfPriority, epoch: Long): Bitmap? {
         val job = currentCoroutineContext()
         job.ensureActive()
+        val target = if (rank == PdfPriority.BACKGROUND) thumbs else cache(key)
         synchronized(this) {
-            if (closed || (target !== thumbs && key !in wanted)) return null
+            if (closed || epoch != generation || (target !== thumbs && priority(key) != rank)) return null
             target.get(key)?.let { return it }
         }
         require(key.bytes <= memory.inFlight)
@@ -197,9 +212,9 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
             }
         }
         synchronized(this) {
-            // A running native draw can outlive cancellation. Only an identical, still
-            // visible page preview can be reused by another pan during the same draw.
-            if (closed || (target !== thumbs && key !in wanted) ||
+            // A preview may move from prefetch to visible (or vice versa) while drawing.
+            // Retired crops, older quality/pressure generations and closed windows cannot.
+            if (closed || epoch != generation || (target !== thumbs && priority(key) == null) ||
                 (!job.isActive && target !== previews)) return null
             target.put(key, image)
         }
@@ -209,45 +224,82 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
     suspend fun load(keys: List<PdfRasterKey>, invalidate: () -> Unit) {
         currentCoroutineContext().ensureActive()
         if (keys.isEmpty() || closed) return
-        // Pans normally hit the same previews. Avoid an IO dispatch on every input sample.
-        if (keys.all { peek(it) != null }) return invalidate()
-        queue.foreground {
-            withContext(Dispatchers.IO) {
-                var notified = false
-                for ((index, group) in keys.groupBy { it.page }) {
-                    ensureActive()
-                    if (closed) return@withContext
-                    queue.page(thumbnail = false) {
-                        val missing = synchronized(this@PdfTiles) {
-                            group.filter { it in wanted && cache(it).get(it) == null }
-                        }
-                        if (missing.isEmpty()) return@page
-                        openPage(index).use { page ->
-                            for (key in missing) {
-                                if (render(page, key, cache(key)) != null) {
-                                    ensureActive()
-                                    invalidate()
-                                    notified = true
-                                }
-                            }
+        val epoch: Long
+        val batches: Map<PdfPriority?, List<PdfRasterKey>>
+        synchronized(this) {
+            epoch = generation
+            batches = keys.groupBy(::priority)
+        }
+        for (rank in PdfPriority.entries) {
+            val work = batches[rank] ?: continue
+            currentCoroutineContext().ensureActive()
+            if (work.all { cachedAt(it, rank, epoch) }) {
+                if (rank != PdfPriority.PREFETCH) invalidate()
+                continue
+            }
+            queue.batch(rank) {
+                withContext(Dispatchers.IO) {
+                    for ((index, group) in work.groupBy { it.page }) {
+                        loadPage(index, group, rank, epoch, invalidate)
+                    }
+                }
+            }
+        }
+    }
+
+    @Synchronized private fun cachedAt(key: PdfRasterKey, rank: PdfPriority, epoch: Long) =
+        isCurrent(epoch) && priority(key) == rank && cache(key).get(key) != null
+
+    @Synchronized private fun missing(keys: List<PdfRasterKey>, rank: PdfPriority, epoch: Long): List<PdfRasterKey> {
+        if (!isCurrent(epoch)) return emptyList()
+        // Recheck between neighbours too. If the other view is moving, whichever
+        // view settles last will try the shared read-ahead list again.
+        if (rank == PdfPriority.PREFETCH && wanted.any { cache(it).get(it) == null }) return emptyList()
+        return keys.filter { priority(it) == rank && cache(it).get(it) == null }
+    }
+
+    private suspend fun loadPage(index: Int, keys: List<PdfRasterKey>, rank: PdfPriority,
+                                 epoch: Long, invalidate: () -> Unit) {
+        var pending = keys
+        while (pending.isNotEmpty()) {
+            pending = queue.page(rank) {
+                val work = missing(pending, rank, epoch)
+                if (work.isEmpty()) {
+                    // Another window may have completed this page while we waited.
+                    if (rank != PdfPriority.PREFETCH && pending.any { cachedAt(it, rank, epoch) }) invalidate()
+                    return@page emptyList()
+                }
+                openPage(index).use { page ->
+                    for ((i, key) in work.withIndex()) {
+                        // Close the page and release the mutex before yielding between blocks.
+                        if (queue.hasHigher(rank)) return@page work.drop(i)
+                        if (render(page, key, rank, epoch) != null) {
+                            // No suspension or cancellation check between insertion and notification.
+                            invalidate()
                         }
                     }
                 }
-                if (!notified && !closed && keys.any { peek(it) != null }) invalidate()
+                emptyList()
             }
         }
+    }
+
+    /** PDFBox has its own document; wait between pages without holding PDFium's mutex. */
+    suspend fun awaitBackground() {
+        queue.awaitTurn(PdfPriority.BACKGROUND)
+        if (closed) throw CancellationException("PDF closed")
     }
 
     suspend fun thumbnail(index: Int, width: Int, height: Int): Bitmap {
         require(width in 1..320 && height in 1..320)
         val key = PdfTileKey(index, width, height, 0, 0, true)
         return withContext(Dispatchers.IO) {
-            queue.page(thumbnail = true) {
-                check(!closed)
+            queue.page(PdfPriority.BACKGROUND) {
+                val epoch = synchronized(this@PdfTiles) { check(!closed); generation }
                 thumbs.get(key) ?: openPage(index).use {
-                    val result = render(it,key,thumbs)
+                    val result = render(it, key, PdfPriority.BACKGROUND, epoch)
                     currentCoroutineContext().ensureActive()
-                    checkNotNull(result)
+                    result ?: throw CancellationException("Thumbnail retired")
                 }
             }
         }
@@ -263,7 +315,7 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
         thumbs.clear()
         cleanup.launch {
             try {
-                queue.page(thumbnail = false) {
+                queue.page(PdfPriority.VISIBLE) {
                     renderer?.close()
                     renderer = null
                 }

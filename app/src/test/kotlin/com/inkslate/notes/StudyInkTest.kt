@@ -116,10 +116,13 @@ class StudyInkTest {
             val keys=pdf.plan(listOf(PdfViewport(0,320f,260f,tr)),640,520)
             val preview=keys.filter { it.preview }
             assertTrue(preview.isNotEmpty() && keys.any { it is PdfPatch })
-            for (plan in listOf(preview,keys)) {
+            val thumbnail=pdf.thumbnail(0,160,130)
+            val stamp=thumbnail.generationId
+            for (plan in listOf(emptyList(),preview,keys)) {
                 pdf.load(plan) {}
+                if (plan.isEmpty()) assertSame(thumbnail,pdf.drawable(preview.single())?.second)
                 val cached=plan.associateWith { key -> checkNotNull(pdf.peek(key)).let { it to it.generationId } }
-                val sheet=Sheet(pane,tr,320f,260f,PageTemplate.BLANK,null,false,pdf,plan)
+                val sheet=Sheet(pane,tr,320f,260f,PageTemplate.BLANK,null,false,pdf,plan.ifEmpty { preview })
                 val card=scene.elements.last() as TextElement
                 val guide=GestureOverlay(app,{},{ fail("preview failed") }).apply {
                     layout(0,0,640,520)
@@ -159,6 +162,8 @@ class StudyInkTest {
                     }
                 }
                 guide.clear()
+                assertFalse(thumbnail.isRecycled)
+                assertEquals(stamp,thumbnail.generationId)
                 for ((key,pair) in cached) {
                     assertSame(pair.first,pdf.peek(key))
                     assertFalse(pair.first.isRecycled)

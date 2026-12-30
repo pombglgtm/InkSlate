@@ -7,6 +7,10 @@ import kotlin.math.*
 
 enum class PdfQuality(val density: Float) { STANDARD(1f), HIGH(1.5f), ULTRA(2f) }
 
+private const val CROP_SIDE = 640
+private const val APRON = 2
+private const val ULTRA_SIDE = (CROP_SIDE + 2 * APRON) * 2
+
 data class PdfViewport(val page: Int, val width: Float, val height: Float, val transform: ViewportTransform) {
     init {
         require(page >= 0 && width in 1f..100000f && height in 1f..100000f)
@@ -40,7 +44,7 @@ data class PdfPatch internal constructor(
 ) : PdfRasterKey {
     override val page get() = view.page
     override val preview get() = false
-    private val margin = if (quality == PdfQuality.STANDARD) 0 else 2
+    private val margin = if (quality == PdfQuality.STANDARD) 0 else APRON
     private fun pad(span: Int) = if (quality == PdfQuality.HIGH) span and 1 else 0
     val destination = Pixels(clip.left - margin, clip.top - margin,
         clip.right + margin + pad(clip.width), clip.bottom + margin + pad(clip.height))
@@ -49,7 +53,7 @@ data class PdfPatch internal constructor(
 
     init {
         require(clip.left >= 0 && clip.top >= 0 && clip.right <= MAX_RENDER_SIDE && clip.bottom <= MAX_RENDER_SIDE)
-        require(clip.width in 1..640 && clip.height in 1..640)
+        require(clip.width in 1..CROP_SIDE && clip.height in 1..CROP_SIDE)
         require(width in 1..MAX_PREVIEW_SIDE && height in 1..MAX_PREVIEW_SIDE)
     }
 
@@ -71,32 +75,70 @@ data class PdfPatch internal constructor(
 /** Budget includes a second cache's worth of old frame references and one serialized allocation. */
 class PdfMemory(memoryClassMb: Int, maxMemory: Long = Runtime.getRuntime().maxMemory()) {
     val limit = min(256 * MB, min(memoryClassMb.toLong() * MB, maxMemory).coerceAtLeast(0) / 2)
-    val inFlight = limit / 16
-    val thumbnails = min(4 * MB, limit / 32)
-    private val working = (limit - inFlight) / 2 - thumbnails
-    val previews = max(working / 5, working - 80 * MB)
-    val detail = working - previews
+    // Keep the M2 detail budget byte-for-byte, including rounding at a density
+    // boundary on a half-size split heap. A 640px crop + two 2px aprons at 2x
+    // is the largest possible allocation. Capping the reserve there cannot
+    // change the subdivision, projection, or number of available detail bytes.
+    private val working = (limit - limit / 16) / 2 - min(4 * MB, limit / 32)
+    val detail = min(80 * MB, working - working / 5)
+    val inFlight = min(limit / 16, 4L * ULTRA_SIDE * ULTRA_SIDE)
+    val thumbnails = min(limit / 32, if (limit < 160 * MB) MB else 2 * MB)
+    val previews = min(30 * MB, (limit - inFlight) / 2 - thumbnails - detail)
+    internal val previewSlots = when {
+        previews >= 30 * MB -> 10
+        previews >= 20 * MB -> 8
+        limit >= 96 * MB -> 7
+        else -> 5
+    }
 
-    private fun preview(view: PdfViewport, bytes: Long, ceiling: Int): PdfTileKey? {
-        if (bytes < 4) return null
-        val longest = max(view.width, view.height)
-        fun dimension(side: Int, size: Float) = ceil(size * min(16.0, side / longest.toDouble()))
-            .toInt().coerceIn(1, side)
+    private fun dimension(side: Int, size: Float, longest: Float) =
+        ceil(size * min(16.0, side / longest.toDouble())).toInt().coerceIn(1, side)
+
+    private fun fit(width: Float, height: Float, bytes: Long, ceiling: Int): Int {
+        val longest = max(width, height)
         var low = 1
-        var high = ceiling
+        var high = min(ceiling, ceil(longest * 16f).toInt())
         while (low < high) {
             val mid = (low + high + 1) / 2
-            if (dimension(mid, view.width).toLong() * dimension(mid, view.height) * 4 <= bytes) low = mid
-            else high = mid - 1
+            val area = dimension(mid, width, longest).toLong() * dimension(mid, height, longest)
+            if (area * 4 <= bytes) low = mid else high = mid - 1
         }
-        return PdfTileKey(view.page, dimension(low, view.width), dimension(low, view.height), 0, 0, true)
+        return low
+    }
+
+    /** Same key for every role, including an off-screen neighbour with no viewport. */
+    internal fun preview(page: Int, width: Float, height: Float, pressure: Int): PdfTileKey? {
+        require(page >= 0 && width in 1f..100000f && height in 1f..100000f)
+        val bytes = min(inFlight, previews / previewSlots)
+        if (bytes < 4) return null
+        val longest = max(width, height)
+        val side = max(1, fit(width, height, bytes, 1024) shr pressure.coerceIn(0, 2))
+        return PdfTileKey(page, dimension(side, width, longest), dimension(side, height, longest), 0, 0, true)
+    }
+
+    /** M2 used the remaining per-sheet share as the cutoff for the coarse pyramid.
+     * Preserve that detail reservation only when another sheet follows an oversized
+     * crop. Otherwise an early sheet can absorb bytes needed for a thin trailing edge.
+     * This is a numeric cutoff only: never create, load or cache a preview from it. */
+    private fun coarseCutoff(visible: List<Pair<PdfViewport, Pixels>>, index: Int, thirds: Int): Int {
+        var left = (working - detail) * thirds / 3
+        val reserve = min(4 * MB, left / (2 * visible.size))
+        for (i in 0..index) {
+            val page = visible[i].first
+            val share = min(limit / 16, left - reserve * (visible.lastIndex - i))
+            val side = fit(page.width, page.height, share, MAX_PREVIEW_SIDE)
+            if (i == index) return side
+            val longest = max(page.width, page.height)
+            left -= 4L * dimension(side, page.width, longest) * dimension(side, page.height, longest)
+        }
+        error("No such sheet")
     }
 
     private fun patches(view: PdfViewport, visible: Pixels, quality: PdfQuality, bytes: Long,
                         generation: Long): List<PdfPatch>? {
         if (visible.right > MAX_RENDER_SIDE || visible.bottom > MAX_RENDER_SIDE) return null
         if (max(view.width, view.height) * view.transform.scale * quality.density > MAX_RENDER_SIDE - 8) return null
-        val side = min(640, (sqrt(inFlight / 4.0) / quality.density).toInt() - 4) / 2 * 2
+        val side = min(CROP_SIDE, (sqrt(inFlight / 4.0) / quality.density).toInt() - 2 * APRON) / 2 * 2
         if (side < 2) return null
         val columns = (visible.width + side - 1) / side
         val rows = (visible.height + side - 1) / side
@@ -120,15 +162,19 @@ class PdfMemory(memoryClassMb: Int, maxMemory: Long = Runtime.getRuntime().maxMe
         if (width <= 0 || height <= 0 || pages.isEmpty()) return emptyList()
         val visible = pages.take(5).mapNotNull { view -> view.clip(width, height)?.let { view to it } }
         val result = mutableListOf<PdfRasterKey>()
+        val coarse = mutableListOf<Pair<PdfViewport, PdfTileKey>>()
         var available = detail * thirds / 3
-        var previewBytes = previews * thirds / 3
-        val reserve = min(4 * MB, previewBytes / (2 * max(1, visible.size)))
+        var held = 0L
+        fun fallback(view: PdfViewport, cutoff: Int): List<PdfTileKey> {
+            val tr = view.transform
+            val crop = Bounds.of(listOf(tr.world(Vec2(0f, 0f)), tr.world(Vec2(width.toFloat(), height.toFloat()))))
+            return tiles(view.page, view.width, view.height, crop, tr.scale, cutoff,
+                min(64L, available / MB).toInt(), dock = thirds == 1, includePreview = false)
+        }
         for ((i, item) in visible.withIndex()) {
             val (view, rect) = item
-            val allowance = min(inFlight, previewBytes - reserve * (visible.lastIndex - i))
-            val base = preview(view, allowance, MAX_PREVIEW_SIDE shr pressure.coerceIn(0, 2)) ?: continue
+            val base = preview(view.page, view.width, view.height, pressure) ?: continue
             result.add(base)
-            previewBytes -= base.bytes
             if (pressure >= 2) continue
             val best = if (pressure == 0) quality else PdfQuality.STANDARD
             val exact = (best.ordinal downTo 0).firstNotNullOfOrNull { level ->
@@ -138,15 +184,22 @@ class PdfMemory(memoryClassMb: Int, maxMemory: Long = Runtime.getRuntime().maxMe
                 result.addAll(exact)
                 available -= exact.sumOf { it.bytes }
             } else if (pressure == 0 && available >= MB && inFlight >= MB) {
-                // Very large virtual pages or very small heaps retain a bounded coarse layer.
-                val tr = view.transform
-                val crop = Bounds.of(listOf(tr.world(Vec2(0f, 0f)), tr.world(Vec2(width.toFloat(), height.toFloat()))))
-                val fallback = tiles(view.page, view.width, view.height, crop, tr.scale,
-                    max(base.width, base.height), min(64L, available / MB).toInt(), dock = thirds == 1).drop(1)
-                for (key in fallback) {
-                    result.add(key.copy(generation = generation))
-                    available -= key.bytes
+                coarse += view to base
+                if (i < visible.lastIndex) {
+                    val cost = fallback(view, coarseCutoff(visible, i, thirds)).sumOf { it.bytes }
+                    held += cost
+                    available -= cost
                 }
+            }
+        }
+        // Exact densities are now fixed. Use the actual whole-page resolution to
+        // avoid drawing a coarser block over a sharper cached preview.
+        available += held
+        for ((view, base) in coarse) {
+            if (available < MB) break
+            for (key in fallback(view, max(base.width, base.height))) {
+                result.add(key.copy(generation = generation))
+                available -= key.bytes
             }
         }
         return result

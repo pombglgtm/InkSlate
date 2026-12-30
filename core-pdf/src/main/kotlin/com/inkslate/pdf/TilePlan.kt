@@ -32,7 +32,7 @@ data class PdfTileKey(
 
 internal fun tiles(
     page: Int, w: Float, h: Float, viewport: Bounds, scale: Float, previewSide: Int, maxTiles: Int,
-    dock: Boolean = false
+    dock: Boolean = false, includePreview: Boolean = true
 ): List<PdfTileKey> {
     require(page >= 0 && w in 1f..100000f && h in 1f..100000f && scale in .01f..(if (dock) 48f else 16f))
     require(previewSide in 1..MAX_PREVIEW_SIDE && maxTiles in 0..64)
@@ -44,7 +44,8 @@ internal fun tiles(
     fun dimension(size: Float, factor: Float, limit: Int = MAX_RENDER_SIDE) =
         ceil(size * factor).toInt().coerceIn(1, limit)
     val fit = min(16f, previewSide / max(w, h))
-    val preview = PdfTileKey(page, dimension(w, fit, previewSide), dimension(h, fit, previewSide), 0, 0, true)
+    val preview = if (includePreview) PdfTileKey(page, dimension(w, fit, previewSide),
+        dimension(h, fit, previewSide), 0, 0, true) else null
     // Quantize to half octaves. Reduce resolution under pressure rather than evict
     // part of the current viewport in an endless repaint loop.
     // Bound the virtual page and translation too, even for a 512px destination bitmap.
@@ -59,12 +60,12 @@ internal fun tiles(
         val xs = span(l, r, w, width)
         val ys = span(t, b, h, height)
         if (xs.count().toLong() * ys.count() <= maxTiles) return buildList {
-            add(preview)
+            if (preview != null) add(preview)
             for (y in ys) for (x in xs) add(PdfTileKey(page, width, height, x*TILE, y*TILE, false))
         }
         level *= .70710677f
     }
-    return listOf(preview)
+    return listOfNotNull(preview)
 }
 
 internal class ByteLru<K, V : Any>(private val capacity: Long, private val bytes: (V) -> Long) {
