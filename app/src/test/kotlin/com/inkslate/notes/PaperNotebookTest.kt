@@ -76,6 +76,23 @@ class PaperNotebookTest {
         assertEquals(model.pages,runBlocking { model.catalog.pages(model.book!!.id) })
     }
 
+    @Test fun rejectedCreateRemovesOnlyItsOwnCopyAndKeepsTemplateAndOtherNotebooks() {
+        val cover = addTemplate(Color.CYAN)
+        model.create("保留",PaperSize.A4,600f,800f,PageTemplate.BLANK,background=cover)
+        done()
+        val original = model.book!!
+        val root = app.filesDir.resolve("documents")
+        val old = root.walkTopDown().map { it.relativeTo(root).path }.toSet()
+        model.folder = "removed-parent"
+        model.create("拒绝",PaperSize.A4,600f,800f,PageTemplate.BLANK,background=cover)
+        await { !model.busy }
+        assertNotNull(model.notice)
+        assertEquals(original,runBlocking { model.catalog.allDocs().single() })
+        assertEquals(old,root.walkTopDown().map { it.relativeTo(root).path }.toSet())
+        assertEquals(Color.CYAN,runBlocking { app.templates.preview(cover) }.getPixel(0,0))
+        assertEquals(Color.CYAN,model.rich!!.assets.read(original.defaultBackgroundAsset!!).getPixel(0,0))
+    }
+
     @Test fun documentCopiesSurviveTemplateDeletionReopenAddInsertReorderAndRemoval() {
         val cover = addTemplate(Color.CYAN)
         model.create("自定义底图",PaperSize.A4,600f,800f,PageTemplate.DOTTED,

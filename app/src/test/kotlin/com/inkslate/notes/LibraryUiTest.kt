@@ -52,13 +52,7 @@ class LibraryUiTest {
     }
 
     private fun ComposePanel.record(name: String): Bitmap {
-        idle()
-        val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }
-        val host = (dialog?.window?.decorView as? ViewGroup ?: root).descendants.filterIsInstance<ViewRootForTest>().first()
-        host.measureAndLayoutForTest()
-        val view = host.view
-        val bitmap = Bitmap.createBitmap(view.width,view.height,Bitmap.Config.ARGB_8888)
-        view.draw(Canvas(bitmap))
+        val bitmap = snapshot()
         val dir = File("../build/reports/polish-w3/samples/compose").apply { mkdirs() }
         dir.resolve("$name.png").outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG,100,it)) }
         return bitmap
@@ -77,6 +71,23 @@ class LibraryUiTest {
         return app.cacheDir.resolve("paper.png").also { file ->
             file.outputStream().use { assertTrue(image.compress(Bitmap.CompressFormat.PNG,100,it)) }
         }
+    }
+
+    @Test fun missingSystemImagePickerLeavesPaperChooserUsable() {
+        val os = shadowOf(app)
+        os.checkActivities(true)
+        try {
+            ComposePanel { Surface { Shelf(model) } }.use { ui ->
+                ui.click("新笔记")
+                ui.click("自定义底图")
+                ui.until { runCatching { ui.label("导入一张图片，就能在不同笔记里重复使用。") }.isSuccess }
+                ui.click("导入图片")
+                ui.label("未找到可用的图片选择器")
+                ui.click("关闭底图库")
+                ui.label("自定义底图")
+                assertTrue(runBlocking { app.templates.names().isEmpty() })
+            }
+        } finally { os.checkActivities(false) }
     }
 
     @Test fun narrowNewNoteImportsSelectsAndDeletesTemplateWithoutAffectingNotebookPaper() {
@@ -139,6 +150,68 @@ class LibraryUiTest {
             .getOrNull(SemanticsProperties.ContentDescription).orEmpty().filter { it.startsWith("管理 ") }
             .map { it.removePrefix("管理 ") } + node.children.flatMap(::titles)
         return titles(host.semanticsOwner.rootSemanticsNode)
+    }
+
+    @Test fun moveFromShelfFiltersAndFolderCardsKeepsTheOpenDocumentAndRejectsCycles() {
+        val space = Workspace(model)
+        val doc = DocumentEntity("move",null,"读书记录","A4",600f,800f,"GRID",favorite=true)
+        val dao = model.catalog
+        val stored = runBlocking {
+            dao.insertFolder(FolderEntity("a",null,"课程"))
+            dao.insertFolder(FolderEntity("b","a","数学"))
+            dao.insertFolder(FolderEntity("c","b","微积分"))
+            dao.insertFolder(FolderEntity("d",null,"归档"))
+            dao.insertFolder(FolderEntity("trash",null,"旧课本",4L))
+            dao.create(doc,PageEntity("first",doc.id,0,600f,800f,"GRID"))
+            dao.addTag(TagEntity("tag","学习"))
+            dao.assign(DocumentTagCrossRef(doc.id,"tag"))
+            dao.document(doc.id)!!
+        }
+        ComposePanel { Surface { Shelf(model) } }.use { ui ->
+            model.open(stored)
+            ui.until { !model.busy && space.current?.active != null }
+            val open = space.current!!
+            space.shelf()
+            ui.until { !model.busy && ui.bookTitles().contains(doc.title) && app.covers.cached(doc.id)!=null }
+            val cover = app.covers.cached(doc.id)
+            ui.click("管理 读书记录")
+            ui.popup("重命名")
+            ui.edit { ui.popup("移动到…")[SemanticsActions.OnClick].action!!() }
+            ui.label("当前位置")
+            assertTrue(runCatching { ui.label("旧课本") }.isFailure)
+            ui.click("微积分")
+            ui.recordV1("move-book-360")
+            ui.click("移到这里")
+            ui.until { !model.busy && !ui.bookTitles().contains(doc.title) }
+            assertEquals(stored.copy(folderId="c"),runBlocking { dao.document(doc.id) })
+            assertEquals("c",open.book!!.folderId)
+            assertSame(cover,app.covers.cached(doc.id))
+            ui.click("管理 课程")
+            ui.edit { ui.popup("移动到…")[SemanticsActions.OnClick].action!!() }
+            for (name in listOf("课程","数学","微积分","旧课本"))
+                assertTrue(name,runCatching { ui.label(name) }.isFailure)
+            ui.click("归档")
+            ui.click("移到这里")
+            ui.until { !model.busy && ui.bookTitles()==listOf("归档") }
+            for ((view,destination) in listOf("收藏夹" to "归档","学习" to "我的书库（根目录）")) {
+                ui.click("书库导航")
+                ui.click(view)
+                ui.until { doc.title in ui.bookTitles() }
+                ui.click("管理 读书记录")
+                ui.edit { ui.popup("移动到…")[SemanticsActions.OnClick].action!!() }
+                ui.click(destination)
+                ui.click("移到这里")
+                ui.until { !model.busy }
+                assertEquals(if(view=="收藏夹") "d" else null,open.book!!.folderId)
+            }
+            assertEquals(stored,runBlocking { dao.document(doc.id) })
+            ui.click("书库导航")
+            ui.click("回收站")
+            ui.until { ui.bookTitles()==listOf("旧课本") }
+            ui.click("管理 旧课本")
+            ui.popup("恢复")
+            assertTrue(runCatching { ui.popup("移动到…") }.isFailure)
+        }
     }
 
     @Test fun shelfSortReordersVisibleBooksPersistsAndRecoversInvalidValues() {

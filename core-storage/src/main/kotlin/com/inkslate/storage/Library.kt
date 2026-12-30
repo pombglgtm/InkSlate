@@ -64,6 +64,30 @@ abstract class LibraryDao : CatalogDao() {
             insertLink(card.link(doc,page))
     }
 
+    @Query("UPDATE folders SET parentId=:target WHERE id=:id")
+    protected abstract suspend fun moveFolder(id: String,target: String?)
+
+    @Query("UPDATE documents SET folderId=:target WHERE id=:id")
+    protected abstract suspend fun moveDocument(id: String,target: String?)
+
+    /** A picker is a snapshot. Re-read the live parent and the entire tree in the write transaction. */
+    @Transaction open suspend fun moveItem(id: String,folder: Boolean,from: String?,target: String?): Boolean {
+        val rows = allFolders()
+        val live = rows.filter { it.trashedAt == null }.associateBy { it.id }
+        require(target == null || target in live) { "目标文件夹已失效，请重新选择" }
+        val parent = if (folder) {
+            val source = requireNotNull(live[id]) { "文件夹已移除" }
+            require(target == null || target !in rows.tree(id)) { "不能移入自身或子文件夹" }
+            source.parentId
+        } else {
+            requireNotNull(document(id)?.takeUnless { it.isTrashed }) { "文档已移除" }.folderId
+        }
+        if (parent == target) return false
+        require(parent == from) { "所在目录已改变，请重新选择" }
+        if (folder) moveFolder(id,target) else moveDocument(id,target)
+        return true
+    }
+
     @Transaction open suspend fun softDelete(id: String, folder: Boolean, time: Long = System.currentTimeMillis()): List<String> {
         val rows = allFolders()
         val tree = if (folder) rows.tree(id) else emptySet()

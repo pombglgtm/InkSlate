@@ -91,14 +91,21 @@ internal class PdfSession(private val dao: LibraryDao, val source: File, private
 }
 
 internal suspend fun InkApplication.importDocument(
-    uri: Uri, folder: String?, progress: (String) -> Unit
+    uri: Uri, folder: String?, external: Boolean, progress: (String) -> Unit
 ): DocumentEntity {
     val docId = UUID.randomUUID().toString()
-    val title = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-        ?.use { if (it.moveToFirst()) it.getString(0) else null }
-        ?.substringBeforeLast('.')?.trim()?.take(80)?.takeIf { it.isNotBlank() } ?: "PDF 文档"
+    if (external) checkPdfGrant(uri)
+    val name = if (uri.scheme == ContentResolver.SCHEME_FILE) uri.path?.let { File(it).name } else try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+    } catch (_: SecurityException) { throw PdfException(PdfFailure.IO) }
+      catch (_: RuntimeException) { null } // A streaming provider may not expose metadata.
+    val title = name?.substringBeforeLast('.')?.trim()?.take(80)?.takeIf { it.isNotBlank() } ?: "PDF 文档"
     return SourcePdf.import(File(filesDir, "documents/$docId"),
-        { requireNotNull(contentResolver.openInputStream(uri)) }, progress, PdfTiles::validate) { sizes ->
+        {
+            if (external && uri.scheme == ContentResolver.SCHEME_FILE) openSharedPdf(uri)
+            else requireNotNull(contentResolver.openInputStream(uri))
+        }, progress, PdfTiles::validate) { sizes ->
         val doc = DocumentEntity(docId, folder, title, "PDF", sizes[0].width, sizes[0].height,
             PageTemplate.BLANK.name, PDF_DOCUMENT)
         val rows = sizes.mapIndexed { i, box ->

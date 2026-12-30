@@ -35,6 +35,7 @@ import kotlin.math.roundToInt
 @Composable internal fun InkColorPicker(
     title: String, initial: Int, palette: InkPalette,
     dismiss: () -> Unit, pick: (Int) -> Unit,
+    saveToPalette: Boolean = true,
     controls: @Composable () -> Unit = {}
 ) {
     var mixing by rememberSaveable { mutableStateOf(false) }
@@ -60,12 +61,12 @@ import kotlin.math.roundToInt
             key(mixing) {
                 Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp, 12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (mixing) "自定义颜色" else title, Modifier.weight(1f),
+                        Text(if (mixing && saveToPalette) "自定义颜色" else title, Modifier.weight(1f),
                             style = MaterialTheme.typography.titleLarge)
                         IconButton(onClick = dismiss) { Icon(Icons.Default.Close, "关闭取色器") }
                     }
                     if (mixing) {
-                        ColorMixer(initial, palette, { mixing = false }, ::choose)
+                        ColorMixer(initial, palette.takeIf { saveToPalette }, { mixing = false }, ::choose)
                     } else {
                         controls()
                         Swatches(builtInInks, initial, removing = false, ::choose)
@@ -128,7 +129,7 @@ import kotlin.math.roundToInt
 }
 
 @Composable private fun ColorMixer(
-    initial: Int, palette: InkPalette, back: () -> Unit, choose: (Int) -> Unit
+    initial: Int, palette: InkPalette?, back: () -> Unit, choose: (Int) -> Unit
 ) {
     var color by rememberSaveable { mutableIntStateOf(initial or 0xff000000.toInt()) }
     var text by rememberSaveable { mutableStateOf(rgbHex(color)) }
@@ -141,8 +142,8 @@ import kotlin.math.roundToInt
         text = rgbHex(color)
     }
     val valid = parseRgb(text) != null
-    val existing = palette.contains(color)
-    val full = !existing && palette.custom.size >= InkPalette.LIMIT
+    val existing = palette?.contains(color) == true
+    val full = palette != null && !existing && palette.custom.size >= InkPalette.LIMIT
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(58.dp).background(Color(color), MaterialTheme.shapes.medium)
             .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium)
@@ -201,7 +202,7 @@ import kotlin.math.roundToInt
         TextButton(onClick = back) { Text("返回色板") }
         Button(enabled = valid && !full, onClick = {
             val rgb = parseRgb(text) ?: return@Button
-            if (palette.add(rgb) != SwatchResult.FULL) choose(rgb)
+            if (palette?.add(rgb) != SwatchResult.FULL) choose(rgb)
         }) { Text(if (existing) "使用" else "保存并使用") }
     }
 }

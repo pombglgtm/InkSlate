@@ -1,5 +1,6 @@
 package com.inkslate.notes
 
+import android.content.ActivityNotFoundException
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
@@ -92,7 +93,10 @@ internal val BackgroundMode.label get() = if (this == BackgroundMode.FILL) "适�
                     Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState()),
                         verticalArrangement=Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
-                            FilledTonalButton({ import.launch(arrayOf("image/*")) },enabled=active && !removing) {
+                            FilledTonalButton({
+                                try { import.launch(arrayOf("image/*")) }
+                                catch (_: ActivityNotFoundException) { error = "未找到可用的图片选择器" }
+                            },enabled=active && !removing) {
                                 Icon(Icons.Default.Add,null)
                                 Text("导入图片")
                             }

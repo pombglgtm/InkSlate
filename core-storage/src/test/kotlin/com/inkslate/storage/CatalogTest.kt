@@ -30,6 +30,47 @@ class CatalogTest {
     private val first = page.copy(id="one",documentId=pdf.id,sourcePdfPageIndex=0)
     private val second = first.copy(id="two",pageIndex=1,sourcePdfPageIndex=1)
 
+    @Test fun transactionalMovesKeepBookMetadataAndRejectStaleSourcesAndTargets() = runBlocking {
+        fixture()
+        dao.insertFolder(FolderEntity("deep","sub","习题"))
+        dao.insertFolder(FolderEntity("other",null,"另一门课"))
+        dao.addTag(TagEntity("tag","重要"))
+        dao.assign(DocumentTagCrossRef(note.id,"tag"))
+        dao.favorite(note.id,true)
+        val original = dao.document(note.id)!!
+        val labels = dao.allAssignments()
+        suspend fun reject(id: String,folder: Boolean,parent: String?,target: String?) {
+            val before = dao.allFolders().toSet() to dao.allDocs().toSet()
+            val failure = runCatching { dao.moveItem(id,folder,parent,target) }.exceptionOrNull()
+            assertTrue("$id to $target: $failure",failure is IllegalArgumentException)
+            assertEquals(before,dao.allFolders().toSet() to dao.allDocs().toSet())
+        }
+        assertFalse(dao.moveItem(note.id,false,"sub","sub"))
+        assertFalse(dao.moveItem("root",true,null,null))
+        for (invalid in listOf("root","sub","deep","missing")) reject("root",true,null,invalid)
+        reject("missing",true,null,"other")
+        reject("missing",false,null,"other")
+        reject(note.id,false,"sub","missing")
+        assertTrue(dao.moveItem(note.id,false,"sub",null))
+        assertEquals(original.copy(folderId=null),dao.document(note.id))
+        reject(note.id,false,"sub","other")
+        assertTrue(dao.moveItem(note.id,false,null,"deep"))
+        assertTrue(dao.moveItem("root",true,null,"other"))
+        reject("other",true,null,"deep") // Was legal in the earlier list.
+        reject("root",true,null,null)
+        assertTrue(dao.moveItem("root",true,"other",null))
+        assertEquals(original.copy(folderId="deep"),dao.document(note.id))
+        assertEquals(listOf(page),dao.pages(note.id))
+        assertEquals(listOf(first,second),dao.pages(pdf.id))
+        assertEquals(labels,dao.allAssignments())
+        dao.softDelete("other",true)
+        reject(note.id,false,"deep","other")
+        reject("root",true,null,"other")
+        reject("other",true,null,"sub")
+        dao.softDelete(note.id,false)
+        reject(note.id,false,"deep",null)
+    }
+
     @After fun close() { db.close() }
 
     private suspend fun fixture() {

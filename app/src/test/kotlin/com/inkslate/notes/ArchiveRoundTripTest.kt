@@ -267,6 +267,11 @@ class ArchiveRoundTripTest {
             await()
             assertEquals(2,reader.pages.plan().logicalIndex(0))
             assertNull(reader.pages.plan().logicalIndex(11))
+            // The last-read interleaf must not override the explicit PDF destination.
+            reader.jump(0)
+            await()
+            assertEquals(0,reader.index)
+            assertNull(reader.pages[0].sourcePdfPageIndex)
             space.closeTab("pdf")
             await()
             assertFalse(space.paired)
@@ -293,6 +298,9 @@ class ArchiveRoundTripTest {
                 assertFalse(pane.history.canUndo)
                 assertNull(runBlocking { app.store.read("pdf","origin") }.scene)
             }
+            writer.addPage()
+            await()
+            assertEquals(1,writer.index)
             model.action { space.openCard(dao.link(card.excerptId)!!,target) }
             await()
             assertSame(writer,space.current)

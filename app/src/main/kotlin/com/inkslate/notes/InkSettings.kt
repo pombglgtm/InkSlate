@@ -20,6 +20,7 @@ import androidx.core.content.edit
 import com.inkslate.canvas.*
 import com.inkslate.pdf.PdfNight
 import com.inkslate.pdf.PdfQuality
+import com.inkslate.storage.PageEntity
 import com.inkslate.storage.ShelfOrder
 import java.io.Closeable
 
@@ -45,7 +46,51 @@ internal class InkSettings(private val prefs: SharedPreferences,
         const val ACTIVE = "brush.active"
         const val PREVIOUS = "brush.previous"
         const val FAVORITES = "favorites"
+        const val QUICK = "quickColors"
+        val defaultColors = listOf(0,2,4,10).map { builtInInks[it].color }
     }
+
+    // One preference per document so an interrupted write cannot pair an old ID with a new ordinal.
+    private fun position(doc: String) = try { prefs.getString("reading.$doc",null) }
+        catch (_: ClassCastException) { null }
+
+    fun lastPage(doc: String,pages: List<PageEntity>): Int {
+        if (pages.isEmpty()) return 0
+        val saved = position(doc) ?: return 0
+        val id = saved.substringAfter(':',"")
+        val ordinal = saved.substringBefore(':').toIntOrNull() ?: return 0
+        if (id.isEmpty()) return 0
+        return pages.indexOfFirst { it.id == id }.takeIf { it >= 0 } ?: ordinal.coerceIn(pages.indices)
+    }
+
+    fun rememberPage(row: PageEntity,index: Int) {
+        val value = "$index:${row.id}"
+        if (position(row.documentId) != value) prefs.edit { putString("reading.${row.documentId}",value) }
+    }
+
+    fun forgetPages(removed: List<String>) {
+        if (removed.isNotEmpty()) prefs.edit {
+            for (id in removed) { remove("reading.$id"); remove("continuous.$id") }
+        }
+    }
+
+    // Keep slot order (including duplicates) and reject partial/corrupt lists as a unit.
+    private fun readQuickColors(): List<Int> {
+        val value = prefs.all[QUICK] as? String ?: return defaultColors
+        val entries = value.split(',',limit=defaultColors.size+1)
+        if (entries.size != defaultColors.size) return defaultColors
+        return entries.map { parseRgb(it) ?: return defaultColors }
+    }
+
+    var quickColors by mutableStateOf(readQuickColors())
+        private set
+
+    fun setQuickColor(index: Int,color: Int) {
+        val colors = readQuickColors().toMutableList()
+        colors[index] = color
+        prefs.edit { putString(QUICK,colors.joinToString(",",transform=::rgbHex)) }
+    }
+    fun resetQuickColors() { prefs.edit { remove(QUICK) } }
 
     private fun readOrder() = ShelfOrder.entries.find { it.name == prefs.all[ORDER] } ?: ShelfOrder.MODIFIED
     var shelfOrder by mutableStateOf(readOrder())
@@ -133,6 +178,7 @@ internal class InkSettings(private val prefs: SharedPreferences,
         private set
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == QUICK || key == null) quickColors = readQuickColors()
         if (key == ORDER || key == null) shelfOrder = readOrder()
         if (key == DARK || key == null) dark = prefs.all[DARK] as? Boolean ?: false
         if (key == DOCK || key == null) dock = readDock()

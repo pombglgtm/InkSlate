@@ -1,5 +1,7 @@
 package com.inkslate.notes
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Looper
 import android.os.SystemClock
 import android.view.ViewGroup
@@ -67,6 +69,37 @@ internal class ComposePanel(content: @Composable () -> Unit) : AutoCloseable {
     fun label(text: String) = find { config ->
         config.getOrNull(SemanticsProperties.Text)?.any { it.text == text } == true ||
             config.getOrNull(SemanticsProperties.ContentDescription)?.contains(text) == true
+    }
+
+    fun snapshot(): Bitmap {
+        idle()
+        val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }
+        val host = (dialog?.window?.decorView as? ViewGroup ?: root).descendants.filterIsInstance<ViewRootForTest>().first()
+        host.measureAndLayoutForTest()
+        val image = Bitmap.createBitmap(host.view.width,host.view.height,Bitmap.Config.ARGB_8888)
+        host.view.draw(Canvas(image))
+        return image
+    }
+
+    fun recordV1(name: String) {
+        val image = snapshot()
+        val dir = java.io.File("../build/reports/v1.0.0/samples/compose").apply { mkdirs() }
+        dir.resolve("$name.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG,100,it)) }
+    }
+
+    fun popup(text: String): SemanticsConfiguration {
+        val popups = android.view.inspector.WindowInspector.getGlobalWindowViews().asReversed()
+        for (window in popups) {
+            if (window !is ViewGroup || window === root) continue
+            for (host in window.descendants.filterIsInstance<ViewRootForTest>()) {
+                host.measureAndLayoutForTest()
+                host.updateSemanticsForTest()
+                nodes(host.semanticsOwner.rootSemanticsNode).map { it.config }.firstOrNull {
+                    it.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == text } == true
+                }?.let { return it }
+            }
+        }
+        error("Missing popup action $text")
     }
 
     fun click(text: String) {

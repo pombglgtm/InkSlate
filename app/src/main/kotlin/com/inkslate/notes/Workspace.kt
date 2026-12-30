@@ -57,6 +57,7 @@ internal class Workspace(val home: NotebookModel) {
         if (active == id || model !in visible || locked) return
         current?.let {
             it.life.finishInput()
+            it.savePosition()
             it.rich?.zoom?.close()
             it.rich?.capturing = false
             it.refresh()
@@ -87,14 +88,14 @@ internal class Workspace(val home: NotebookModel) {
         visible.forEach { it.life.finishInput(); it.immersive=value; it.refresh() }
     }
 
-    private suspend fun editor(doc: DocumentEntity): NotebookModel {
+    private suspend fun editor(doc: DocumentEntity,targetPage: String? = null): NotebookModel {
         val live = checkNotNull(dao.document(doc.id)?.takeUnless { it.isTrashed }) { "文档已移入回收站或被删除" }
         tabs[doc.id]?.let { return it }
         val store = ViewModelStore()
         try {
             val model = ViewModelProvider(store,ViewModelProvider.AndroidViewModelFactory(app))[NotebookModel::class.java]
             model.desk = this
-            model.enter(live)
+            model.enter(live,targetPage)
             stores[doc.id] = store
             tabs[doc.id] = model
             order.add(doc.id)
@@ -107,6 +108,7 @@ internal class Workspace(val home: NotebookModel) {
         all.forEach { it.life.finishInput() }
         check(all.none { it.busy || it.rich?.draft != null }) { "请先完成当前编辑" }
         check(all.map { it.pendingSave() }.awaitAll().all { it.canNavigate }) { "保存未完成，已保留打开的标签" }
+        all.forEach { it.savePosition() }
     }
 
     fun stop(timeout: Long = 1500L) {
@@ -114,6 +116,7 @@ internal class Workspace(val home: NotebookModel) {
         all.forEach { it.life.finishInput() }
         // Submit every writer before waiting, even if the first IO queue stalls.
         val saves = all.map { it.pendingSave() }
+        all.forEach { it.savePosition() }
         val saved = runBlocking { withTimeoutOrNull(timeout) { saves.awaitAll() } }
         if (saved == null) home.message = "仍在后台保存，尚未确认全部写入"
         else if (saved.any { !it.canNavigate }) home.message = "部分笔记保存失败，请返回重试"
@@ -121,7 +124,7 @@ internal class Workspace(val home: NotebookModel) {
 
     suspend fun show(doc: DocumentEntity,split: Boolean=false,hit: GlobalHit?=null) {
         drain()
-        val model = editor(doc)
+        val model = editor(doc,hit?.pageId)
         val id = doc.id
         when {
             id == left || id == right -> arrange(left,right,id)
@@ -211,7 +214,7 @@ internal class Workspace(val home: NotebookModel) {
     suspend fun openCard(link: ExcerptLinkEntity,target: DocumentEntity) {
         drain()
         check(dao.link(link.excerptId) == link) { "摘录已移除" }
-        val note = editor(target)
+        val note = editor(target,link.targetPageId)
         if (note in visible) arrange(left,right,target.id)
         else arrange(link.sourceDocId,target.id,target.id)
         note.showHit(GlobalHit(target.id,target.title,"摘录","",link.targetPageId,null,null))
@@ -231,7 +234,7 @@ internal class Workspace(val home: NotebookModel) {
         check(File(app.filesDir,"documents/${source.id}/source.pdf").isFile) { "原 PDF 文件缺失，仍可查看摘录图片" }
         val rows = dao.pages(source.id)
         val page = rows.plan().logicalIndex(link.sourcePageIndex) ?: error("原 PDF 页面已移除")
-        val pdf = editor(source)
+        val pdf = editor(source,rows[page].id)
         val target = checkNotNull(note.book).id
         if (source.id == target) arrange(left,right,target)
         else if (pdf in visible) arrange(left,right,source.id)

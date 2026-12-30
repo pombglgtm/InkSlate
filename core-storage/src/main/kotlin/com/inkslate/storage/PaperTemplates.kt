@@ -32,6 +32,27 @@ class PaperTemplates(private val root: File) {
         lock.withLock { Files.delete(images.source(name).toPath()) }
     }
 
+    /** Called under the repository lock on IO. Reserve a fresh directory, so
+     * rollback can never remove a paper already in use by a different book. */
+    suspend fun createWithPaper(name: String,documentId: String,insert: suspend (String) -> Unit) {
+        val assets = ImageAssets(root,documentId).folder().toPath()
+        val book = assets.parent
+        Files.createDirectories(book.parent)
+        Files.createDirectory(book)
+        var copy: String? = null
+        try {
+            copy = copyToDocument(name,documentId)
+            insert(copy)
+        } catch (failure: Throwable) {
+            try {
+                copy?.let { Files.deleteIfExists(assets.resolve(it)) }
+                Files.deleteIfExists(assets)
+                Files.deleteIfExists(book)
+            } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+            throw failure
+        }
+    }
+
     suspend fun copyToDocument(name: String,documentId: String): String = withContext(Dispatchers.IO) {
         lock.withLock { ImageAssets(root,documentId).copyPaper(images.source(name)) }
     }

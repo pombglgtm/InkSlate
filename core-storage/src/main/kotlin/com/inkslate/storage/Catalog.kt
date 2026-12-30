@@ -104,7 +104,7 @@ abstract class CatalogDao {
     }
 }
 
-internal fun List<FolderEntity>.tree(id: String): Set<String> {
+fun List<FolderEntity>.tree(id: String): Set<String> {
     val children = groupBy { it.parentId }
     val todo = ArrayDeque(listOf(id))
     val result = mutableSetOf<String>()

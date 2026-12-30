@@ -11,8 +11,8 @@ android {
         minSdk = 33
         targetSdk = 35
         applicationId = "com.inkslate.notes"
-        versionCode = 4
-        versionName = "0.4.0-m4"
+        versionCode = 5
+        versionName = "1.0.0"
     }
     buildTypes {
         debug {

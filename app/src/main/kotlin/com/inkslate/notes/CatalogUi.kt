@@ -6,6 +6,8 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.LibraryBooks
@@ -68,6 +70,55 @@ import kotlinx.coroutines.*
                 }
             }
         },confirmButton={ TextButton({ open=false }) { Text("取消") } })
+}
+
+private data class Destination(val id: String?,val title: String,val depth: Int)
+
+private fun destinations(folders: List<FolderEntity>,moving: String?): List<Destination> = buildList {
+    add(Destination(null,"我的书库（根目录）",0))
+    val blocked = moving?.let { folders.tree(it) }.orEmpty()
+    val children = folders.filter { it.trashedAt == null && it.id !in blocked }.groupBy { it.parentId }
+    val stack = ArrayDeque<Destination>()
+    fun enqueue(parent: String?,depth: Int) {
+        for (row in children[parent].orEmpty().asReversed()) stack.add(Destination(row.id,row.title,depth))
+    }
+    enqueue(null,1)
+    while (stack.isNotEmpty()) {
+        val row = stack.removeLast()
+        add(row)
+        enqueue(row.id,row.depth+1)
+    }
+}
+
+@Composable internal fun MoveDialog(
+    title: String,folders: List<FolderEntity>,moving: String?,from: String?,busy: Boolean,
+    dismiss: () -> Unit,move: (String?) -> Unit
+) {
+    val targets = remember(folders,moving) { destinations(folders,moving) }
+    var selected by remember { mutableStateOf(from) }
+    val ready = !busy && selected != from && targets.any { it.id == selected }
+    AlertDialog(dismiss,title={ Text("移动「$title」",maxLines=2,overflow=TextOverflow.Ellipsis) },
+        text={
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max=400.dp)) {
+                items(targets,key={ it.id ?: "" }) { target ->
+                    val current = target.id == from
+                    val chosen = target.id == selected
+                    Row(Modifier.fillMaxWidth().selectable(chosen,enabled=!current,role=Role.RadioButton) { selected=target.id }
+                        .heightIn(min=52.dp).padding(start=(minOf(target.depth,5)*12).dp,top=6.dp,bottom=6.dp),
+                        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Icon(if (target.id==null) Icons.Default.Home else Icons.Default.Folder,null,
+                            tint=if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                        Column(Modifier.weight(1f)) {
+                            Text(target.title,style=MaterialTheme.typography.bodyLarge)
+                            if (current) Text("当前位置",style=MaterialTheme.typography.labelMedium,
+                                color=MaterialTheme.colorScheme.primary)
+                        }
+                        if (chosen) Icon(Icons.Default.Check,"已选",tint=MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+        },confirmButton={ Button({ move(selected) },enabled=ready) { Text("移到这里") } },
+        dismissButton={ TextButton(dismiss) { Text("取消") } })
 }
 
 internal enum class Category(val label: String) { FOLDERS("我的书库"), STARS("收藏夹"), TRASH("回收站"), TAG("标签") }

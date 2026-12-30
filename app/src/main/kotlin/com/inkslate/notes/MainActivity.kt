@@ -1,5 +1,6 @@
 package com.inkslate.notes
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
@@ -14,6 +15,7 @@ import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
@@ -41,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private val space by lazy { model.desk ?: Workspace(model) }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        receive(intent,savedInstanceState!=null)
         enableEdgeToEdge()
         setContent {
             val dark = model.dark
@@ -58,6 +61,23 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receive(intent,restored=false)
+    }
+
+    private fun receive(request: Intent,restored: Boolean) {
+        if (request.action != Intent.ACTION_VIEW && request.action != Intent.ACTION_SEND) return
+        // The ViewModel owns any in-flight copy. Never leave an external payload
+        // as the launch intent of a recreated activity, even after a rejection.
+        setIntent(Intent(this,MainActivity::class.java).setAction(Intent.ACTION_MAIN))
+        if (restored || request.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val uri = try { request.sharedPdf() } catch (_: RuntimeException) { null }
+        if (uri == null) model.message = "未收到可打开的 PDF，请重新选择文件"
+        else space.home.importPdf(uri,external=true)
+    }
+
     override fun onKeyDown(keyCode: Int,event: android.view.KeyEvent): Boolean {
         if (space.current?.shortcut(event,currentFocus?.onCheckIsTextEditor() == true) == true) return true
         return super.onKeyDown(keyCode,event)
@@ -114,7 +134,7 @@ private data class Item(val id: String,val title: String,val folder: Boolean) : 
     val backup = LocalBackup.current
     val pageCounts by model.counts.collectAsStateWithLifecycle(emptyList())
     val counts = remember(pageCounts) { pageCounts.associate { it.documentId to it.total } }
-    val picker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let(model::importPdf) }
+    val picker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let { model.importPdf(it) } }
     val current = folders.find { normal && it.id == model.folder }
     val labels = assignments.filter { it.tagId == state.tag?.id }.map { it.documentId }.toSet()
     val books = when (state.category) {
@@ -135,6 +155,13 @@ private data class Item(val id: String,val title: String,val folder: Boolean) : 
     val compact = !window.isWidthAtLeastBreakpoint(600)
     var edit by rememberSaveable { mutableStateOf<Item?>(null) }
     var remove by remember { mutableStateOf<Item?>(null) }
+    var moving by remember { mutableStateOf<Pair<Item,String?>?>(null) }
+    moving?.let { (item,from) ->
+        MoveDialog(item.title,folders,item.id.takeIf { item.folder },from,model.busy,{ moving=null }) { target ->
+            moving = null
+            model.move(item.id,item.folder,from,target)
+        }
+    }
     BackHandler(current != null) { model.folder = current?.parentId }
     CatalogDialogs(model,state)
     if (state.open && !wide) androidx.compose.ui.window.Dialog({ state.open=false }) {
@@ -218,6 +245,11 @@ private data class Item(val id: String,val title: String,val folder: Boolean) : 
                                                 DropdownMenuItem({Text("管理标签")},{ menu=false; state.assigning=doc })
                                                 if (backup != null) DropdownMenuItem({Text("导出单本备份（.zip）")},{ menu=false; backup.save(doc) })
                                             }
+                                            DropdownMenuItem({Text("移动到…")},{
+                                                menu = false
+                                                moving = item to if (item.folder) model.folder else doc?.folderId
+                                            },
+                                                enabled=!model.busy,leadingIcon={ Icon(Icons.AutoMirrored.Filled.DriveFileMove,null) })
                                             DropdownMenuItem({Text("重命名")},{menu=false;edit=item})
                                             DropdownMenuItem({Text("移入回收站")},{menu=false;remove=item})
                                         }

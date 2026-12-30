@@ -83,6 +83,36 @@ class NotebookNavigationTest {
         app.library.close()
     }
 
+    @Test fun reopeningPdfUsesPageIdentityAfterInsertionThenClampsAnAbsentLastPage() {
+        fun exit() { model.leave(); await { !model.busy && model.book==null } }
+        fun resume() { model.open(doc); await { !model.busy && model.active!=null } }
+        model.jump(7)
+        await { !model.busy && model.active?.pageId=="p7" }
+        exit()
+        val blank = rows[0].copy(id="interleaf",sourcePdfPageIndex=null)
+        val shifted = listOf(blank)+rows.map { it.copy(pageIndex=it.pageIndex+1) }
+        runBlocking { model.catalog.applyPlan(doc.id,rows,shifted) }
+        resume()
+        assertEquals("p7",model.active!!.pageId)
+        assertEquals(8,model.index)
+        exit()
+        runBlocking { model.catalog.applyPlan(doc.id,shifted,shifted.dropLast(2)) }
+        resume()
+        assertEquals(6,model.index)
+        assertEquals("p5",model.active!!.pageId)
+        model.insertPage(1,PageTemplate.DOTTED,0)
+        await { !model.busy && model.active!=null }
+        assertEquals("p5",model.active!!.pageId)
+        assertEquals(7,model.index)
+        model.deletePage(1)
+        await { !model.busy && model.active!=null }
+        assertEquals("p5",model.active!!.pageId)
+        assertEquals(6,model.index)
+        exit()
+        resume()
+        assertEquals("p5",model.active!!.pageId)
+    }
+
     private fun reopenOnTablet(): PdfTiles {
         model.leave()
         await { !model.busy && model.book == null }

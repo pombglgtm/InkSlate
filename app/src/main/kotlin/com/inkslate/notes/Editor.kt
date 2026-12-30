@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -198,6 +199,12 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
     val preset = state.preset
     fun use(p: Preset) = model.setTools(pane.tools.copy(tool=Tool.INK,preset=p))
     var paletteOpen by rememberSaveable { mutableStateOf(false) }
+    var editingSlot by rememberSaveable { mutableStateOf<Int?>(null) }
+    val colors = model.settings.quickColors
+    fun openPalette(slot: Int?) { editingSlot=slot; paletteOpen=true }
+    fun applyColor(color: Int) {
+        model.active?.tools?.let { model.setTools(it.withInkColor(color)) }
+    }
     var docking by remember { mutableStateOf(false) }
     var favorites by remember { mutableStateOf(false) }
     val contents = @Composable {
@@ -210,11 +217,20 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
         brush(BrushType.HIGHLIGHTER,Icons.Default.Brush,"荧光笔")
         brush(BrushType.DASHED,Icons.Default.MoreHoriz,"虚线笔")
         brush(BrushType.LASER,Icons.Default.Flare,"激光笔")
-        QuickPens(preset,::use) { paletteOpen=true }
+        QuickPens(preset,colors,::applyColor,::openPalette,::use)
         Box {
-            Action(Icons.Default.Palette,"颜色与粗细",caption="调色") { paletteOpen=true }
-            if (paletteOpen) InkColorPicker("颜色与粗细", preset.color, model.palette,
-                dismiss = { paletteOpen = false }, pick = { model.setTools(pane.tools.withInkColor(it)) }) {
+            Action(Icons.Default.Palette,"颜色与粗细",caption="调色") { openPalette(null) }
+            val slot = editingSlot
+            if (paletteOpen) InkColorPicker(slot?.let { "自定义快捷色 ${it+1}" } ?: "颜色与粗细",
+                slot?.let(colors::get) ?: preset.color,model.palette,
+                dismiss = { paletteOpen = false }, pick = { color ->
+                    if (slot != null) model.settings.setQuickColor(slot,color)
+                    applyColor(color)
+                }, saveToPalette = slot == null) {
+                if (slot != null) TextButton(onClick = {
+                    model.settings.resetQuickColors()
+                    paletteOpen = false
+                }) { Text("恢复默认 4 色") }
                 Text("粗细  ${widthLabel(preset.width)}")
                 val slider = rememberSliderState(value=preset.width,steps=93,trackRange=1f..48f)
                 SideEffect { slider.value = preset.width }
@@ -285,12 +301,17 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
     }
 }
 
-@Composable private fun QuickPens(preset: Preset,use: (Preset) -> Unit,palette: () -> Unit) {
-    val colors = listOf(0,2,4,10).map { builtInInks[it].color }
-    for (color in colors) {
+@Composable private fun QuickPens(
+    preset: Preset,colors: List<Int>,pick: (Int) -> Unit,edit: (Int) -> Unit,use: (Preset) -> Unit
+) {
+    colors.forEachIndexed { i,color ->
         val current = preset.color == color
-        IconButton({ if (current) palette() else use(preset.copy(color=color)) },
-            Modifier.semantics { contentDescription="快捷颜色 ${rgbHex(color)}"; selected=current }) {
+        Box(Modifier.size(48.dp).clip(CircleShape).combinedClickable(
+            role=Role.Button,hapticFeedbackEnabled=false,
+            onLongClickLabel="自定义快捷色 ${i+1}",onLongClick={ edit(i) },
+            onClick={ if (current) edit(i) else pick(color) }
+        ).semantics { contentDescription="快捷颜色 ${rgbHex(color)}"; selected=current },
+            contentAlignment=Alignment.Center) {
             Box(Modifier.size(30.dp).border(if (current) 2.dp else 1.dp,
                 if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
                 CircleShape).padding(4.dp).background(Color(color),CircleShape))

@@ -84,9 +84,17 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     internal var transfer: Job? = null
     private var exporting: Uri? = null
     private val exportFailures = mutableStateListOf<String>()
-    val notice get() = exportFailures.firstOrNull() ?: message
+    // A restore/export completion can replace message while its modal is still
+    // hiding the snackbar. Remember only the rejection, never an external URI.
+    private var retryPdf by mutableStateOf(false)
+    val notice get() = exportFailures.firstOrNull() ?:
+        if (retryPdf) "此次 PDF 未导入，请在当前操作完成后重新打开" else message
     fun dismissNotice() {
-        if (exportFailures.isNotEmpty()) exportFailures.removeAt(0) else message = null
+        when {
+            exportFailures.isNotEmpty() -> exportFailures.removeAt(0)
+            retryPdf -> retryPdf = false
+            else -> message = null
+        }
     }
 
     val folders = dao.folders()
@@ -123,6 +131,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private data class Jump(val row: PageEntity, val toggleLayout: Boolean,val textIndex: Int? = null)
     private var requestedJump: Jump? = null
     private var scroll: Job? = null
+    private var readingDelay: Job? = null
     private var latestFocus = 0
     private var editVersion = 0L
     internal var completedJumps by mutableIntStateOf(0)
@@ -165,6 +174,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     internal fun pendingSave() = writer.flushForNavigation()
     internal suspend fun awaitPage() { loader?.join() }
     override fun onCleared() {
+        savePosition()
         desk?.takeIf { it.home === this }?.close()
         settings.close()
         palette.close()
@@ -200,10 +210,25 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelTransfer() { transfer?.cancel() }
 
-    fun importPdf(uri: Uri) = transfer {
-        val target = folder
-        val doc = withContext(Dispatchers.IO) { host.importDocument(uri, target) { progress = it } }
-        enter(doc)
+    fun importPdf(uri: Uri,external: Boolean=false) {
+        val space = desk
+        if (busy || frozen || space?.tabs?.values?.any { it.busy } == true) {
+            retryPdf = true
+            return
+        }
+        retryPdf = false
+        transfer {
+            val target = folder
+            if (space != null) space.drain()
+            else {
+                life.finishInput()
+                check(canNavigate()) { "保存未完成，请先重试保存" }
+            }
+            val doc = withContext(Dispatchers.IO) {
+                host.importDocument(uri,target,external) { progress = it }
+            }
+            enter(doc)
+        }
     }
 
     internal fun insertImage(documentId: String,pageId: String,uri: Uri) = transfer {
@@ -305,6 +330,13 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             desk?.tabs?.get(id)?.renameOpen(title)
         }
     }
+    internal fun move(id: String,isFolder: Boolean,from: String?,target: String?) = action {
+        dao.moveItem(id,isFolder,from,target)
+        if (!isFolder) {
+            val opened = desk?.tabs?.get(id) ?: this
+            opened.book?.takeIf { it.id == id && it.folderId != target }?.let { opened.book = it.copy(folderId=target) }
+        }
+    }
     fun remove(id: String,isFolder: Boolean) = action {
         val space = desk
         if (space != null) space.drain()
@@ -317,7 +349,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     internal fun purge(id: String?,isFolder: Boolean) = action {
         desk?.drain()
         withContext(Dispatchers.IO + NonCancellable) {
-            host.store.deleteDocuments { dao.purge(id,isFolder) }
+            host.store.deleteDocuments { dao.purge(id,isFolder).also(settings::forgetPages) }
         }
     }
 
@@ -329,20 +361,31 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
                background: String?=null,mode: BackgroundMode=BackgroundMode.FILL,inherit: Boolean=true) = action {
         val docId = id()
         val parent = folder
-        val asset = background?.takeUnless { infinite }?.let { host.templates.copyToDocument(it,docId) }
-        val layout = if (asset == null) BackgroundMode.FILL else mode
-        val paperType = if (asset == null) template.name else PageTemplate.BLANK.name
-        val doc = DocumentEntity(docId,parent,title,paper.name,w,h,paperType,
-            if (infinite) INFINITE_CANVAS else PAGED_NOTEBOOK,
-            defaultBackgroundAsset=asset?.takeIf { inherit },
-            defaultBackgroundMode=if (inherit) layout else BackgroundMode.FILL)
-        dao.create(doc,page(doc,0).copy(backgroundAssetName=asset,backgroundMode=layout))
-        enter(checkNotNull(dao.document(doc.id)))
+        suspend fun insert(asset: String?) {
+            val layout = if (asset == null) BackgroundMode.FILL else mode
+            val paperType = if (asset == null) template.name else PageTemplate.BLANK.name
+            val doc = DocumentEntity(docId,parent,title,paper.name,w,h,paperType,
+                if (infinite) INFINITE_CANVAS else PAGED_NOTEBOOK,
+                defaultBackgroundAsset=asset?.takeIf { inherit },
+                defaultBackgroundMode=if (inherit) layout else BackgroundMode.FILL)
+            dao.create(doc,page(doc,0).copy(backgroundAssetName=asset,backgroundMode=layout))
+        }
+        if (background == null || infinite) insert(null)
+        else {
+            val generation = host.store.generation
+            withContext(Dispatchers.IO + NonCancellable) {
+                host.store.editPages(generation,docId,coverChanged=false) {
+                    host.templates.createWithPaper(background,docId,::insert)
+                }
+            }
+        }
+        enter(checkNotNull(dao.document(docId)))
     }
     fun open(doc: DocumentEntity) = action { enter(doc) }
-    internal suspend fun enter(doc: DocumentEntity) {
+    internal suspend fun enter(doc: DocumentEntity,targetPage: String? = null) {
         desk?.let { if (it.home === this) return it.show(doc) }
         if (book != null && !canNavigate()) return
+        savePosition()
         scroll?.cancel()
         loader?.cancel()
         sessions.clear()
@@ -351,6 +394,9 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         if (pages.isEmpty()) {
             dao.insertPage(page(doc,0))
             pages = dao.pages(doc.id)
+        }
+        val explicit = targetPage?.let { id ->
+            pages.indexOfFirst { it.id == id }.also { check(it >= 0) { "目标页已移除" } }
         }
         pdf?.close()
         rich?.close()
@@ -363,7 +409,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         book = doc
         renderers(1)
         continuous = !infinite && (prefs.all["continuous."+doc.id] as? Boolean ?: true)
-        select(0)
+        select(explicit ?: if (infinite) 0 else settings.lastPage(doc.id,pages))
     }
     private var shares = 0
     internal fun renderers(visible: Int) {
@@ -383,6 +429,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     internal fun renameOpen(title: String) { book = book?.copy(title=title) }
     fun leave() = action {
         if (!canNavigate()) return@action
+        savePosition()
         scroll?.cancel()
         loader?.cancel()
         pdf?.close()
@@ -408,7 +455,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         val defaults = book?.takeIf { inherit }
         val draft = PlannedPage(id(), null, reference.width, reference.height, template,
             defaults?.defaultBackgroundAsset,defaults?.defaultBackgroundMode ?: BackgroundMode.FILL)
-        changePages(pages.plan().insert(at, draft), at)
+        changePages(pages.plan().insert(at, draft), if (at <= index) index+1 else at)
     }
 
     fun movePage(from: Int, to: Int) = action {
@@ -418,7 +465,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
 
     fun deletePage(at: Int = index) = action {
         if (pages.size <= 1) return@action
-        changePages(pages.plan().delete(at), minOf(at, pages.lastIndex - 1), pages[at].id)
+        val next = if (at < index) index-1 else minOf(index,pages.lastIndex-1)
+        changePages(pages.plan().delete(at),next,pages[at].id)
     }
 
     private suspend fun changePages(plan: DocumentPagePlan, target: Int, removed: String? = null) {
@@ -573,14 +621,25 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             ensureActive()
             if (viewportReset != reset || book == null) return@launch
             if (!saved) restoreViewport()
-            else showPage(latestFocus)
+            else showPage(latestFocus,scrolling=true)
         }
     }
 
-    private fun showPage(i: Int) {
+    internal fun savePosition() {
+        readingDelay?.cancel()
+        readingDelay = null
+        if (infinite || book == null || epoch != host.store.generation) return
+        pages.getOrNull(index)?.let { settings.rememberPage(it,index) }
+    }
+
+    private fun showPage(i: Int,scrolling: Boolean=false) {
         loader?.cancel()
         if (i != index) rich?.resetPage(visiblePage=pages[i].id)
         index = i
+        if (scrolling) {
+            readingDelay?.cancel()
+            readingDelay = viewModelScope.launch { delay(250); savePosition() }
+        } else savePosition()
         active?.tools = tools
         refresh()
         val window = listOf(i,i-1,i+1,i-2,i+2).mapNotNull { pages.getOrNull(it) }

@@ -63,6 +63,115 @@ class WorkspaceTest {
         assertTrue(space.paired)
         return second to first
     }
+    @Test fun readingPositionsCoalesceScrollFlushEachTabExcludeBoardsAndClearAfterPurge() {
+        val prefs = app.getSharedPreferences("pens",0)
+        val a = create("阅读 A")
+        val doc = a.book!!
+        val key = "reading.${doc.id}"
+        repeat(5) { a.addPage(); settled() }
+        val pages = a.pages
+        val saved = mutableListOf<String?>()
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _,changed ->
+            if (changed==key) saved += prefs.getString(key,null)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        try {
+            for (i in 1..4) {
+                a.focus(i,a.reset)
+                await { a.index==i }
+            }
+            assertTrue(saved.toString(),saved.isEmpty())
+            shadowOf(Looper.getMainLooper()).idleFor(300,TimeUnit.MILLISECONDS)
+            assertEquals(listOf("4:${pages[4].id}"),saved)
+            repeat(6) { a.focus(4,a.reset); settled() }
+            shadowOf(Looper.getMainLooper()).idleFor(300,TimeUnit.MILLISECONDS)
+            assertEquals(1,saved.size)
+            a.focus(2,a.reset)
+            await { a.index==2 }
+            val b = create("阅读 B")
+            assertEquals("2:${pages[2].id}",prefs.getString(key,null))
+            assertEquals(2,saved.size)
+            b.addPage()
+            settled()
+            val second = b.book!!
+            space.closeTab(doc.id)
+            settled()
+            home.open(doc)
+            settled()
+            assertNotSame(a,active)
+            assertEquals(pages[2].id,active.active!!.pageId)
+            assertEquals("1:${b.pages[1].id}",prefs.getString("reading.${second.id}",null))
+            active.toggleLayout()
+            settled()
+            assertFalse(active.continuous)
+            val board = create("无限",true)
+            assertFalse(prefs.contains("reading.${board.book!!.id}"))
+            home.remove(doc.id,false)
+            settled()
+            assertTrue(prefs.contains(key))
+            home.purge(doc.id,false)
+            settled()
+            shadowOf(Looper.getMainLooper()).idleFor(500,TimeUnit.MILLISECONDS)
+            assertFalse(prefs.contains(key))
+            assertFalse(prefs.contains("continuous.${doc.id}"))
+            assertTrue(prefs.contains("reading.${second.id}"))
+        } finally { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    @Test fun invalidPreferencesAndStaleHitsCannotCorruptAnotherReadingPosition() {
+        val prefs = app.getSharedPreferences("pens",0)
+        val a = create("安全回退")
+        val doc = a.book!!
+        a.addPage()
+        settled()
+        val key = "reading.${doc.id}"
+        val last = a.active!!.pageId
+        space.closeTab(doc.id)
+        settled()
+        val stale = GlobalHit(doc.id,doc.title,"文本框","已删","missing",1,-1)
+        home.action { space.show(doc,hit=stale) }
+        settled()
+        assertTrue(home.notice.orEmpty().contains("已移除"))
+        assertEquals("1:$last",prefs.getString(key,null))
+        home.open(doc)
+        settled()
+        assertEquals(last,active.active!!.pageId)
+        for (bad in listOf("","-9:gone","bad:$last","98765432123456:gone",null)) {
+            space.closeTab(doc.id)
+            settled()
+            if (bad==null) prefs.edit().putInt(key,3).apply() else prefs.edit().putString(key,bad).apply()
+            home.open(doc)
+            settled()
+            assertEquals(0,active.index)
+        }
+    }
+
+    @Test fun explicitSearchWinsEvenWhenAScrollIsWaitingAndSurvivesAnotherReopen() {
+        val before = create("搜索")
+        val doc = before.book!!
+        repeat(4) { before.addPage(); settled() }
+        val hit = GlobalHit(doc.id,doc.title,"文本框","匹配",before.pages[1].id,1,-1)
+        fun explicit() {
+            home.action { space.show(doc,hit=hit) }
+            settled()
+            shadowOf(Looper.getMainLooper()).idleFor(500,TimeUnit.MILLISECONDS)
+            assertEquals(1,active.index)
+            assertEquals(hit.pageId,active.active!!.pageId)
+            assertEquals(hit.pageId to 0,active.rich!!.focusText)
+        }
+        space.closeTab(doc.id)
+        settled()
+        explicit()
+        active.focus(3,active.reset)
+        await { active.index==3 }
+        explicit()
+        space.closeTab(doc.id)
+        settled()
+        home.open(doc)
+        settled()
+        assertEquals(hit.pageId,active.active!!.pageId)
+    }
+
     @Before fun start() { space.resize(.5f) }
     @After fun close() { store.clear(); app.library.close() }
 
@@ -404,6 +513,121 @@ class WorkspaceTest {
         }
         assertFalse(prefs.getBoolean("continuous."+a.book!!.id,true))
         assertTrue(b.continuous)
+    }
+
+    @Test @Config(qualifiers="w840dp-h800dp") @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun customizingQuickSlotsByTapOrHoldKeepsMarkerStyleAndFreePickerIndependent() {
+        val (a,b) = split()
+        val marker = Preset(BrushType.HIGHLIGHTER,Color.rgb(24,36,58),31.5f,.61f)
+        a.setTools(a.active!!.tools.copy(preset=marker))
+        ComposePanel { Editor(a,a.book!!,a.life) {} }.use { ui ->
+            val host = ui.root.descendants.filterIsInstance<ViewRootForTest>().first()
+            fun press(hex: String,long: Boolean=false) {
+                fun nodes(n: SemanticsNode): List<SemanticsNode> = listOf(n) + n.children.flatMap(::nodes)
+                val box = nodes(host.semanticsOwner.rootSemanticsNode).single {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("快捷颜色 $hex") == true
+                }.boundsInRoot
+                assertTrue(box.width > 0 && box.height > 0)
+                val down = android.os.SystemClock.uptimeMillis()
+                fun send(action: Int) {
+                    val e = MotionEvent.obtain(down,android.os.SystemClock.uptimeMillis(),action,
+                        box.center.x,box.center.y,0)
+                    try { host.view.dispatchTouchEvent(e) } finally { e.recycle() }
+                    ui.idle()
+                }
+                send(ACTION_DOWN)
+                if (long) {
+                    shadowOf(Looper.getMainLooper()).idleFor(ViewConfiguration.getLongPressTimeout()+20L,TimeUnit.MILLISECONDS)
+                    ui.idle()
+                }
+                send(ACTION_UP)
+            }
+            fun pen(hex: String) {
+                val expected = marker.copy(color=parseRgb(hex)!!)
+                assertEquals(expected,a.active!!.tools.preset)
+                assertEquals(expected,b.active!!.tools.preset)
+            }
+            val prefs = app.getSharedPreferences("pens",0)
+            fun slots(vararg values: String) {
+                val expected = values.toList()
+                assertEquals(expected,a.settings.quickColors.map(::rgbHex))
+                assertEquals(expected,b.settings.quickColors.map(::rgbHex))
+                InkSettings(prefs).use { assertEquals(expected,it.quickColors.map(::rgbHex)) }
+            }
+            press("#225DD4")
+            pen("#225DD4")
+            press("#225DD4")
+            ui.label("自定义快捷色 2")
+            ui.click("松青 #14786C")
+            ui.label("快捷颜色 #14786C")
+            pen("#14786C")
+            press("#C63D48",long=true)
+            pen("#14786C")
+            ui.label("自定义快捷色 3")
+            ui.recordV1("slot-3-hold")
+            ui.click("调色与输入色值")
+            ui.edit { ui.find { SemanticsActions.SetText in it }[SemanticsActions.SetText].action!!(
+                androidx.compose.ui.text.AnnotatedString("#945ca2")) }
+            ui.recordV1("slot-3-hsv")
+            ui.click("保存并使用")
+            pen("#945CA2")
+            slots("#18243A","#14786C","#945CA2","#FFBF25")
+            assertTrue(a.palette.custom.isEmpty())
+            ui.label("快捷颜色 #945CA2")
+            ui.click("颜色与粗细")
+            ui.click("纯黑 #000000")
+            pen("#000000")
+            slots("#18243A","#14786C","#945CA2","#FFBF25")
+            for (hex in listOf("#18243A","#14786C","#945CA2","#FFBF25")) ui.label("快捷颜色 $hex")
+            press("#14786C",long=true)
+            ui.click("恢复默认 4 色")
+            pen("#000000")
+            slots("#18243A","#225DD4","#C63D48","#FFBF25")
+            for (hex in listOf("#18243A","#225DD4","#C63D48","#FFBF25")) ui.label("快捷颜色 $hex")
+        }
+    }
+
+    @Test @Config(qualifiers="w360dp-h700dp")
+    fun anOccupiedPaletteDoesNotPreventChoosingANewQuickSlotColor() {
+        val model = create("备选色")
+        repeat(InkPalette.LIMIT) { model.palette.add(Color.rgb(10,40,it+1)) }
+        val before = model.palette.custom.toList()
+        assertEquals(InkPalette.LIMIT,before.size)
+        ComposePanel { Editor(model,model.book!!,model.life) {} }.use { ui ->
+            ui.edit { ui.label("快捷颜色 #FFBF25")[SemanticsActions.OnLongClick].action!!() }
+            ui.label("自定义快捷色 4")
+            ui.click("调色与输入色值")
+            ui.edit { ui.find { SemanticsActions.SetText in it }[SemanticsActions.SetText].action!!(
+                androidx.compose.ui.text.AnnotatedString("#018baa")) }
+            ui.click("保存并使用")
+            ui.label("快捷颜色 #018BAA")
+            assertEquals(parseRgb("#018BAA"),model.active!!.tools.preset.color)
+            assertEquals(before,model.palette.custom)
+        }
+    }
+
+    @Test fun invalidQuickSlotPreferencesFallBackAsAUnitAndDuplicateSlotsKeepTheirIdentity() {
+        val prefs = app.getSharedPreferences("pens",0)
+        val defaults = listOf("#18243A","#225DD4","#C63D48","#FFBF25")
+        InkSettings(prefs).use { tools ->
+            fun assertDefault() {
+                assertEquals(defaults,tools.quickColors.map(::rgbHex))
+                InkSettings(prefs).use { assertEquals(defaults,it.quickColors.map(::rgbHex)) }
+            }
+            assertDefault()
+            for (corrupt in listOf("", "#000000", "#abcdef,#123456,#abcdef,#000000,#000000",
+                "#123456,#223344,#445566,##AAZZZ", "#112233,,#abcdef,#654321")) {
+                prefs.edit().putString("quickColors",corrupt).apply()
+                assertDefault()
+            }
+            prefs.edit().putBoolean("quickColors",false).apply()
+            assertDefault()
+            tools.setQuickColor(1,tools.quickColors[0])
+            tools.setQuickColor(0,Color.WHITE)
+            assertEquals(listOf("#FFFFFF","#18243A","#C63D48","#FFBF25"),tools.quickColors.map(::rgbHex))
+            tools.resetQuickColors()
+            assertDefault()
+        }
     }
 
     @Test @Config(qualifiers="w420dp-h840dp")
