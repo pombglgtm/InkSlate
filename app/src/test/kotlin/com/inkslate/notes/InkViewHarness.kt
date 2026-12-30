@@ -38,10 +38,15 @@ class TestInkTransaction {
 
 /** Real InkView, events and Android lifecycle, with a controllable replacement for the GPU. */
 internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock: Boolean = false,
-                              val lifecycle: EditorLifecycle = EditorLifecycle()) : AutoCloseable {
+                              val lifecycle: EditorLifecycle = EditorLifecycle(),
+                              nativeWindow: Boolean = false) : AutoCloseable {
     private val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
     private val texture = SurfaceTexture(0)
-    private var target = Surface(texture)
+    // Native graphics has no SurfaceTexture consumer. An ImageReader supplies a
+    // valid native Surface without replacing the window or graphics runtime.
+    private val reader = if (nativeWindow)
+        android.media.ImageReader.newInstance(64,64,android.graphics.PixelFormat.RGBA_8888,2) else null
+    private var target = reader?.surface ?: Surface(texture)
     private val surface = object : SurfaceView(screen.get()) {
         private val delegate = super.getHolder()
         private val forwarding = object : SurfaceHolder by delegate {
@@ -169,15 +174,16 @@ internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock:
     override fun close() {
         screen.pause().stop().destroy()
         target.release()
+        reader?.close()
         texture.release()
     }
 }
 
 internal fun InkView.sendPointer(time: Long, action: Int, pen: Boolean, vararg xy: Pair<Float, Float>,
-                                 flags: Int = 0,major: Float = 24f) {
+                                 flags: Int = 0,major: Float = 24f,buttons: Int = 0,eraser: Boolean = false) {
     val props = Array(xy.size) { i -> PointerProperties().apply {
         id = i
-        toolType = if (pen) TOOL_TYPE_STYLUS else TOOL_TYPE_FINGER
+        toolType = if (eraser) TOOL_TYPE_ERASER else if (pen) TOOL_TYPE_STYLUS else TOOL_TYPE_FINGER
     } }
     val coords = Array(xy.size) { i -> PointerCoords().apply {
         x = xy[i].first
@@ -186,7 +192,7 @@ internal fun InkView.sendPointer(time: Long, action: Int, pen: Boolean, vararg x
         touchMajor = major
     } }
     val event = MotionEvent.obtain(time / 100 * 100, time, action, xy.size, props, coords,
-        0, 0, 1f, 1f, 1, 0, if (pen) InputDevice.SOURCE_STYLUS else InputDevice.SOURCE_TOUCHSCREEN, flags)
+        0, buttons, 1f, 1f, 1, 0, if (pen) InputDevice.SOURCE_STYLUS else InputDevice.SOURCE_TOUCHSCREEN, flags)
     try {
         if (action == ACTION_HOVER_ENTER || action == ACTION_HOVER_MOVE || action == ACTION_HOVER_EXIT)
             onHoverEvent(event)

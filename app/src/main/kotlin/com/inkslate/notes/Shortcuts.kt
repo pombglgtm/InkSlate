@@ -14,7 +14,7 @@ internal fun NotebookModel.sideTools(tools: PenBox,toggle: Boolean): PenBox {
 }
 
 internal fun NotebookModel.shortcut(event: KeyEvent,textFocus: Boolean): Boolean {
-    if (textFocus || rich?.draft != null || event.action != ACTION_DOWN || event.isAltPressed ||
+    if (textFocus || rich?.draft != null || rich?.pagePicker == true || event.action != ACTION_DOWN || event.isAltPressed ||
         event.isMetaPressed || busy || desk?.locked == true) return false
     val pane = active ?: return false
     val key = event.keyCode

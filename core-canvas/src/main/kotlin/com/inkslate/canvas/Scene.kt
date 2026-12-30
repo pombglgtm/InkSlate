@@ -117,11 +117,20 @@ fun ShapeGeometry.element(id: String, pen: Preset, alpha: Float, zIndex: Int) =
     ShapeElement(id, bounds, pen.color, zIndex, kind=kind.name, geometry=this,
         brushType=pen.brush, lineWidth=pen.width, alpha=alpha)
 
+@Serializable enum class TextAlignment { LEFT, CENTER, RIGHT }
+@Serializable enum class NoteFill { TRANSPARENT, BUTTER, MINT, SKY, ROSE }
+
+// Omit default card fields even when PageCodec encodes defaults, so an untouched v1
+// text box retains both its old appearance and its original CBOR representation.
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable data class TextElement(
     override val id: String, @SerialName("bounds") override val frame: Bounds,
     override val colorArgb: Int, override val zIndex: Int,
     @SerialName("text") val markdownText: String, override val rotation: Float = 0f,
-    val fontSize: Float = 20f
+    val fontSize: Float = 20f,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val alignment: TextAlignment = TextAlignment.LEFT,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val fill: NoteFill = NoteFill.TRANSPARENT,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val border: Boolean = false
 ) : BoxElement {
     init { require(fontSize in .1f..2048f) }
     @Transient override val bounds = Bounds.of(frame.corners.map { toWorld(it) })

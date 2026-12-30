@@ -3,6 +3,7 @@ package com.inkslate.notes
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
@@ -15,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -26,6 +28,14 @@ import com.inkslate.storage.DocumentEntity
 internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT("左边"),RIGHT("右边") }
 
 @Composable internal fun Editor(model: NotebookModel,doc: DocumentEntity,lifecycle: EditorLifecycle,
+    export: (Output) -> Unit) {
+    Box(Modifier.fillMaxSize()) {
+        EditorContent(model,doc,lifecycle,export)
+        model.rich?.draft?.let { TextPanel(model,it) }
+    }
+}
+
+@Composable private fun EditorContent(model: NotebookModel,doc: DocumentEntity,lifecycle: EditorLifecycle,
     export: (Output) -> Unit) {
     val dock = model.settings.dock
     val rev = model.revision
@@ -91,8 +101,7 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                             }
                         }
                     }
-                    if (!model.infinite) Text("${index+1} / $total",Modifier.padding(horizontal=4.dp),
-                        style=MaterialTheme.typography.labelLarge,maxLines=1)
+                    if (!model.infinite) PagePosition(model,lifecycle::finishInput)
                     Action(Icons.Default.Fullscreen,"全屏沉浸") { fullscreen(true) }
                     MoreTools(model,doc,export,lifecycle::finishInput)
                 }
@@ -108,7 +117,8 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                         key(view.book?.id) {
                             val owner = if (view === model) lifecycle else view.life
                             AndroidView(factory={InkView(it).apply { bind(view,owner) }},modifier=Modifier.fillMaxSize(),
-                                update={it.update(view.revision, view.dark, view.settings.showHover, view.settings.pdfQuality)})
+                                update={it.update(view.revision,view.dark,view.settings.showHover,
+                                    view.settings.pdfQuality,view.settings.pdfNight)})
                         }
                         if (view === model) {
                             if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
@@ -169,7 +179,6 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
         }
         if (dock == Dock.BOTTOM) toolbox()
     }
-    model.rich?.draft?.let { TextDialog(model,it) }
 }
 
 @Composable internal fun ZoomReset(model: NotebookModel,lifecycle: EditorLifecycle,modifier: Modifier = Modifier) {
@@ -250,12 +259,8 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                 }
             }
         }
-        Action(Icons.AutoMirrored.Filled.Backspace,"整笔擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.STROKE,caption="整笔擦") {
-            model.setTools(state.copy(tool=Tool.ERASER,eraser=EraseMode.STROKE))
-        }
-        Action(Icons.Default.ContentCut,"精准切分擦除",state.tool==Tool.ERASER && state.eraser==EraseMode.PRECISION_SPLIT,caption="切分擦") {
-            model.setTools(state.copy(tool=Tool.ERASER,eraser=EraseMode.PRECISION_SPLIT))
-        }
+        EraserButton(model,state,EraseMode.STROKE)
+        EraserButton(model,state,EraseMode.PRECISION_SPLIT)
         Action(Icons.Default.Gesture,"自由套索",state.tool==Tool.LASSO,caption="套索") {
             model.setTools(state.copy(tool=Tool.LASSO))
         }
@@ -308,6 +313,44 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                     Box(Modifier.width(23.dp).height((2+3*i).dp).background(LocalContentColor.current,CircleShape))
                 }
                 Text(widthLabel(value),style=MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+@Composable internal fun EraserButton(model: NotebookModel,tools: PenBox,mode: EraseMode) {
+    val selected = tools.tool == Tool.ERASER && tools.eraser == mode
+    var open by remember(model,selected) { mutableStateOf(false) }
+    val whole = mode == EraseMode.STROKE
+    fun setRadius(radius: Float) {
+        val value = radius.roundToInt().toFloat().coerceIn(Eraser.MIN_RADIUS,Eraser.MAX_RADIUS)
+        model.active?.tools?.let { if (value != it.eraserRadius) model.setTools(it.copy(eraserRadius=value)) }
+    }
+    Box {
+        Action(if (whole) Icons.AutoMirrored.Filled.Backspace else Icons.Default.ContentCut,
+            if (whole) "整笔擦除" else "精准切分擦除",selected,caption=if (whole) "整笔擦" else "切分擦") {
+            if (selected) open = true else model.setTools(tools.copy(tool=Tool.ERASER,eraser=mode))
+        }
+        if (tools.highlighterOnly) Badge(Modifier.align(Alignment.TopEnd)) { Text("荧") }
+        DropdownMenu(open,{ open=false }) {
+            Column(Modifier.width(264.dp).padding(horizontal=16.dp,vertical=4.dp)) {
+                Text("橡皮半径  ${tools.eraserRadius.roundToInt()}",style=MaterialTheme.typography.titleMedium)
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                    for ((name,radius) in listOf("小" to Eraser.SMALL,"中" to Eraser.MEDIUM,"大" to Eraser.LARGE)) {
+                        FilterChip(tools.eraserRadius == radius,{ setRadius(radius) },{ Text(name) })
+                    }
+                }
+                val slider = rememberSliderState(value=tools.eraserRadius,steps=61,
+                    trackRange=Eraser.MIN_RADIUS..Eraser.MAX_RADIUS)
+                SideEffect { slider.value=tools.eraserRadius }
+                Slider(slider,{ slider.value=it; setRadius(it) },
+                    modifier=Modifier.fillMaxWidth().semantics { contentDescription="橡皮半径" })
+                Row(Modifier.fillMaxWidth().heightIn(min=48.dp).toggleable(tools.highlighterOnly,role=Role.Switch) {
+                    model.setTools(tools.copy(highlighterOnly=it))
+                },verticalAlignment=Alignment.CenterVertically) {
+                    Text("仅擦荧光笔",Modifier.weight(1f))
+                    Switch(tools.highlighterOnly,null)
+                }
             }
         }
     }

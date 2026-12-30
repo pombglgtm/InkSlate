@@ -121,6 +121,30 @@ class InkGestureTest {
         assertFalse(pane.history.canUndo)
     }
 
+    @Test fun turnGripHitAreaAndPreviousAndCurrentDamageStayConstantInScreenDp() {
+        val start = SelectionFrame(Bounds(100f,200f,300f,300f),45f)
+        val end = start.moved(Vec2(400f,0f),1f,0f)
+        for (scale in listOf(.2f,1f,7f)) for (density in listOf(1f,2.5f)) {
+            val unit = density/scale
+            val geometry = SelectionGeometry().apply { begin(4) }
+            fun plan(pose: SelectionFrame,seq: Int): Bounds {
+                val grip = pose.handle(TURN_GAP_DP*unit)
+                assertTrue(pose.hitTurn(grip+Vec2(17.9f*unit,0f),unit))
+                assertFalse(pose.hitTurn(grip+Vec2(18.1f*unit,0f),unit))
+                val preview = Preview.Drag(Bounds.of(pose.corners),seq,pose)
+                return checkNotNull(geometry.plan(Segment(4,ViewportTransform(scale),800f,900f,
+                    preview,false,density=density))).dirty
+            }
+            plan(start,1)
+            val dirty = plan(end,2)
+            for (pose in listOf(start,end)) {
+                val grip = pose.handle(TURN_GAP_DP*unit)
+                assertTrue(grip-Vec2(10f*unit,10f*unit) in dirty)
+                assertTrue(grip+Vec2(10f*unit,10f*unit) in dirty)
+            }
+        }
+    }
+
     @Test fun changingToolsDuringDragClearsTheSceneSelectionAndInvalidatesThePreview() {
         val pane = selected()
         val input = InkGesture(pane,Tool.LASSO,a.pos,1f,1f)

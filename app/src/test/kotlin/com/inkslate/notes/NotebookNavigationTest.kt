@@ -1,15 +1,22 @@
 package com.inkslate.notes
 
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.MotionEvent.*
 import android.widget.Button
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.core.view.descendants
 import androidx.core.view.children
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.room.withTransaction
 import com.inkslate.canvas.*
+import com.inkslate.pdf.PdfNight
 import com.inkslate.pdf.PdfPatch
 import com.inkslate.pdf.PdfQuality
 import com.inkslate.pdf.PdfTiles
@@ -31,6 +38,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.SQLiteMode
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33], application = InkApplication::class)
@@ -734,5 +743,198 @@ class NotebookNavigationTest {
         h.current.present()
         h.advance(12_000)
         assertEquals(4, h.history.size)
+    }
+
+    private fun ComposePanel.inputNumber(value: String) = edit {
+        find { SemanticsActions.SetText in it }[SemanticsActions.SetText].action!!(AnnotatedString(value))
+    }
+
+    @Test fun numberPickerRejectsBadPagesAndUsesTheRealSaveBarrierForButtonAndIme() {
+        val obstacle = File(folder,"pages/p0.bin.tmp")
+        assertTrue(obstacle.mkdirs())
+        val original = model.active!!
+        InkViewHarness(model,lifecycle=model.life).use { h ->
+            h.current.present()
+            h.advance()
+            ComposePanel { PagePosition(model,model.life::finishInput) }.use { ui ->
+                h.event(1000,ACTION_DOWN,true,126f to 154f)
+                h.event(1020,ACTION_MOVE,true,160f to 187f)
+                assertTrue(model.life.writing)
+                ui.click("1 / 8")
+                assertFalse(model.life.writing)
+                assertEquals(1,original.scene.elements.size)
+                assertTrue(model.rich!!.pagePicker)
+                val oldTools=original.tools
+                for (code in listOf(android.view.KeyEvent.KEYCODE_1,android.view.KeyEvent.KEYCODE_5,
+                    android.view.KeyEvent.KEYCODE_DEL,android.view.KeyEvent.KEYCODE_ENTER,
+                    android.view.KeyEvent.KEYCODE_DPAD_RIGHT,android.view.KeyEvent.KEYCODE_P)) {
+                    assertFalse(model.shortcut(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,code),false))
+                }
+                assertEquals(oldTools,original.tools)
+                for ((text,error) in listOf("" to "请输入页码","42x" to "页码只能包含数字",
+                    "-1" to "页码只能包含数字"," 2" to "页码只能包含数字","0" to "请输入 1 到 8 之间的页码",
+                    "9" to "请输入 1 到 8 之间的页码","9".repeat(128) to "请输入 1 到 8 之间的页码")) {
+                    if (text.isNotEmpty()) ui.inputNumber(text)
+                    ui.click("跳转")
+                    ui.label(error)
+                    assertEquals(0,model.index)
+                    assertFalse(model.busy)
+                }
+                ui.inputNumber("8")
+                ui.click("跳转")
+                await { !model.busy && model.navigationError!=null }
+                assertSame(original,model.active)
+                assertEquals(0,model.completedJumps)
+                assertFalse(model.rich!!.pagePicker)
+                assertTrue(obstacle.delete())
+                ui.click("1 / 8")
+                ui.inputNumber("8")
+                ui.edit { ui.find { SemanticsActions.OnImeAction in it }[SemanticsActions.OnImeAction].action!!() }
+                await { !model.busy && model.active?.pageId=="p7" }
+                assertEquals(1,model.completedJumps)
+                assertEquals(original.scene,runBlocking(Dispatchers.IO) { app.store.read(doc.id,"p0").scene })
+                ui.idle()
+                ui.click("8 / 8")
+                ui.inputNumber("1")
+                ui.click("跳转")
+                await { !model.busy && model.active?.pageId=="p0" }
+                assertEquals(2,model.completedJumps)
+                assertFalse(model.rich!!.pagePicker)
+                assertEquals(original.scene,model.active!!.scene)
+            }
+        }
+    }
+
+    @Test fun focusedPickerRoutesHardwareDigitsBackspaceAndEnterToItsField() {
+        val tools=model.active!!.tools
+        ComposePanel { PagePosition(model,model.life::finishInput) }.use { ui ->
+            ui.click("1 / 8")
+            val root=ShadowDialog.getLatestDialog()!!.window!!.decorView as android.view.ViewGroup
+            val host=root.descendants.filterIsInstance<ViewRootForTest>().first()
+            root.dispatchWindowFocusChanged(true)
+            fun field()=ui.find { SemanticsActions.SetText in it }
+            ui.edit { field()[SemanticsActions.OnClick].action!!() }
+            assertEquals(true,field()[SemanticsProperties.Focused])
+            fun type(code: Int) {
+                for (action in listOf(KeyEvent.ACTION_DOWN,KeyEvent.ACTION_UP)) {
+                    val key=KeyEvent(action,code)
+                    assertFalse(model.shortcut(key,false))
+                    host.view.dispatchKeyEvent(key)
+                }
+                ui.idle()
+            }
+            type(KeyEvent.KEYCODE_3)
+            assertEquals("3",field()[SemanticsProperties.EditableText].text)
+            type(KeyEvent.KEYCODE_DEL)
+            assertEquals("",field()[SemanticsProperties.EditableText].text)
+            type(KeyEvent.KEYCODE_ENTER)
+            ui.label("请输入页码")
+            assertEquals(0,model.completedJumps)
+            type(KeyEvent.KEYCODE_5)
+            type(KeyEvent.KEYCODE_ENTER)
+            await { !model.busy && model.index==4 && model.active?.pageId=="p4" }
+            assertEquals(1,model.completedJumps)
+            assertEquals(tools,model.active?.tools)
+            assertFalse(model.rich!!.pagePicker)
+        }
+    }
+
+    @Test @Config(qualifiers="w480dp-h800dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun realSliderPreviewsWithoutJumpingAndCommitsOnceOnUpButNeverOnCancel() {
+        ComposePanel { PagePosition(model,model.life::finishInput) }.use { ui ->
+            ui.click("1 / 8")
+            val dialog = ShadowDialog.getLatestDialog()!!
+            val root = dialog.window!!.decorView as android.view.ViewGroup
+            val host = root.descendants.filterIsInstance<ViewRootForTest>().first()
+            host.measureAndLayoutForTest()
+            host.updateSemanticsForTest()
+            fun nodes(n: SemanticsNode): List<SemanticsNode> = listOf(n)+n.children.flatMap(::nodes)
+            val slider = nodes(host.semanticsOwner.rootSemanticsNode).single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("快速定位页码")==true
+            }
+            val area = slider.touchBoundsInRoot
+            assertTrue(area.width>120 && area.height>24)
+            ui.inputNumber("3")
+            var time=android.os.SystemClock.uptimeMillis()
+            fun send(action: Int,fraction: Float) {
+                val now=android.os.SystemClock.uptimeMillis()
+                if (action==ACTION_DOWN) time=now
+                val e=android.view.MotionEvent.obtain(time,now,action,area.left+area.width*fraction,area.center.y,0)
+                try { host.view.dispatchTouchEvent(e) } finally { e.recycle() }
+                ui.idle()
+            }
+            for (last in listOf(ACTION_CANCEL,ACTION_UP)) {
+                send(ACTION_DOWN,.02f)
+                for (n in 1..10) {
+                    // Drag past the thumb's end stop, including Material's touch slop.
+                    send(ACTION_MOVE,n*.11f)
+                    assertTrue(model.rich!!.pagePicker)
+                    assertEquals(0,model.index)
+                    assertEquals(0,model.completedJumps)
+                    assertFalse(model.busy)
+                }
+                ui.label("第 8 / 8 页")
+                if (last==ACTION_UP) {
+                    val pixels=android.graphics.Bitmap.createBitmap(host.view.width,host.view.height,
+                        android.graphics.Bitmap.Config.ARGB_8888)
+                    host.view.draw(android.graphics.Canvas(pixels))
+                    val folder=File("../build/reports/polish-w2/samples/compose").apply { mkdirs() }
+                    folder.resolve("page-jump.png").outputStream().use {
+                        assertTrue(pixels.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it))
+                    }
+                }
+                send(last,1.10f)
+                if (last==ACTION_CANCEL) {
+                    assertTrue(model.rich!!.pagePicker)
+                    assertEquals(0,model.completedJumps)
+                    assertEquals(0,model.index)
+                    ui.label("第 3 / 8 页")
+                    assertEquals("3",ui.find { SemanticsActions.SetText in it }[SemanticsProperties.EditableText].text)
+                }
+            }
+            await { !model.busy && model.index==7 }
+            assertEquals(1,model.completedJumps)
+            assertFalse(model.rich!!.pagePicker)
+        }
+    }
+
+    @Test @Config(shadows=[SoftwarePdf::class,SoftwarePage::class])
+    fun nightChangesDiscardTheCoveredPdfBeforeOrAfterTheOldTransactionReachesTheView() {
+        reopenOnTablet()
+        model.dark=true
+        InkViewHarness(model,lifecycle=model.life).use { h ->
+            h.current.present()
+            h.advance()
+            for ((i,early) in listOf(true,false).withIndex()) {
+                val mode=if (early) PdfNight.DIM else PdfNight.SMART
+                h.resize(710+i,960,0)
+                val output=h.current
+                val old=output.tickets.last()
+                val bitmap=checkNotNull(h.view.veil.snapshot)
+                assertNotEquals(mode,output.painter.frame.night)
+                val rev=model.revision
+                model.settings.changePdfNight(mode)
+                assertEquals(rev,model.revision)
+                if (early) {
+                    output.painter.presented(old)
+                    h.advance(0)
+                    assertNull(h.view.veil.snapshot)
+                }
+                h.view.update(rev,true)
+                assertNull(h.view.veil.snapshot)
+                assertFalse(bitmap.isRecycled)
+                output.painter.presented(old)
+                h.advance()
+                assertTrue(h.view.veil.isShown)
+                assertTrue(output.tickets.last()>old)
+                assertEquals(mode,output.frames.last().night)
+                assertSame(model.pdf!!.tiles,output.frames.last().sheets.first().pdf)
+                output.present()
+                h.advance(140)
+                assertFalse(h.view.veil.isShown)
+                assertFalse(output.released)
+            }
+        }
     }
 }

@@ -26,8 +26,11 @@ internal class SampleBatch(val points: List<StrokePoint>,private val previous: S
 }
 
 internal sealed interface Preview {
-    data class Trace(val style: InkStyle,val batch: SampleBatch,val prediction: StrokePoint?) : Preview
-    data class Drag(val bounds: Bounds,val sequence: Int) : Preview
+    data class Trace(val style: InkStyle,val batch: SampleBatch,val prediction: StrokePoint?,
+                     val eraserTip: Vec2? = null) : Preview
+    data class Drag(val bounds: Bounds,val sequence: Int,val pose: SelectionFrame? = null) : Preview
+    data class Rotate(val elements: List<SceneElement>,val ids: Set<String>,
+                      val original: SelectionFrame,val pose: SelectionFrame) : Preview
     data class Object(val element: BoxElement,val sequence: Int,val editing: Boolean,
                       val crop: CropMode? = null,val outline: List<Vec2> = emptyList()) : Preview
 }
@@ -42,14 +45,16 @@ internal class InkGesture(
     private val selectedIds = pane.selected
     private val originalScene = pane.scene
     private val unit = density/scale
-    private val drag = if (tool == Tool.LASSO) pane.selectedBox()?.let {
+    private val pose = if (tool == Tool.LASSO && cropMode == null) pane.selectionFrame() else null
+    private val rotation = pose?.takeIf { it.hitTurn(start,unit) }?.let { RotationDrag(it,start,pane) }
+    private val drag = if (tool == Tool.LASSO && rotation == null) pane.selectedBox()?.let {
         ObjectDrag.at(it,start,14*unit,cropMode)
     } else null
-    private val selection = if (tool == Tool.LASSO && cropMode == null && drag == null)
-        pane.selectionBounds()?.takeIf { start in it } else null
-    val dragSelection get() = selection != null || drag != null
+    private val selection = if (rotation == null && drag == null && pose?.contains(start) == true)
+        pane.selectionBounds() else null
+    val dragSelection get() = selection != null || drag != null || rotation != null
     val editedId get() = drag?.start?.id
-    private val radius = 13f*unit
+    private val radius = tools.eraserRadius
     private val style = when (tool) {
         Tool.INK -> if (brush.brush == BrushType.HIGHLIGHTER)
             InkStyle(brush.copy(color=brush.color or 0xff000000.toInt()),
@@ -93,13 +98,15 @@ internal class InkGesture(
         return original.copy(frame=next.bounds,geometry=next)
     }
 
-    fun shortTap(): Boolean = real.isNotEmpty() && held == null && !laser &&
+    fun shortTap(): Boolean = real.isNotEmpty() && held == null && !laser && rotation == null &&
         real.last().timestampMs-real.first().timestampMs <= 300L &&
         real.all { (it.pos-real.first().pos).length() <= 6*unit }
 
     fun validFor(current: DocumentPaneSession?): Boolean =
         !closed && current === pane && pane.tools.tool == tools.tool && pane.tools.stylusOnly == tools.stylusOnly &&
             (tool != Tool.INK || pane.tools.preset == tools.preset) &&
+            (tool != Tool.ERASER || pane.tools.eraser == tools.eraser &&
+                pane.tools.eraserRadius == radius && pane.tools.highlighterOnly == tools.highlighterOnly) &&
             (!dragSelection || pane.selected === selectedIds && pane.scene === originalScene)
 
     fun append(p: StrokePoint) {
@@ -107,6 +114,7 @@ internal class InkGesture(
         if (last != p) {
             real.add(p)
             drag?.append(p.pos)
+            rotation?.append(p.pos)
         }
     }
 
@@ -115,6 +123,7 @@ internal class InkGesture(
     fun preview(prediction: StrokePoint?): Preview {
         check(!closed && real.isNotEmpty())
         version++
+        rotation?.let { return it.preview() }
         drag?.let {
             val item = if (it.crop == CropMode.FREEHAND) it.start else it.result(real.last().pos)
             return Preview.Object(item,version,true,it.crop,it.outline())
@@ -122,12 +131,12 @@ internal class InkGesture(
         adjusted()?.let { return Preview.Object(it,version,false) }
         selection?.let { box ->
             val offset = delta()
-            return Preview.Drag(Bounds(box.l+offset.x,box.t+offset.y,box.r+offset.x,box.b+offset.y),real.size)
+            return Preview.Drag(box.move(offset),real.size,pose?.moved(offset,1f,0f))
         }
         val batch = SampleBatch(real.subList(sent,real.size).toList(),latest)
         latest = batch
         sent = real.size
-        return Preview.Trace(style,batch,prediction)
+        return Preview.Trace(style,batch,prediction,if (tool == Tool.ERASER) real.last().pos else null)
     }
 
     fun cancel() { closed = true }
@@ -137,6 +146,10 @@ internal class InkGesture(
         if (!validFor(pane) || real.isEmpty()) return false
         closed = true
         if (laser || inkOnly && tool != Tool.INK) return false
+        rotation?.let {
+            pane.rotateSelectionTo(it.pose.degrees)
+            return true
+        }
         drag?.let {
             pane.updateElement(it.result(real.last().pos))
             return true
@@ -151,7 +164,7 @@ internal class InkGesture(
                 pane.add(StrokeElement(UUID.randomUUID().toString(),pen.brush,pen.color,pen.width,
                     style.alpha,real.toList(),pane.nextLayer()))
             }
-            Tool.ERASER -> pane.erase(real.map { it.pos },radius,tools.eraser)
+            Tool.ERASER -> pane.erase(real.map { it.pos },radius,tools.eraser,tools.highlighterOnly)
             Tool.LASSO -> if (dragSelection) pane.transform(delta=delta())
                 else if (cropMode == null) pane.lasso(real.map { it.pos })
         }

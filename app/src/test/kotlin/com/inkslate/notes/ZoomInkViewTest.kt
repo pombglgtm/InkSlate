@@ -13,6 +13,7 @@ import androidx.lifecycle.ViewModelStore
 import com.inkslate.canvas.*
 import com.inkslate.pdf.PdfPatch
 import com.inkslate.pdf.PdfQuality
+import com.inkslate.pdf.PdfNight
 import com.inkslate.storage.*
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
@@ -244,7 +245,7 @@ class ZoomInkViewTest {
         assertEquals(2,pane.scene.elements.size)
     }
 
-    private fun checkMirroredPaint(upper: InkViewHarness,dock: InkViewHarness,pdf: Boolean) {
+    private fun checkMirroredPaint(upper: InkViewHarness,dock: InkViewHarness,dimPdf: Boolean) {
         model.dark = true
         for ((i,brush) in listOf(BrushType.HIGHLIGHTER,BrushType.BALLPOINT,BrushType.DASHED).withIndex()) {
             model.setTools(PenBox(preset=Preset(brush,Color.BLACK,8f)))
@@ -264,7 +265,7 @@ class ZoomInkViewTest {
                 }
                 view.current.painter.onDrawFrontBufferedLayer(target,900,670,packet)
                 val paint = paints.single()
-                assertEquals(if (pdf) 0 else 148,Color.red(paint.color))
+                assertEquals(if (dimPdf) 0 else 148,Color.red(paint.color))
                 assertEquals(if (brush == BrushType.HIGHLIGHTER) Paint.Cap.BUTT else Paint.Cap.ROUND,paint.strokeCap)
                 assertEquals(if (brush == BrushType.HIGHLIGHTER) 97 else 255,paint.alpha)
                 assertEquals(brush == BrushType.DASHED,paint.pathEffect!=null)
@@ -280,7 +281,13 @@ class ZoomInkViewTest {
     }
 
     @Test fun darkPdfMirrorLeavesBlackInkBlackBeforeUp() = views(PDF_DOCUMENT) { upper,dock ->
+        model.settings.changePdfNight(PdfNight.DIM)
         checkMirroredPaint(upper,dock,true)
+    }
+
+    @Test fun smartPdfMirrorLiftsInkOnBothSurfacesWithoutChangingTheSavedStroke() = views(PDF_DOCUMENT) { upper,dock ->
+        assertEquals(PdfNight.SMART,model.settings.pdfNight)
+        checkMirroredPaint(upper,dock,false)
     }
 
     @Test fun longMirroredStrokesReuseBatchesAndThePeerNeverOwnsTheEdit() = views(INFINITE_CANVAS) { upper,dock ->
@@ -412,4 +419,101 @@ class ZoomInkViewTest {
         assertFalse(pane.history.canUndo)
         assertTrue(pane.scene.elements.isEmpty())
     }
+
+    @Test fun sideAndTipEraseWithExactlyTheDisplayedRadiusOnBothCamerasEvenWithHoverOff() =
+        views(PAGED_NOTEBOOK) { upper,dock ->
+            val center = zoom.box!!.center
+            val upperScale = pane.viewport.scale
+            val dockScale = dock.current.painter.frame.sheets.single().transform.scale
+            assertTrue(dockScale > upperScale)
+            val cameras = listOf(upper to upperScale,dock to dockScale)
+            fun update() = cameras.forEach { it.first.view.update(model.revision,model.dark) }
+            fun rings(radius: Float) {
+                for ((camera,scale) in cameras) {
+                    val ring = camera.view.rings().single { it.color == 0xff3689ef.toInt() }
+                    assertEquals(radius*scale,ring.radius,.001f)
+                }
+            }
+            fun line(id: String,brush: BrushType,dy: Float) = StrokeElement(id,brush,Color.BLACK,2f,.5f,
+                listOf(-70f,70f).map { StrokePoint(center.x+it,center.y+dy,.5f,0f,0f,0L) },1)
+            val ink = line("black",BrushType.BALLPOINT,0f)
+            val inside = line("inside",BrushType.HIGHLIGHTER,15f)
+            val outside = line("outside",BrushType.HIGHLIGHTER,19f)
+            listOf(ink,inside,outside).forEach(pane::add)
+            model.setTools(pane.tools.copy(eraserRadius=16f,highlighterOnly=true))
+            update()
+            fun side(t: Long,action: Int) =
+                dock.view.sendPointer(t,action,true,450f to 135f,buttons=BUTTON_STYLUS_PRIMARY)
+            side(1000,ACTION_HOVER_ENTER)
+            assertTrue(dock.view.rings().isEmpty())
+            model.settings.changeHover(true)
+            update()
+            side(1020,ACTION_HOVER_MOVE)
+            assertEquals(16f*dockScale,dock.view.rings().single().radius,.001f)
+            model.settings.changeHover(false)
+            update()
+            assertTrue(dock.view.rings().isEmpty())
+            side(1100,ACTION_DOWN)
+            rings(16f)
+            side(1120,ACTION_MOVE)
+            rings(16f)
+            side(1140,ACTION_UP)
+            assertEquals(Tool.INK,pane.tools.tool)
+            assertTrue(dock.view.rings().isEmpty())
+            assertSame(ink,pane.element("black"))
+            assertSame(outside,pane.element("outside"))
+            assertNull(pane.element("inside"))
+            pane.undo()
+            model.setTools(pane.tools.copy(eraser=EraseMode.PRECISION_SPLIT,eraserRadius=Eraser.LARGE))
+            model.settings.changeHover(true)
+            update()
+            val p = pane.viewport.screen(center)
+            fun tip(t: Long,action: Int) = upper.view.sendPointer(t,action,true,p.x to p.y,eraser=true)
+            tip(2000,ACTION_HOVER_ENTER)
+            assertEquals(Eraser.LARGE*upperScale,upper.view.rings().single { it.color == 0xff3689ef.toInt() }.radius,.001f)
+            tip(2020,ACTION_DOWN)
+            rings(Eraser.LARGE)
+            tip(2040,ACTION_UP)
+            assertEquals(4,pane.scene.elements.filterIsInstance<StrokeElement>().count { it.brushType == BrushType.HIGHLIGHTER })
+            assertSame(ink,pane.element("black"))
+            assertTrue(cameras.all { it.first.current.previews.isEmpty() })
+        }
+
+    @Test fun mirroredTurnUsesEachWindowsOwnAcknowledgementAndFocusLossCancelsTheNextTurn() =
+        views(PAGED_NOTEBOOK) { upper,dock ->
+            val c = zoom.box!!.center
+            val item = TextElement("caption",Bounds(c.x-36,c.y-14,c.x+36,c.y+14),
+                Color.BLACK,1,"Text",fontSize=12f,alignment=TextAlignment.RIGHT,fill=NoteFill.SKY,border=true)
+            pane.add(item)
+            model.selectElement(pane,item.id)
+            val cameras = listOf(upper,dock)
+            cameras.forEach { it.view.update(model.revision,false) }
+            repeat(3) { upper.advance(); cameras.forEach { it.current.present() } }
+            upper.advance()
+            val center = Vec2(450f,135f)
+            val density = dock.view.resources.displayMetrics.density
+            val r = 14f*dock.current.painter.frame.sheets.single().transform.scale+TURN_GAP_DP*density
+            dock.event(1000,ACTION_DOWN,true,center.x to center.y-r)
+            dock.event(1010,ACTION_MOVE,true,center.x+r to center.y)
+            val turn = dock.view.overlay.preview as Preview.Rotate
+            assertSame(turn,upper.view.overlay.preview)
+            assertEquals(90f,turn.pose.degrees,0f)
+            dock.event(1020,ACTION_UP,true,center.x+r to center.y)
+            assertTrue(cameras.all { it.view.overlay.waiting && it.current.previews.isEmpty() })
+            val rotated = pane.scene
+            assertEquals(90f,pane.selectedBox()!!.rotationDeg,.001f)
+            upper.current.present()
+            upper.advance()
+            assertNull(upper.view.overlay.preview)
+            assertTrue(dock.view.overlay.waiting)
+            val old = dock.current.tickets.last()
+            dock.event(2000,ACTION_DOWN,true,center.x+r to center.y)
+            dock.event(2010,ACTION_MOVE,true,center.x to center.y+r)
+            dock.current.painter.presented(old)
+            upper.advance()
+            assertTrue(cameras.all { it.view.overlay.preview is Preview.Rotate && !it.view.overlay.waiting })
+            dock.view.onWindowFocusChanged(false)
+            assertSame(rotated,pane.scene)
+            assertTrue(cameras.all { it.view.overlay.preview == null && it.current.previews.isEmpty() })
+        }
 }

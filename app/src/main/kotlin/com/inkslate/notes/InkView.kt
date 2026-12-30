@@ -54,6 +54,7 @@ internal class InkView(context: Context,
         display.end(cancel=!commit)
         val restore = overlay.moving
         if (commit) overlay.handoff(display.lastSubmission) else overlay.clear()
+        cursor.invalidate()
         if (commit || restore) redraw(commit=commit)
     }
 
@@ -96,7 +97,8 @@ internal class InkView(context: Context,
 
     private fun isFrameCurrent(): Boolean {
         val page = if (reset == model.reset) anchor else model.index
-        return framePage == model.pages.getOrNull(page)?.id && display.frame.dark == model.dark
+        return framePage == model.pages.getOrNull(page)?.id && display.frame.dark == model.dark &&
+            display.frame.night == model.settings.pdfNight
     }
 
     private fun discardStaleCover() {
@@ -252,7 +254,8 @@ internal class InkView(context: Context,
     }
     private var showHover = false
     private var hover: Vec2? = null
-    private var ring = false
+    private var hoverEraser = false
+    private var hoverSide = false
     private lateinit var laser: LaserTrails
     private fun redrawLaser() {
         cursor.invalidate()
@@ -274,7 +277,21 @@ internal class InkView(context: Context,
             if (laser.draw(canvas,this@InkView.display.frame,density)) postInvalidateOnAnimation()
             if (!lower && model.infinite && !model.immersive)
                 boardPosition.draw(canvas)
-            hover?.let { canvas.drawCircle(it.x,it.y,(if (ring) 13f else 3f)*density,pen) }
+            val guide = this@InkView.overlay.preview as? Preview.Trace
+            val tip = guide?.eraserTip
+            val tr = (drawSheet ?: mirrored)?.transform
+            if (tip != null && tr != null) {
+                val p = tr.screen(tip)
+                canvas.drawCircle(p.x,p.y,guide.style.pen.width*.5f*tr.scale,pen)
+            } else hover?.let { p ->
+                val sheet = hitSheet(p)
+                val tools = sheet?.pane?.tools ?: model.active?.tools
+                val erasing = hoverEraser || if (hoverSide) model.settings.side == SideAction.ERASE
+                    else tools?.tool == Tool.ERASER
+                if (!erasing) canvas.drawCircle(p.x,p.y,3f*density,pen)
+                else if (sheet != null && tools != null)
+                    canvas.drawCircle(p.x,p.y,tools.eraserRadius*sheet.transform.scale,pen)
+            }
         }
     }
     private fun clearHover() {
@@ -378,7 +395,7 @@ internal class InkView(context: Context,
     }
 
     fun update(revision: Int, dark: Boolean, hoverEnabled: Boolean = model.settings.showHover,
-               quality: PdfQuality = model.settings.pdfQuality) {
+               quality: PdfQuality = model.settings.pdfQuality,night: PdfNight = model.settings.pdfNight) {
         discardStaleCover()
         overlay.checkHandoff(model.rich?.crop)
         showHover = hoverEnabled
@@ -405,7 +422,7 @@ internal class InkView(context: Context,
             guard.cancel(SystemClock.uptimeMillis())
             abort()
         }
-        if (changed || display.needsScene(revision, dark)) redraw()
+        if (changed || display.frame.night != night || display.needsScene(revision, dark)) redraw()
     }
 
     private fun layoutForBook(): PageLayout {
@@ -583,11 +600,13 @@ internal class InkView(context: Context,
             }
             val showSelection = !overlay.hides(pane)
             val hiddenId = if (showSelection) null else (overlay.preview as? Preview.Object)?.element?.id
+            val hiddenIds = if (showSelection) emptySet() else (overlay.preview as? Preview.Rotate)?.ids.orEmpty()
+            val crop = if (i == anchor) model.rich?.crop else null
+            val pose = if (showSelection && crop == null) pane?.selectionFrame() else null
             sheets.add(Sheet(pane,local,page.width,page.height,PageTemplate.valueOf(page.template),
                 if (showSelection) pane?.selectionBounds() else null,model.isDamaged(i),
                 pdf,keys.filter { it.page == page.sourcePdfPageIndex },model.infinite,images,
-                if (showSelection) pane?.selectedBox() else null,hiddenId,
-                if (i == anchor) model.rich?.crop else null))
+                if (showSelection) pane?.selectedBox() else null,hiddenId,crop,pose,hiddenIds,density))
         }
         if (surfaceReady && images != null && !scaling && !(lower && peer?.scaling == true) && !overlay.movingNow) {
             plannedImages = images
@@ -595,7 +614,8 @@ internal class InkView(context: Context,
         }
         discardStaleCover()
         framePage = model.pages[anchor].id
-        display.update(Frame(sheets,model.dark,model.revision), commit)
+        display.update(Frame(sheets,model.dark,model.revision,model.settings.pdfNight), commit)
+        overlay.updateColors(display.frame)
         cursor.invalidate()
         if (surfaceReady && tiles != null) requests?.submit(tiles, keys) else requests?.clear()
         if (!lower && reader != null) peer?.syncDock()
@@ -610,6 +630,7 @@ internal class InkView(context: Context,
         gesture = null
         drawSheet = null
         predictor = null
+        cursor.invalidate()
     }
 
     private fun abort(restore: Boolean = true) {
@@ -679,9 +700,6 @@ internal class InkView(context: Context,
     }
 
     private fun isPen(e: MotionEvent,i: Int) = e.getToolType(i) == TOOL_TYPE_STYLUS || e.getToolType(i) == TOOL_TYPE_ERASER
-    private fun erasing(e: MotionEvent,i: Int) = e.getToolType(i) == TOOL_TYPE_ERASER ||
-        (if (e.buttonState and BUTTON_STYLUS_PRIMARY != 0) model.settings.side == SideAction.ERASE
-         else model.active?.tools?.tool == Tool.ERASER)
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (::model.isInitialized && event.actionButton == BUTTON_STYLUS_PRIMARY && isPen(event,0)) {
@@ -710,7 +728,8 @@ internal class InkView(context: Context,
         }
         if (showHover && active && guard.penId == null && event.x.isFinite() && event.y.isFinite()) {
             hover = Vec2(event.x, event.y)
-            ring = erasing(event,0)
+            hoverEraser = event.getToolType(0) == TOOL_TYPE_ERASER
+            hoverSide = event.buttonState and BUTTON_STYLUS_PRIMARY != 0
             cursor.invalidate()
         } else clearHover()
         return true
@@ -734,6 +753,17 @@ internal class InkView(context: Context,
     private fun hitSheet(screen: Vec2) = display.frame.sheets.firstOrNull {
         it.pane != null && (it.infinite || it.transform.world(screen) in Bounds(0f,0f,it.width,it.height))
     }
+
+    private fun turnSheet(screen: Vec2): Sheet? {
+        if (model.rich?.capturing == true || model.rich?.crop != null) return null
+        return display.frame.sheets.lastOrNull {
+            it.pane?.tools?.tool == Tool.LASSO &&
+                it.pose?.hitTurn(it.transform.world(screen),density/it.transform.scale) == true
+        }
+    }
+
+    private fun takeZoom(screen: Vec2,pen: Boolean) =
+        !lower && turnSheet(screen) == null && zoom?.take(screen,16*density,pen) == true
 
     private fun focusSheet(sheet: Sheet,pane: DocumentPaneSession): Boolean {
         if (model.sessionAt(anchor) === pane) return true
@@ -794,7 +824,7 @@ internal class InkView(context: Context,
     private fun start(e: MotionEvent,i: Int) {
         if (model.busy || !surfaceReady || !display.ready || lower && zoom == null) return
         val screen = Vec2(e.getX(i),e.getY(i))
-        val sheet = hitSheet(screen) ?: return
+        val sheet = turnSheet(screen) ?: hitSheet(screen) ?: return
         val pane = sheet.pane ?: return
         if (!focusSheet(sheet,pane)) return
         val held = isPen(e,i) && e.buttonState and BUTTON_STYLUS_PRIMARY != 0
@@ -900,9 +930,10 @@ internal class InkView(context: Context,
 
     private fun paintPreview(sheet: Sheet,preview: Preview,ink: Boolean) {
         val packet = Segment(display.gestureId,sheet.transform,sheet.width,sheet.height,
-            preview,display.frame.dark && sheet.pdf == null,sheet.infinite,sheet.images)
+            preview,display.frame.darkInk(sheet),sheet.infinite,sheet.images,density)
         if (ink) display.front(packet)
         else overlay.show(checkNotNull(sheet.pane),packet)
+        if (preview is Preview.Trace && preview.eraserTip != null) cursor.invalidate()
     }
 
     private fun showPreview(sheet: Sheet,preview: Preview) {
@@ -995,6 +1026,14 @@ internal class InkView(context: Context,
             return true
         }
 
+        // Never construct a page point (or a rotation vector) from invalid input.
+        // A bad sample can end real ink, but must not commit a partial transform.
+        if ((0 until e.pointerCount).any { !e.getX(it).isFinite() || !e.getY(it).isFinite() }) {
+            cancelTarget()
+            guard.cancel(e.eventTime)
+            if (gesture?.tool == Tool.INK) finish(inkOnly=true) else abort()
+            return true
+        }
         val up = action == ACTION_UP || action == ACTION_POINTER_UP
         val cancelled = e.flags and FLAG_CANCELED != 0
         if (down && !cancelled && isPen(e,i)) {
@@ -1012,7 +1051,7 @@ internal class InkView(context: Context,
                 }
             }
             guard.penDown(e.getPointerId(i),e.eventTime)
-            if (!lower && zoom?.take(Vec2(e.getX(i),e.getY(i)),16*density,true) == true) return true
+            if (takeZoom(Vec2(e.getX(i),e.getY(i)),true)) return true
             start(e,i)
             return true
         }
@@ -1046,7 +1085,7 @@ internal class InkView(context: Context,
             model.desk?.focus(model)
             taps.down(e.getPointerId(i),Vec2(e.getX(i),e.getY(i)),e.pointerCount)
             if (taps.maximum > 1) { cancelTarget(); abort() }
-            else if (!lower && zoom?.take(Vec2(e.x,e.y),16*density,false) == true) return true
+            else if (takeZoom(Vec2(e.x,e.y),false)) return true
             else if (model.rich?.capturing == true || model.active?.tools?.stylusOnly == false || model.active?.let {
                     it.tools.tool == Tool.LASSO && it.selected.isNotEmpty()
                 } == true) start(e,i)
@@ -1054,7 +1093,11 @@ internal class InkView(context: Context,
         if (dragTarget(e,0,up)) return true
         if (!taps.moved) for (j in indices) {
             val id = e.getPointerId(j)
-            for (h in 0 until e.historySize) taps.track(id,Vec2(e.getHistoricalX(j,h),e.getHistoricalY(j,h)))
+            for (h in 0 until e.historySize) {
+                val x = e.getHistoricalX(j,h)
+                val y = e.getHistoricalY(j,h)
+                if (x.isFinite() && y.isFinite()) taps.track(id,Vec2(x,y))
+            }
             taps.track(id,Vec2(e.getX(j),e.getY(j)))
         }
         if (gesture != null || captureStart != null) {

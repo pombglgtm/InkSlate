@@ -73,6 +73,40 @@ class ResizeVeilTest {
         assertEquals(2,completed)
     }
 
+    @Test fun replacingAWindowFenceDrainsItsReleaseAndRejectsTheCopiedCallback() {
+        val screen = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val view = ResizeVeil(screen.get())
+            screen.get().setContentView(view)
+            shadowOf(Looper.getMainLooper()).idleFor(40,TimeUnit.MILLISECONDS)
+            view.cover(frame,100,100,1,1)
+            val info = ReflectionHelpers.getField<Any>(view,"mAttachInfo")
+            val original = view.isHardwareAccelerated
+            val releases = mutableListOf<Int>()
+            fun capture(i: Int): Runnable {
+                view.afterWindowFrame { releases += i }
+                return ReflectionHelpers.callInstanceMethod<List<Runnable>>(
+                    view.viewTreeObserver,"captureFrameCommitCallbacks").single()
+            }
+            try {
+                ReflectionHelpers.setField(info,"mHardwareAccelerated",true)
+                val first = capture(1)
+                assertTrue(releases.isEmpty())
+                val next = capture(2)
+                assertEquals(listOf(1),releases)
+                first.run()
+                assertEquals(listOf(1),releases)
+                next.run()
+                view.clear()
+                first.run()
+                next.run()
+                assertEquals(listOf(1,2),releases)
+            } finally {
+                ReflectionHelpers.setField(info,"mHardwareAccelerated",original)
+            }
+        } finally { screen.pause().stop().destroy() }
+    }
+
     @Test fun capturedCoverCommitReleasesOnceEvenAfterTimeoutOrDetach() {
         val looper = shadowOf(Looper.getMainLooper())
         for (delivery in listOf("commit","timeout","detach")) {

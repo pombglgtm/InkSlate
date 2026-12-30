@@ -24,7 +24,8 @@ internal fun NotebookModel.beginText(pane: DocumentPaneSession,point: Vec2,exist
 internal fun NotebookModel.saveText(item: TextElement) {
     val current = rich ?: return
     val draft = current.draft ?: return
-    if (busy || draft.element.id != item.id || item.markdownText.isBlank()) return
+    if (busy || draft.element.id != item.id || item.markdownText.isBlank() ||
+        item.markdownText.length > MAX_TEXT_LENGTH) return
     val pane = sessionAt(pages.indexOfFirst { it.id == draft.pageId })
     if (pane == null || pane.element(item.id) !== draft.original) {
         message = "文本框已更改，请重新打开"

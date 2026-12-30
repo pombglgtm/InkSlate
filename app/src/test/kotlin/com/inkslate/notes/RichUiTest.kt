@@ -151,7 +151,7 @@ class RichUiTest {
         await { !model.busy && model.active!=null }
         val pane = model.active!!
         model.beginText(pane,Vec2(50f,30f))
-        ComposePanel { model.rich?.draft?.let { TextDialog(model,it) } }.use { ui ->
+        ComposePanel { model.rich?.draft?.let { TextPanel(model,it) } }.use { ui ->
             ui.type("原文😀")
             ui.type("a".repeat(32767)+"😀")
             ui.label("内容过长，本次输入未加入。请分成多个文本框。")

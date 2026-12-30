@@ -28,7 +28,7 @@ internal class GestureOverlay(
     private var stillCurrent: (() -> Boolean)? = null
     private val expire = Runnable { clear() }
     val preview get() = packet?.preview
-    val moving get() = preview is Preview.Object || preview is Preview.Drag
+    val moving get() = preview is Preview.Object || preview is Preview.Drag || preview is Preview.Rotate
     val movingNow get() = moving && !waiting
     val waiting get() = after != null
     fun hides(target: DocumentPaneSession?) = hidden && pane === target
@@ -57,9 +57,18 @@ internal class GestureOverlay(
                 invalidate(floor(start.x).toInt(),floor(start.y).toInt(),ceil(end.x).toInt(),ceil(end.y).toInt())
                 return
             }
-            is Preview.Object -> Unit
+            is Preview.Object, is Preview.Rotate -> Unit
         }
         packet = next
+        invalidate()
+    }
+
+    fun updateColors(frame: Frame) {
+        val current = packet ?: return
+        val sheet = frame.sheets.firstOrNull { it.pane === pane } ?: return
+        val dark = frame.darkInk(sheet)
+        if (current.dark == dark) return
+        packet = current.copy(dark=dark)
         invalidate()
     }
 
@@ -72,7 +81,8 @@ internal class GestureOverlay(
         // The window must record its first pose before the original (or the live pen
         // prediction during shape recognition) can be removed from the surface.
         if (firstFrame != null || waiting || !moving) return
-        val edit = current.preview is Preview.Drag || (current.preview as? Preview.Object)?.editing == true
+        val edit = current.preview is Preview.Drag || current.preview is Preview.Rotate ||
+            (current.preview as? Preview.Object)?.editing == true
         val task = object : Runnable {
             override fun run() {
                 if (firstFrame !== this || waiting) return
@@ -115,6 +125,7 @@ internal class GestureOverlay(
         hidden = false
         after = null
         stillCurrent = null
+        if (preview is Preview.Rotate) painter.clearPaths()
         packet = null
         pane = null
         consumed = 0

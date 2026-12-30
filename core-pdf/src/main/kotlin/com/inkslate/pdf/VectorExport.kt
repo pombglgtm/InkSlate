@@ -94,9 +94,19 @@ object VectorExport {
                                     is StrokeElement -> layer.stroke(s)
                                     is ShapeElement -> layer.shape(s)
                                     is TextElement -> {
+                                        s.fill.color()?.let {
+                                            layer.begin(it,1f)
+                                            rich.band(s)
+                                            stream.restoreGraphicsState()
+                                        }
                                         layer.begin(s.colorArgb,1f)
                                         rich.text(s)
                                         stream.restoreGraphicsState()
+                                        if (s.border && s.borderWidth > 0f) {
+                                            layer.begin(CARD_EDGE,1f)
+                                            rich.border(s)
+                                            stream.restoreGraphicsState()
+                                        }
                                     }
                                     is ImageElement -> rich.image(s,assets.getOrPut(s.assetName) {
                                         LosslessFactory.createFromImage(output,loadImage(s.assetName))

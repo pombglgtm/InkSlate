@@ -23,6 +23,7 @@ internal class RichSession(val assets: ImageAssets,onImages: (Boolean) -> Unit) 
     var highlight: Pair<String,Bounds>? = null
     var placingText by mutableStateOf(false)
     var draft by mutableStateOf<TextDraft?>(null)
+    var pagePicker by mutableStateOf(false)
     var crop by mutableStateOf<CropMode?>(null)
     var reconciled = false
     var boardView: BoardView? = null
@@ -35,6 +36,7 @@ internal class RichSession(val assets: ImageAssets,onImages: (Boolean) -> Unit) 
     }
 
     private fun clearPage(visiblePage: String?) {
+        pagePicker = false
         capturing = false
         highlight = null
         // Continuous scroll focus is published after the save barrier. A tap on

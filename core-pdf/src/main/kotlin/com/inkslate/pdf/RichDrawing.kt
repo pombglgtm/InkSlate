@@ -2,7 +2,7 @@ package com.inkslate.pdf
 
 import android.graphics.*
 import com.inkslate.canvas.*
-import kotlin.math.roundToInt
+import kotlin.math.*
 
 fun dashPattern(width: Float) = floatArrayOf(width*3.5f,width*2.75f)
 
@@ -24,7 +24,12 @@ internal class RichLayout(element: TextElement) {
     val markers = mutableListOf<ListMarker>()
 
     init {
-        var y = element.y
+        // Keep legacy transparent frames flush. In a card, leave breathing room
+        // beside the strokes without consuming a line in short text boxes.
+        val inset = element.cardInset
+        val x0 = element.x+inset
+        val right = element.frame.r-inset
+        var y = element.y+min(inset,max(0f,(element.height-element.fontSize*1.35f)/2))
         val bottom = element.frame.b
         for ((index,line) in Markdown.parse(element.markdownText).withIndex()) {
             if (y >= bottom) break
@@ -35,13 +40,36 @@ internal class RichLayout(element: TextElement) {
                 else -> 1f
             }
             val left = if (line.bullet || line.checked != null) {
-                val box = Bounds(element.x+size*.08f,y+size*.24f,element.x+size*.9f,y+size*1.06f)
+                val box = Bounds(x0+size*.08f,y+size*.24f,x0+size*.9f,y+size*1.06f)
                 markers += ListMarker(index,box,line.checked)
-                element.x+size*1.28f
-            } else element.x
+                x0+size*1.28f
+            } else x0
             var x = left
+            var firstRun = runs.size
+            var firstLine = true
+            // Align each visible line after shaping and wrapping. Its bullet or task box
+            // moves with the first run, including an otherwise empty task.
+            fun finishLine() {
+                val spare = (right-x).coerceAtLeast(0f)
+                val dx = when (element.alignment) {
+                    TextAlignment.LEFT -> 0f
+                    TextAlignment.CENTER -> spare/2f
+                    TextAlignment.RIGHT -> spare
+                }
+                if (dx > 0f) {
+                    for (i in firstRun until runs.size) runs[i] = runs[i].copy(x=runs[i].x+dx)
+                    if (firstLine && markers.lastOrNull()?.line == index) {
+                        val marker = markers.last()
+                        markers[markers.lastIndex] = marker.copy(box=marker.box.move(Vec2(dx,0f)))
+                    }
+                }
+                firstLine = false
+                firstRun = runs.size
+                x = left
+                y += size*1.35f
+            }
             for (span in line.runs) {
-                if (left >= element.frame.r || y >= bottom) break
+                if (left >= right || y >= bottom) break
                 val bold = span.bold || line.heading > 0
                 val face = when {
                     bold && span.italic -> Typeface.BOLD_ITALIC
@@ -57,20 +85,20 @@ internal class RichLayout(element: TextElement) {
                 val value = span.text
                 var start = 0
                 while (start < value.length && y < bottom) {
-                    val available = (element.frame.r-x).coerceAtLeast(0f)
+                    val available = (right-x).coerceAtLeast(0f)
                     var end = start + paint.breakText(value,start,value.length,true,available,null)
                     if (end in 1 until value.length && value[end-1].isHighSurrogate()) end--
                     if (end <= start) {
-                        if (x > left) { x = left; y += size*1.35f; continue }
+                        if (x > left) { finishLine(); continue }
                         end = value.offsetByCodePoints(start,1)
                     }
                     runs += GlyphRun(value.substring(start,end),x,y+size,paint)
                     x += paint.measureText(value,start,end)
                     start = end
-                    if (start < value.length) { x = left; y += size*1.35f }
+                    if (start < value.length) finishLine()
                 }
             }
-            y += size*1.35f
+            finishLine()
         }
     }
 }
@@ -80,6 +108,20 @@ fun TextElement.taskAt(world: Vec2): Int? {
     if (p !in frame) return null
     return RichLayout(this).markers.firstOrNull { it.checked != null && p in it.box.expand(it.box.width*.2f) }?.line
 }
+
+fun NoteFill.color(dark: Boolean = false): Int? = when (this) {
+    NoteFill.TRANSPARENT -> null
+    NoteFill.BUTTER -> if (dark) 0xff423921.toInt() else 0xfffff1bd.toInt()
+    NoteFill.MINT -> if (dark) 0xff1d3933.toInt() else 0xffdaf4e6.toInt()
+    NoteFill.SKY -> if (dark) 0xff203854.toInt() else 0xffdcecff.toInt()
+    NoteFill.ROSE -> if (dark) 0xff482d39.toInt() else 0xffffe2e7.toInt()
+}
+
+internal val CARD_EDGE = 0xff667789.toInt()
+internal val TextElement.cardInset get() =
+    if (!border && fill == NoteFill.TRANSPARENT) 0f else minOf(fontSize*.32f,8f,width*.1f,height*.1f)
+internal val TextElement.borderWidth get() = minOf((fontSize*.06f).coerceIn(1f,2f),width/2,height/2)
+internal val TextElement.borderBox get() = frame.expand(-borderWidth/2)
 
 object RichDrawing {
     fun shape(canvas: Canvas,shape: ShapeElement,color: Int = shape.colorArgb) {
@@ -95,13 +137,18 @@ object RichDrawing {
         for (path in shape.figure.paths()) canvas.drawPath(polyline(path),paint)
     }
 
-    fun text(canvas: Canvas,text: TextElement,color: Int = text.colorArgb) {
+    fun text(canvas: Canvas,text: TextElement,color: Int = text.colorArgb,dark: Boolean = false) {
         val saved = canvas.save()
         try {
             canvas.rotate(text.rotationDeg,text.frame.center.x,text.frame.center.y)
             if (!canvas.clipRect(text.x,text.y,text.frame.r,text.frame.b)) return
+            text.fill.color(dark)?.let { canvas.drawColor(it) }
+            val foreground = if (dark && text.fill != NoteFill.TRANSPARENT && Color.luminance(color) < .45f) {
+                fun lift(c: Int) = 182 + 73*c/255
+                Color.argb(Color.alpha(color),lift(Color.red(color)),lift(Color.green(color)),lift(Color.blue(color)))
+            } else color
             val layout = RichLayout(text)
-            val marker = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
+            val marker = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = foreground }
             for (m in layout.markers) {
                 val box = m.box
                 if (m.checked == null) {
@@ -115,8 +162,15 @@ object RichDrawing {
                 }
             }
             for (run in layout.runs) {
-                run.paint.color = color
+                run.paint.color = foreground
                 canvas.drawText(run.value,run.x,run.baseline,run.paint)
+            }
+            if (text.border && text.borderWidth > 0f) {
+                val edge = text.borderBox
+                marker.style = Paint.Style.STROKE
+                marker.color = if (dark) 0xffadbdce.toInt() else CARD_EDGE
+                marker.strokeWidth = text.borderWidth
+                canvas.drawRect(edge.l,edge.t,edge.r,edge.b,marker)
             }
         } finally { canvas.restoreToCount(saved) }
     }

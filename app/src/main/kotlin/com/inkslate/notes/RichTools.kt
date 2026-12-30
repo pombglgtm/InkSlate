@@ -2,23 +2,11 @@ package com.inkslate.notes
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
-import androidx.compose.foundation.*
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.unit.dp
 import com.inkslate.canvas.*
-import com.inkslate.pdf.RichDrawing
-import kotlin.math.*
 
 @Composable internal fun InsertTools(model: NotebookModel,finish: () -> Unit) {
     val state = model.rich ?: return
@@ -99,65 +87,4 @@ import kotlin.math.*
     Action(Icons.Default.FlipToBack,"置于底层",caption="置底") { model.edit { reorder(LayerStep.BACK) } }
     Action(Icons.Default.FileCopy,"复制到剪贴板",caption="复制") { model.copySelection(cut=false) }
     Action(Icons.Default.ContentCut,"剪切到剪贴板",caption="剪切") { model.copySelection(cut=true) }
-}
-
-@Composable internal fun TextDialog(model: NotebookModel,draft: TextDraft) {
-    val initial = draft.element
-    var content by rememberSaveable(initial.id) { mutableStateOf(initial.markdownText) }
-    var tooLong by rememberSaveable(initial.id) { mutableStateOf(false) }
-    var color by rememberSaveable(initial.id) { mutableIntStateOf(initial.colorArgb) }
-    var font by rememberSaveable(initial.id) { mutableFloatStateOf(initial.fontSize) }
-    var palette by rememberSaveable { mutableStateOf(false) }
-    val edited = initial.copy(markdownText=content,fontSize=font,colorArgb=color)
-    val close = { model.rich?.draft = null }
-    if (palette) {
-        InkColorPicker("文字颜色",color,model.palette,{ palette=false },{ color=it })
-        return
-    }
-    AlertDialog(
-        onDismissRequest=close,
-        title={ Text(if (draft.original == null) "插入文本" else "编辑文本") },
-        text={
-            Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(content,{
-                    tooLong = it.length > 32768 && it.length >= content.length
-                    if (!tooLong) content = it
-                },Modifier.fillMaxWidth(),isError=tooLong,
-                    label={Text("Markdown")},minLines=3,maxLines=7,
-                    placeholder={Text("# 标题\n- [ ] 要完成的事")})
-                if (tooLong) Text("内容过长，本次输入未加入。请分成多个文本框。",
-                    style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.error)
-                Text("# 标题   **粗体**   *斜体*   - 列表   - [ ] 待办",
-                    style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-                    Text("字号  ${font.roundToInt()}",Modifier.weight(1f))
-                    TextButton(onClick={palette=true}) {
-                        Box(Modifier.size(18.dp).background(Color(color),CircleShape)
-                            .border(1.dp,MaterialTheme.colorScheme.outline,CircleShape))
-                        Spacer(Modifier.width(6.dp))
-                        Text("文字颜色")
-                    }
-                }
-                val slider = rememberSliderState(value=font.coerceIn(6f,144f),trackRange=6f..144f)
-                Slider(slider,{ slider.value=it; font=it.roundToInt().toFloat() },Modifier.fillMaxWidth())
-                Text("预览 · 拖动选框角点可调整宽高",style=MaterialTheme.typography.labelMedium)
-                Canvas(Modifier.fillMaxWidth().height(112.dp).background(Color(0xfffffefa))) {
-                    drawIntoCanvas {
-                        val g = it.nativeCanvas
-                        val saved = g.save()
-                        try {
-                            val scale = min(size.width/max(1f,edited.width),size.height/max(1f,edited.height))
-                            g.scale(scale,scale)
-                            g.translate(-edited.x,-edited.y)
-                            RichDrawing.text(g,edited.copy(rotation=0f))
-                        } finally { g.restoreToCount(saved) }
-                    }
-                }
-            }
-        },
-        confirmButton={ TextButton(onClick={ model.saveText(edited) },enabled=content.isNotBlank() && !model.busy) {
-            Text("保存文本")
-        } },
-        dismissButton={ TextButton(onClick=close) { Text("取消") } }
-    )
 }

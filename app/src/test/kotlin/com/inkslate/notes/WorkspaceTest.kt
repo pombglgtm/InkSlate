@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.core.view.descendants
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -881,6 +883,71 @@ class WorkspaceTest {
             panel.idle()
             assertFalse(space.paired)
             panel.inkView()
+        }
+    }
+
+    @Test @Config(qualifiers="w800dp-h900dp-mdpi")
+    fun bothNightMenusAndTheSelectedEraserPopupSyncPreferencesWithoutSwitchingPeerTools() {
+        val (a,b)=split()
+        space.focus(a)
+        val prefs=app.getSharedPreferences("pens",android.content.Context.MODE_PRIVATE)
+        assertEquals(PdfNight.SMART,a.settings.pdfNight)
+        assertEquals(Tool.INK,b.active!!.tools.tool)
+        ComposePanel { Editor(a,a.book!!,a.life) {} }.use { ui ->
+            ui.click("更多")
+            ui.click("柔和暗膜")
+            assertEquals(PdfNight.DIM,b.settings.pdfNight)
+            InkSettings(prefs).use { assertEquals(PdfNight.DIM,it.pdfNight) }
+            ui.click("设置")
+            ui.click("智能反色（默认）")
+            assertEquals(PdfNight.SMART,b.settings.pdfNight)
+            ui.click("完成")
+            ui.click("整笔擦除")
+            assertEquals(Tool.ERASER,a.active!!.tools.tool)
+            assertEquals(EraseMode.STROKE,a.active!!.tools.eraser)
+            ui.click("精准切分擦除")
+            assertEquals(EraseMode.PRECISION_SPLIT,a.active!!.tools.eraser)
+            ui.click("精准切分擦除")
+            // A Material dropdown owns a popup window, not an AlertDialog.
+            fun popup(label: String): SemanticsConfiguration {
+                fun nodes(n: SemanticsNode): List<SemanticsNode> = listOf(n)+n.children.flatMap(::nodes)
+                for (root in android.view.inspector.WindowInspector.getGlobalWindowViews().asReversed()) {
+                    if (root !is ViewGroup || root === ui.root) continue
+                    for (host in root.descendants.filterIsInstance<ViewRootForTest>()) {
+                        host.measureAndLayoutForTest()
+                        host.updateSemanticsForTest()
+                        nodes(host.semanticsOwner.rootSemanticsNode).map { it.config }.firstOrNull {
+                            it.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == label } == true ||
+                                it.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true
+                        }?.let { return it }
+                    }
+                }
+                error("Missing popup action $label")
+            }
+            fun click(label: String) = ui.edit { popup(label)[SemanticsActions.OnClick].action!!() }
+            fun verify(radius: Float,markers: Boolean) {
+                InkSettings(prefs).use { fresh ->
+                    for (pen in listOf(a.active!!.tools,b.active!!.tools,fresh.readPen())) {
+                        assertEquals(radius,pen.eraserRadius,0f)
+                        assertEquals(markers,pen.highlighterOnly)
+                    }
+                    assertEquals(PdfNight.SMART,fresh.pdfNight)
+                }
+                assertEquals(Tool.INK,b.active!!.tools.tool)
+            }
+            for ((label,radius) in listOf("大" to Eraser.LARGE,"小" to Eraser.SMALL,"中" to Eraser.MEDIUM)) {
+                click(label)
+                verify(radius,false)
+            }
+            click("仅擦荧光笔")
+            verify(Eraser.MEDIUM,true)
+            for (radius in listOf(Eraser.MAX_RADIUS,Eraser.MIN_RADIUS,31f)) {
+                ui.edit { popup("橡皮半径")[SemanticsActions.SetProgress].action!!(radius) }
+                verify(radius,true)
+            }
+            click("仅擦荧光笔")
+            verify(31f,false)
+            assertEquals(EraseMode.PRECISION_SPLIT,a.active!!.tools.eraser)
         }
     }
 }

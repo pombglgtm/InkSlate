@@ -8,8 +8,11 @@ data class Preset(val brush: BrushType = BrushType.FOUNTAIN_PEN, val color: Int 
                   val width: Float = 4f, val markerOpacity: Float = .38f)
 data class PenBox(
     val tool: Tool = Tool.INK, val preset: Preset = Preset(), val eraser: EraseMode = EraseMode.STROKE,
-    val stylusOnly: Boolean = true, val favorites: List<Preset> = emptyList()
-)
+    val stylusOnly: Boolean = true, val favorites: List<Preset> = emptyList(),
+    val eraserRadius: Float = Eraser.MEDIUM, val highlighterOnly: Boolean = false
+) {
+    init { require(eraserRadius in Eraser.MIN_RADIUS..Eraser.MAX_RADIUS) }
+}
 
 private data class Edit(val removed: List<IndexedValue<SceneElement>>, val added: List<IndexedValue<SceneElement>>) {
     fun reversed() = Edit(added,removed)
@@ -62,8 +65,12 @@ class DocumentPaneSession(
             field = value
             if (value.tool != Tool.LASSO) selected = emptySet()
         }
+    private var oriented: SelectionFrame? = null
     var selected: Set<String> = emptySet()
-        private set
+        private set(value) {
+            field = value
+            oriented = null
+        }
 
     @Synchronized fun visible(box: Bounds): List<SceneElement> =
         index.queryRect(box).mapNotNull(byId::get).sortedWith(sceneOrder)
@@ -106,9 +113,10 @@ class DocumentPaneSession(
         require(e.id !in byId)
         record(Edit(emptyList(),listOf(IndexedValue(scene.elements.size,e))))
     }
-    @Synchronized fun erase(path: List<Vec2>, radius: Float, mode: EraseMode) {
+    @Synchronized fun erase(path: List<Vec2>, radius: Float, mode: EraseMode,
+                            highlighterOnly: Boolean = tools.highlighterOnly) {
         if (path.isEmpty()) return
-        val sweep = Eraser.Sweep(path,radius)
+        val sweep = Eraser.Sweep(path,radius,highlighterOnly)
         replace(sweep.candidates(index)) {
             when (it) {
                 is StrokeElement -> Eraser.erase(it,sweep,mode)
@@ -123,8 +131,28 @@ class DocumentPaneSession(
             item.intersects(polygon)
         }
     }
-    @Synchronized fun selectionBounds() = selected.takeIf { it.isNotEmpty() }?.let { ids ->
-        Bounds.of(ids.flatMap { byId.getValue(it).bounds.corners })
+    @Synchronized fun selectionBounds(includeMasked: Boolean = false) = selected.takeIf { it.isNotEmpty() }?.let { ids ->
+        Bounds.of(ids.flatMap { id ->
+            val item = byId.getValue(id)
+            // The index and selection box follow the visible crop. Rotation must
+            // also keep the hidden corners writable if the user later uncrops it.
+            if (includeMasked && item is ImageElement && (item.cropRect != null || item.cropPolygon != null))
+                item.handles() else item.bounds.corners
+        })
+    }
+    @Synchronized fun selectionFrame(): SelectionFrame? =
+        oriented ?: selectedBox()?.selectionFrame() ?: selectionBounds()?.let { SelectionFrame(it) }
+
+    @Synchronized fun selectedElements(): List<SceneElement> =
+        selected.map { byId.getValue(it) }.sortedWith(sceneOrder)
+
+    @Synchronized fun rotateSelectionTo(degrees: Float) {
+        val start = selectionFrame() ?: return
+        val target = start.turnTo(degrees,selectionBounds(includeMasked=true) ?: return) ?: return
+        if (target == start) return
+        val previous = scene
+        transform(radians=start.turnRadians(target.degrees))
+        if (scene !== previous) oriented = target
     }
     @Synchronized fun clearSelection() { selected = emptySet() }
     @Synchronized fun deleteSelection() = replace(selected) { emptyList() }
@@ -189,13 +217,19 @@ class DocumentPaneSession(
         delta: Vec2 = Vec2(0f,0f), scale: Float = 1f, radians: Float = 0f,
         color: Int? = null, duplicate: Boolean = false
     ) {
-        val bounds = selectionBounds() ?: return
-        val center = bounds.center
+        val bounds = selectionBounds(includeMasked=radians != 0f) ?: return
+        val pose = selectionFrame() ?: return
+        val center = pose.center
         require(scale in .05f..20f && radians.isFinite())
         if (!bounds.canMove(center,delta,scale,radians)) return
+        val next = pose.moved(delta,scale,radians)
+        if (radians != 0f && next.corners.any { !it.writable() }) return
         fun changed(e: SceneElement) = e.moved(center,delta,scale,radians,color,duplicate)
         if (duplicate) insertCopies(scene.elements.filter { it.id in selected }.sortedWith(sceneOrder).map(::changed))
-        else replace(selected) { listOf(changed(it)) }
+        else {
+            replace(selected) { listOf(changed(it)) }
+            oriented = next
+        }
     }
     @Synchronized fun undo() { if (history.undo()) { selected = emptySet(); dirty(scene) } }
     @Synchronized fun redo() { if (history.redo()) { selected = emptySet(); dirty(scene) } }

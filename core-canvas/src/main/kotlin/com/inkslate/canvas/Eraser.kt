@@ -6,6 +6,13 @@ import kotlin.math.*
 enum class EraseMode { STROKE, PRECISION_SPLIT }
 
 object Eraser {
+    // World-space radius. A gesture and its guide share this exact value at every scale.
+    const val MIN_RADIUS = 2f
+    const val SMALL = 6f
+    const val MEDIUM = 13f
+    const val LARGE = 28f
+    const val MAX_RADIUS = 64f
+
     internal class Contact(val end: Vec2,start: Vec2,radius: Float) {
         val bounds = Bounds(min(start.x,end.x),min(start.y,end.y),
             max(start.x,end.x),max(start.y,end.y)).expand(radius)
@@ -14,7 +21,7 @@ object Eraser {
     }
 
     // Build once per gesture, independent of the number of strokes it crosses.
-    internal class Sweep(path: List<Vec2>,val radius: Float) {
+    internal class Sweep(path: List<Vec2>,val radius: Float,val highlighterOnly: Boolean = false) {
         init { require(radius.isFinite() && radius > 0f) }
         private val contacts = path.mapIndexed { i,p -> Contact(p,path[max(i-1,0)],radius) }
         private val cells = if (contacts.size <= 16) null else SpatialIndex().apply {
@@ -78,12 +85,13 @@ object Eraser {
         return ranges.sortedBy { it.first }
     }
 
-    fun erase(s: StrokeElement,path: List<Vec2>,radius: Float,mode: EraseMode) =
-        erase(s,Sweep(path,radius),mode)
+    fun erase(s: StrokeElement,path: List<Vec2>,radius: Float,mode: EraseMode,highlighterOnly: Boolean = false) =
+        erase(s,Sweep(path,radius,highlighterOnly),mode)
 
     /** A miss keeps the editable figure. A split leaves ordinary ink segments, so a
      * later endpoint edit can never recreate an erased part of a closed contour. */
     internal fun erase(shape: ShapeElement,sweep: Sweep,mode: EraseMode): List<SceneElement> {
+        if (sweep.highlighterOnly) return listOf(shape)
         val fragments = mutableListOf<StrokeElement>()
         var hit = false
         for (line in shape.figure.paths()) {
@@ -107,6 +115,7 @@ object Eraser {
     }
 
     internal fun erase(s: StrokeElement,sweep: Sweep,mode: EraseMode): List<StrokeElement> {
+        if (sweep.highlighterOnly && s.brushType != BrushType.HIGHLIGHTER) return listOf(s)
         val nearby = sweep.near(s.bounds)
         if (nearby.isEmpty()) return listOf(s)
         val pieces = mutableListOf<StrokeElement>()

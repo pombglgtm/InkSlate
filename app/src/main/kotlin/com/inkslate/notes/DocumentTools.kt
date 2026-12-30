@@ -300,6 +300,7 @@ private enum class MenuPage(val label: String) {
                                 trailingIcon={Icon(Icons.Default.ChevronRight,null)})
                             DropdownMenuItem({Text("切换护眼模式")},{ model.dark=!model.dark; close() },
                                 trailingIcon={ if (model.dark) Icon(Icons.Default.Check,null) })
+                            Box(Modifier.padding(horizontal=16.dp)) { PdfNightOptions(model.settings) }
                             HorizontalDivider()
                             DropdownMenuItem({Text("导出")},{ menu=MenuPage.EXPORT },enabled=!model.busy,
                                 trailingIcon={Icon(Icons.Default.ChevronRight,null)})

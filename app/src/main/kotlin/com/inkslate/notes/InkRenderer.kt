@@ -15,8 +15,12 @@ internal data class Sheet(val pane: DocumentPaneSession?,val transform: Viewport
     val width: Float,val height: Float,val template: PageTemplate,val selected: Bounds?,val damaged: Boolean,
     val pdf: PdfTiles? = null, val keys: List<PdfRasterKey> = emptyList(),
     val infinite: Boolean = false, val images: SceneImages? = null, val selectedBox: BoxElement? = null,
-    val hiddenId: String? = null,val crop: CropMode? = null)
-internal data class Frame(val sheets: List<Sheet>,val dark: Boolean,val revision: Int)
+    val hiddenId: String? = null,val crop: CropMode? = null,
+    val pose: SelectionFrame? = null,val hiddenIds: Set<String> = emptySet(),val density: Float = 1f)
+internal data class Frame(val sheets: List<Sheet>,val dark: Boolean,val revision: Int,
+                          val night: PdfNight = PdfNight.SMART) {
+    fun darkInk(sheet: Sheet) = dark && (sheet.pdf == null || night == PdfNight.SMART)
+}
 
 internal inline fun guardRender(failed: (Throwable) -> Unit, draw: () -> Unit) {
     try { draw() }
@@ -37,35 +41,9 @@ internal class InkRenderer(
     private val recorded = ArrayDeque<Long>()
     private val direct = Executor { it.run() }
     val front = FrontGeometry()
-    private data class Shape(val path: Path,val fill: Boolean)
-    private val paths = object : LruCache<String,Pair<StrokeElement,Shape>>(240000) {
-        override fun sizeOf(key: String,value: Pair<StrokeElement,Shape>) = value.first.points.size + 24
-    }
-
-    private fun shape(pen: Preset,part: Brush.Part): Shape = when (val geometry = pen.path(part)) {
-        is InkPath.Dot -> Shape(Path().apply {
-            addCircle(geometry.center.x,geometry.center.y,geometry.radius,Path.Direction.CW)
-        },true)
-        is InkPath.Line -> Shape(line(geometry.vertices,geometry.closed),geometry.closed)
-    }
-
-    private fun drawInk(canvas: Canvas,style: InkStyle,shape: Shape,dark: Boolean,committed: Boolean = false) {
-        val pen = style.pen
-        paint.reset()
-        paint.isAntiAlias = true
-        paint.color = inkColor(pen.color,dark)
-        paint.alpha = (Color.alpha(pen.color)*style.alpha).roundToInt()
-        paint.strokeJoin = Paint.Join.ROUND
-        paint.strokeCap = if (pen.brush == BrushType.HIGHLIGHTER) Paint.Cap.BUTT else Paint.Cap.ROUND
-        paint.strokeWidth = pen.width
-        paint.style = if (shape.fill) Paint.Style.FILL else Paint.Style.STROKE
-        if (pen.brush == BrushType.DASHED) paint.pathEffect = DashPathEffect(dashPattern(pen.width),0f)
-        if (committed && !dark && pen.brush == BrushType.HIGHLIGHTER) paint.blendMode = BlendMode.MULTIPLY
-        canvas.drawPath(shape.path,paint)
-    }
-
     /** Draw PDF pixels before entering the world-space transform used by ink and selection. */
-    private fun drawPdf(canvas: Canvas, sheet: Sheet, dark: Boolean) {
+    private val nightFilter by lazy(LazyThreadSafetyMode.NONE) { ColorMatrixColorFilter(pdfNightMatrix()) }
+    private fun drawPdf(canvas: Canvas, sheet: Sheet, frame: Frame) {
         val pdf = sheet.pdf ?: return
         val tr = sheet.transform
         val origin = tr.offset
@@ -74,8 +52,10 @@ internal class InkRenderer(
         val depth = canvas.save()
         try {
             if (!canvas.clipRect(origin.x, origin.y, origin.x + w, origin.y + h)) return
-            canvas.drawColor(Color.WHITE)
+            val smart = frame.dark && frame.night == PdfNight.SMART
+            canvas.drawColor(if (smart) NIGHT_PAPER else Color.WHITE)
             paint.reset()
+            if (smart) paint.colorFilter = nightFilter
             val ready = sheet.keys.mapNotNull { pdf.drawable(it) }.filter { (key, image) ->
                 !image.isRecycled && image.width == key.width && image.height == key.height
             }
@@ -110,15 +90,8 @@ internal class InkRenderer(
                     }
                 }
             }
-            if (dark) canvas.drawColor(0x2a08111a)
+            if (frame.dark && !smart) canvas.drawColor(0x2a08111a)
         } finally { canvas.restoreToCount(depth) }
-    }
-
-    private fun stroke(canvas: Canvas,s: StrokeElement,dark: Boolean) {
-        val pen = Preset(s.brushType,s.colorArgb,s.baseWidth)
-        val geometry = paths.get(s.id)?.takeIf { it.first === s }?.second
-            ?: shape(pen,Brush.part(s.points)).also { paths.put(s.id,s to it) }
-        drawInk(canvas,InkStyle(pen,s.alpha),geometry,dark,committed=true)
     }
 
     override fun onDrawFrontBufferedLayer(canvas: Canvas,bufferWidth: Int,bufferHeight: Int,param: Segment) {
@@ -212,7 +185,7 @@ internal class InkRenderer(
         canvas.drawColor(if (snapshot.dark) 0xff10151b.toInt() else 0xffe4eaed.toInt())
         for (sheet in snapshot.sheets) {
             val tr = sheet.transform
-            if (sheet.pdf != null) drawPdf(canvas, sheet, snapshot.dark)
+            if (sheet.pdf != null) drawPdf(canvas,sheet,snapshot)
             page(canvas, bufferWidth, bufferHeight, tr, sheet.width, sheet.height,sheet.infinite) {
                 val visible = Bounds.of(listOf(tr.world(Vec2(0f,0f)),tr.world(Vec2(bufferWidth.toFloat(),bufferHeight.toFloat()))))
                 if (sheet.pdf == null) paper(canvas,sheet,visible,snapshot.dark)
@@ -221,31 +194,74 @@ internal class InkRenderer(
                     paint.color = Color.GRAY
                     canvas.drawText(if (sheet.damaged) "此页损坏，已保护原件" else "正在读取…",32f,64f,paint)
                 } else {
-                    val dark = snapshot.dark && sheet.pdf == null
+                    val dark = snapshot.darkInk(sheet)
                     for (s in sheet.pane.visible(visible)) {
-                        if (s.id == sheet.hiddenId) continue
-                        when (s) {
-                            is StrokeElement -> if (s.brushType != BrushType.LASER) stroke(canvas,s,dark)
-                            is BoxElement -> content(canvas,s,dark,sheet.images,
-                                sheet.crop != null && s.id == sheet.selectedBox?.id)
-                        }
+                        if (s.id == sheet.hiddenId || s.id in sheet.hiddenIds) continue
+                        element(canvas,s,dark,sheet.images,sheet.crop != null && s.id == sheet.selectedBox?.id)
                     }
-                    sheet.selected?.let { selection(canvas,it,tr.scale) }
+                    if (sheet.pose == null) sheet.selected?.let { selection(canvas,it,tr.scale) }
                     sheet.selectedBox?.let { controls(canvas,it,tr.scale,sheet.crop) }
                 }
             }
         }
+        // Handles can extend beyond the paper or into a neighbouring page in a continuous strip.
+        for (sheet in snapshot.sheets) sheet.pose?.let {
+            turnControl(canvas,it,sheet.transform,sheet.density,bufferWidth,bufferHeight,false)
+        }
     }
+}
+
+internal fun inkColor(color: Int,dark: Boolean): Int {
+    if (!dark || Color.luminance(color) >= .38f) return color
+    fun lift(v: Int) = 148 + v*107/255
+    return Color.argb(Color.alpha(color),lift(Color.red(color)),lift(Color.green(color)),lift(Color.blue(color)))
 }
 
 /** Each drawing thread owns a painter. Never share mutable Paint or Path instances across views. */
 internal open class PagePainter {
     protected val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    protected fun inkColor(color: Int,dark: Boolean): Int {
-        if (!dark || Color.luminance(color) >= .38f) return color
-        fun lift(v: Int) = 148 + v*107/255
-        return Color.argb(Color.alpha(color),lift(Color.red(color)),lift(Color.green(color)),lift(Color.blue(color)))
+    protected data class Shape(val path: Path,val fill: Boolean)
+    private val paths = object : LruCache<String,Pair<StrokeElement,Shape>>(240000) {
+        override fun sizeOf(key: String,value: Pair<StrokeElement,Shape>) = value.first.points.size + 24
     }
+    fun clearPaths() = paths.evictAll()
+
+    protected fun shape(pen: Preset,part: Brush.Part): Shape = when (val geometry = pen.path(part)) {
+        is InkPath.Dot -> Shape(Path().apply {
+            addCircle(geometry.center.x,geometry.center.y,geometry.radius,Path.Direction.CW)
+        },true)
+        is InkPath.Line -> Shape(line(geometry.vertices,geometry.closed),geometry.closed)
+    }
+
+    protected fun drawInk(canvas: Canvas,style: InkStyle,shape: Shape,dark: Boolean,committed: Boolean = false) {
+        val pen = style.pen
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.color = inkColor(pen.color,dark)
+        paint.alpha = (Color.alpha(pen.color)*style.alpha).roundToInt()
+        paint.strokeJoin = Paint.Join.ROUND
+        paint.strokeCap = if (pen.brush == BrushType.HIGHLIGHTER) Paint.Cap.BUTT else Paint.Cap.ROUND
+        paint.strokeWidth = pen.width
+        paint.style = if (shape.fill) Paint.Style.FILL else Paint.Style.STROKE
+        if (pen.brush == BrushType.DASHED) paint.pathEffect = DashPathEffect(dashPattern(pen.width),0f)
+        if (committed && !dark && pen.brush == BrushType.HIGHLIGHTER) paint.blendMode = BlendMode.MULTIPLY
+        canvas.drawPath(shape.path,paint)
+    }
+
+    private fun stroke(canvas: Canvas,s: StrokeElement,dark: Boolean) {
+        val pen = Preset(s.brushType,s.colorArgb,s.baseWidth)
+        val geometry = paths.get(s.id)?.takeIf { it.first === s }?.second
+            ?: shape(pen,Brush.part(s.points)).also { paths.put(s.id,s to it) }
+        drawInk(canvas,InkStyle(pen,s.alpha),geometry,dark,committed=true)
+    }
+
+    protected fun element(canvas: Canvas,item: SceneElement,dark: Boolean,images: SceneImages?,uncropped: Boolean) {
+        when (item) {
+            is StrokeElement -> if (item.brushType != BrushType.LASER) stroke(canvas,item,dark)
+            is BoxElement -> content(canvas,item,dark,images,uncropped)
+        }
+    }
+
     protected fun line(points: List<Vec2>,closed: Boolean) = Path().apply {
         moveTo(points.first().x,points.first().y)
         for (i in 1..points.lastIndex) lineTo(points[i].x,points[i].y)
@@ -262,7 +278,7 @@ internal open class PagePainter {
 
     protected fun content(canvas: Canvas,item: BoxElement,dark: Boolean,images: SceneImages?,uncropped: Boolean) {
         when (item) {
-            is TextElement -> RichDrawing.text(canvas,item,inkColor(item.colorArgb,dark))
+            is TextElement -> RichDrawing.text(canvas,item,inkColor(item.colorArgb,dark),dark)
             is ShapeElement -> RichDrawing.shape(canvas,item,inkColor(item.colorArgb,dark))
             is ImageElement -> RichDrawing.image(canvas,
                 if (uncropped) item.copy(cropRect=null,cropPolygon=null) else item,images?.get(item.assetName))
@@ -324,7 +340,18 @@ internal open class PagePainter {
                     content(canvas,preview.element,packet.dark,packet.images,preview.crop != null)
                     if (preview.editing) controls(canvas,preview.element,packet.transform.scale,preview.crop,preview.outline)
                 }
-                is Preview.Drag -> selection(canvas,preview.bounds,packet.transform.scale)
+                is Preview.Drag -> if (preview.pose == null) selection(canvas,preview.bounds,packet.transform.scale)
+                is Preview.Rotate -> {
+                    val pivot = preview.original.center
+                    val saved = canvas.save()
+                    try {
+                        canvas.rotate(preview.pose.degrees-preview.original.degrees,pivot.x,pivot.y)
+                        for (item in preview.elements) element(canvas,item,packet.dark,packet.images,false)
+                        (preview.elements.singleOrNull() as? BoxElement)?.let {
+                            controls(canvas,it,packet.transform.scale,null)
+                        }
+                    } finally { canvas.restoreToCount(saved) }
+                }
                 is Preview.Trace -> {
                     // Only the lasso and eraser guides use a regular View path.
                     paint.reset()
@@ -339,5 +366,53 @@ internal open class PagePainter {
                 }
             }
         }
+        val pose = when (val preview = packet.preview) {
+            is Preview.Rotate -> preview.pose
+            is Preview.Drag -> preview.pose
+            else -> null
+        }
+        if (pose != null) turnControl(canvas,pose,packet.transform,packet.density,width,height,
+            packet.preview is Preview.Rotate)
+    }
+
+    /** Draw controls in physical view coordinates so zoom changes neither size nor touch affordance. */
+    protected fun turnControl(canvas: Canvas,pose: SelectionFrame,tr: ViewportTransform,density: Float,
+                              width: Int,height: Int,bubble: Boolean) {
+        val top = tr.screen(pose.handle(0f))
+        val grip = tr.screen(pose.handle(TURN_GAP_DP*density/tr.scale))
+        val blue = 0xff196dd0.toInt()
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.6f*density
+        paint.color = blue
+        canvas.drawPath(line(pose.corners.map(tr::screen),true),paint)
+        canvas.drawLine(top.x,top.y,grip.x,grip.y,paint)
+        paint.style = Paint.Style.FILL
+        canvas.drawCircle(grip.x,grip.y,10f*density,paint)
+        paint.color = Color.WHITE
+        paint.style = Paint.Style.STROKE
+        canvas.drawCircle(grip.x,grip.y,10f*density,paint)
+        paint.strokeCap = Paint.Cap.ROUND
+        val r = 4.6f*density
+        canvas.drawArc(grip.x-r,grip.y-r,grip.x+r,grip.y+r,-23f,273f,false,paint)
+        canvas.drawLine(grip.x-r*.36f,grip.y-r,grip.x-r,grip.y-r,paint)
+        canvas.drawLine(grip.x-r*.36f,grip.y-r,grip.x-r*.35f,grip.y-r*.35f,paint)
+        if (!bubble) return
+        val label = "${pose.degrees.roundToInt()%360}°"
+        paint.style = Paint.Style.FILL
+        paint.textSize = 15f*density
+        paint.isFakeBoldText = true
+        paint.textAlign = Paint.Align.CENTER
+        val half = paint.measureText(label)*.5f+10f*density
+        val h = 15f*density
+        val gap = 18f*density+half
+        val preferred = if (grip.x+gap+half < width) grip.x+gap else grip.x-gap
+        val x = preferred.coerceIn(half,max(half,width-half))
+        val y = grip.y.coerceIn(h,max(h,height-h))
+        paint.color = if (pose.degrees%45f == 0f) blue else 0xff26394d.toInt()
+        canvas.drawRoundRect(x-half,y-h,x+half,y+h,h,h,paint)
+        paint.color = Color.WHITE
+        canvas.drawText(label,x,y-(paint.ascent()+paint.descent())*.5f,paint)
     }
 }

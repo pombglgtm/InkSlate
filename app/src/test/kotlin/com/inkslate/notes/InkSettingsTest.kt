@@ -13,6 +13,8 @@ import com.inkslate.canvas.PaperSize
 import com.inkslate.canvas.BrushType
 import com.inkslate.canvas.Preset
 import com.inkslate.pdf.PdfQuality
+import com.inkslate.pdf.PdfNight
+import com.inkslate.canvas.Eraser
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
@@ -201,6 +203,27 @@ class InkSettingsTest {
         } finally {
             store.clear()
             app.library.close()
+        }
+    }
+
+    @Test fun unknownNightWrongTypesAndNonFiniteEraserPreferencesAlwaysRecover() {
+        prefs.edit {
+            putString("pdfNight","???")
+            putString("highlighterOnly","true")
+            putString("eraserRadius","64")
+        }
+        InkSettings(prefs).use { settings ->
+            assertEquals(PdfNight.SMART,settings.pdfNight)
+            assertFalse(settings.readPen().highlighterOnly)
+            assertEquals(Eraser.MEDIUM,settings.readPen().eraserRadius,0f)
+            settings.changePdfNight(PdfNight.DIM)
+            assertEquals(PdfNight.DIM,settings.pdfNight)
+            prefs.edit { putInt("pdfNight",7) }
+            assertEquals(PdfNight.SMART,settings.pdfNight)
+            for (bad in listOf(Float.NaN,Float.POSITIVE_INFINITY,Float.NEGATIVE_INFINITY,0f,65f)) {
+                prefs.edit { putFloat("eraserRadius",bad) }
+                assertEquals(Eraser.MEDIUM,settings.readPen().eraserRadius,0f)
+            }
         }
     }
 }

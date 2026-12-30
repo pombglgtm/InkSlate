@@ -49,6 +49,13 @@ internal class RichVector(
         fill()
     }
 
+    fun border(item: TextElement) = with(stream) {
+        line(item.borderBox.corners.map(item::toWorld))
+        closePath()
+        setLineWidth(item.borderWidth)
+        stroke()
+    }
+
     suspend fun text(item: TextElement) = with(stream) {
         line(item.frame.corners.map(item::toWorld))
         closePath()

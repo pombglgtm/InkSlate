@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import com.inkslate.canvas.*
+import com.inkslate.pdf.PdfNight
 import com.inkslate.pdf.PdfQuality
 import java.io.Closeable
 
@@ -31,6 +32,9 @@ internal class InkSettings(private val prefs: SharedPreferences,
     private companion object {
         const val HOVER = "showStylusHover"
         const val QUALITY = "pdfQuality"
+        const val NIGHT = "pdfNight"
+        const val RADIUS = "eraserRadius"
+        const val MARKERS = "highlighterOnly"
         const val HOLD = "holdToShape"
         const val DARK = "dark"
         const val DOCK = "dock"
@@ -41,6 +45,10 @@ internal class InkSettings(private val prefs: SharedPreferences,
     }
 
     private fun readDock() = Dock.entries.find { it.name == prefs.all[DOCK] } ?: Dock.TOP
+    private fun readNight() = PdfNight.entries.find { it.name == prefs.all[NIGHT] } ?: PdfNight.SMART
+    var pdfNight by mutableStateOf(readNight())
+        private set
+    fun changePdfNight(value: PdfNight) { prefs.edit { putString(NIGHT,value.name) } }
     var dark by mutableStateOf(prefs.all[DARK] as? Boolean ?: false)
         private set
     var dock by mutableStateOf(readDock())
@@ -64,12 +72,17 @@ internal class InkSettings(private val prefs: SharedPreferences,
     fun readPen() = PenBox(
         preset=remembered(readBrush(ACTIVE,BrushType.FOUNTAIN_PEN)),
         stylusOnly=prefs.all[STYLUS] as? Boolean ?: true,
+        eraserRadius=(prefs.all[RADIUS] as? Float)?.takeIf {
+            it in Eraser.MIN_RADIUS..Eraser.MAX_RADIUS
+        } ?: Eraser.MEDIUM,
+        highlighterOnly=prefs.all[MARKERS] as? Boolean ?: false,
         favorites=(prefs.all[FAVORITES] as? Set<*>)?.filterIsInstance<String>()?.sorted()
             ?.mapNotNull { decodePen(it) }?.distinct().orEmpty()
     )
 
     fun savePen(old: PenBox,next: PenBox) {
-        if (old.preset == next.preset && old.stylusOnly == next.stylusOnly && old.favorites == next.favorites) return
+        if (old.preset == next.preset && old.stylusOnly == next.stylusOnly && old.favorites == next.favorites &&
+            old.eraserRadius == next.eraserRadius && old.highlighterOnly == next.highlighterOnly) return
         prefs.edit {
             if (old.preset != next.preset) {
                 val type = next.preset.brush
@@ -78,6 +91,8 @@ internal class InkSettings(private val prefs: SharedPreferences,
                 putString("brush.$type",next.preset.encodePen())
             }
             if (old.stylusOnly != next.stylusOnly) putBoolean(STYLUS,next.stylusOnly)
+            if (old.eraserRadius != next.eraserRadius) putFloat(RADIUS,next.eraserRadius)
+            if (old.highlighterOnly != next.highlighterOnly) putBoolean(MARKERS,next.highlighterOnly)
             if (old.favorites != next.favorites) putStringSet(FAVORITES,next.favorites.map { it.encodePen() }.toSet())
         }
     }
@@ -107,7 +122,9 @@ internal class InkSettings(private val prefs: SharedPreferences,
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == DARK || key == null) dark = prefs.all[DARK] as? Boolean ?: false
         if (key == DOCK || key == null) dock = readDock()
-        if (key == null || key == STYLUS || key == FAVORITES || key.startsWith("brush.")) penChanged(readPen())
+        if (key == NIGHT || key == null) pdfNight = readNight()
+        if (key == null || key == STYLUS || key == FAVORITES || key == RADIUS || key == MARKERS ||
+            key.startsWith("brush.")) penChanged(readPen())
         if (key == "stylusPrimary" || key == null) side = readSide()
         if (key == HOVER || key == null) showHover = readHover()
         if (key == QUALITY || key == null) pdfQuality = readQuality()
@@ -130,6 +147,21 @@ internal class InkSettings(private val prefs: SharedPreferences,
     fun changeHold(enabled: Boolean) {
         prefs.edit { putBoolean(HOLD,enabled) }
         holdToShape = enabled
+    }
+}
+
+@Composable internal fun PdfNightOptions(settings: InkSettings) {
+    Column(Modifier.selectableGroup()) {
+        Text("PDF 深色模式",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary)
+        for (mode in PdfNight.entries) {
+            val selected = settings.pdfNight == mode
+            Row(Modifier.fillMaxWidth().heightIn(min=48.dp).selectable(selected,role=Role.RadioButton) {
+                settings.changePdfNight(mode)
+            },verticalAlignment=Alignment.CenterVertically) {
+                RadioButton(selected,null)
+                Text(if (mode == PdfNight.SMART) "智能反色（默认）" else "柔和暗膜",Modifier.padding(start=12.dp))
+            }
+        }
     }
 }
 
@@ -189,6 +221,8 @@ internal class InkSettings(private val prefs: SharedPreferences,
                         }
                     }
                 }
+                HorizontalDivider(Modifier.padding(vertical=8.dp))
+                PdfNightOptions(settings)
                 HorizontalDivider(Modifier.padding(vertical=8.dp))
                 Text("手写笔侧键动作",style=MaterialTheme.typography.labelLarge)
                 Column(Modifier.selectableGroup()) {

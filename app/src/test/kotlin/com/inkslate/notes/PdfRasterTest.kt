@@ -280,7 +280,8 @@ class PdfRasterTest {
             fun draw(dark: Boolean, name: String): Bitmap {
                 val image = Bitmap.createBitmap(size.x.toInt(),size.y.toInt(),Bitmap.Config.ARGB_8888)
                 val sheet = Sheet(pane,tr,paper.x,paper.y,PageTemplate.BLANK,null,false,pdf,keys)
-                renderer.frame = Frame(listOf(sheet),dark,pane.scene.elements.size)
+                // Preserve the original dim-overlay pixel and ink checks independently of the default.
+                renderer.frame = Frame(listOf(sheet),dark,pane.scene.elements.size,PdfNight.DIM)
                 renderer.onDrawMultiBufferedLayer(Canvas(image),image.width,image.height,emptyList())
                 File(dir,"$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG,100,it) }
                 return image

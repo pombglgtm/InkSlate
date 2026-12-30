@@ -3,6 +3,29 @@ package com.inkslate.notes
 import com.inkslate.canvas.*
 import kotlin.math.*
 
+internal const val TURN_GAP_DP = 36f
+
+internal fun SelectionFrame.hitTurn(point: Vec2,unit: Float) =
+    (handle(TURN_GAP_DP*unit)-point).length() <= 18f*unit
+
+/** The source objects, pivot and down vector stay fixed across zero and multiple turns. */
+internal class RotationDrag(
+    private val original: SelectionFrame,private val down: Vec2,pane: DocumentPaneSession
+) {
+    private val bounds = checkNotNull(pane.selectionBounds(includeMasked=true))
+    private val elements = pane.selectedElements()
+    private val ids = pane.selected
+    var pose = original
+        private set
+
+    fun append(p: Vec2) {
+        val target = original.target(down,p) ?: return
+        pose = original.turnTo(target,bounds) ?: pose
+    }
+
+    fun preview() = Preview.Rotate(elements,ids,original,pose)
+}
+
 internal fun ImageElement.cropHandles(): List<Vec2> {
     val rect = cropRect ?: Bounds(0f,0f,1f,1f)
     val corners = rect.corners

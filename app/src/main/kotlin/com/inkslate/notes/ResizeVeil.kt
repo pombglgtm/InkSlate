@@ -41,7 +41,7 @@ internal class ResizeVeil(context: Context) : View(context) {
             // Resolve the old frame synchronously, before retiring its PDF and image windows.
             // Never retain a pane or use a Path/Paint owned by the graphics thread.
             val static = frame.copy(sheets=frame.sheets.map {
-                it.copy(selected=null,selectedBox=null,hiddenId=null,crop=null)
+                it.copy(selected=null,selectedBox=null,hiddenId=null,crop=null,pose=null,hiddenIds=emptySet())
             })
             InkRenderer().drawScene(Canvas(image),w,h,static)
             snapshot = image
@@ -67,6 +67,7 @@ internal class ResizeVeil(context: Context) : View(context) {
 
     /** Hardware release follows the first covered window frame. Cancelling also drains the fence. */
     fun afterWindowFrame(release: () -> Unit) {
+        drainFence()
         if (!isHardwareAccelerated || !isVisible || !isAttachedToWindow) return release()
         val task = object : Runnable {
             override fun run() {
@@ -84,12 +85,16 @@ internal class ResizeVeil(context: Context) : View(context) {
         if (current > generation && id > submission) clear()
     }
 
-    fun clear() {
-        removeCallbacks(expire)
+    private fun drainFence() {
         fence?.let {
             if (viewTreeObserver.isAlive) viewTreeObserver.unregisterFrameCommitCallback(it)
             it.run()
         }
+    }
+
+    fun clear() {
+        removeCallbacks(expire)
+        drainFence()
         visibility = INVISIBLE
         snapshot = null
     }

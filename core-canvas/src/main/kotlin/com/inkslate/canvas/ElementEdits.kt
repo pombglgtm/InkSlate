@@ -95,16 +95,21 @@ internal fun SceneElement.moved(center: Vec2, delta: Vec2, scale: Float, radians
     val w = frame.width*scale/2
     val h = frame.height*scale/2
     val box = if (translating) frame.move(delta) else Bounds(c.x-w,c.y-h,c.x+w,c.y+h)
+    val turn = if (radians == 0f) rotation else {
+        val angle = Math.toDegrees(rotation.toDouble()+radians)
+        val degrees = normalizedDegrees((round(angle*10000.0)/10000.0).toFloat())
+        Math.toRadians(degrees.toDouble()).toFloat()
+    }
     return when (this) {
         is ShapeElement -> {
             val next = figure.mapped(::move)
-            copy(id=newId,frame=next.bounds,geometry=next,colorArgb=color ?: colorArgb,
+            copy(id=newId,frame=next.bounds,geometry=next,rotation=turn,colorArgb=color ?: colorArgb,
                 lineWidth=(lineWidth*scale).coerceIn(.01f,1024f))
         }
-        is TextElement -> copy(id=newId,frame=box,colorArgb=color ?: colorArgb,rotation=rotation+radians,
+        is TextElement -> copy(id=newId,frame=box,colorArgb=color ?: colorArgb,rotation=turn,
             fontSize=(fontSize*scale).coerceIn(.1f,2048f))
-        is ImageElement -> copy(id=newId,frame=box,rotation=rotation+radians)
-        is ExcerptCardElement -> copy(id=newId,frame=box,rotation=rotation+radians,
+        is ImageElement -> copy(id=newId,frame=box,rotation=turn)
+        is ExcerptCardElement -> copy(id=newId,frame=box,rotation=turn,
             excerptId=if (duplicate) UUID.randomUUID().toString() else excerptId)
     }
 }

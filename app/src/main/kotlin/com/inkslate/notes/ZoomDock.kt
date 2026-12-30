@@ -43,6 +43,6 @@ import androidx.compose.ui.viewinterop.AndroidView
         }
         AndroidView(factory={ InkView(it).apply { bind(model,lifecycle,dock=true) } },
             modifier=Modifier.fillMaxWidth().weight(1f),
-            update={ it.update(revision,dark,model.settings.showHover,model.settings.pdfQuality) })
+            update={ it.update(revision,dark,model.settings.showHover,model.settings.pdfQuality,model.settings.pdfNight) })
     }
 }

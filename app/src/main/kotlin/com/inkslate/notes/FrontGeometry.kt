@@ -21,7 +21,8 @@ internal fun Preset.path(part: Brush.Part): InkPath {
 /** A render command contains values only. In particular it cannot observe a later UI edit. */
 internal data class Segment(
     val gesture: Long, val transform: ViewportTransform, val width: Float, val height: Float,
-    val preview: Preview, val dark: Boolean, val infinite: Boolean = false, val images: SceneImages? = null
+    val preview: Preview, val dark: Boolean, val infinite: Boolean = false, val images: SceneImages? = null,
+    val density: Float = 1f
 )
 
 internal data class FrontPlan(
@@ -174,7 +175,9 @@ internal class SelectionGeometry {
         val drag = packet.preview as? Preview.Drag ?: return null
         if (packet.gesture != active || drag.sequence <= sequence) return null
         sequence = drag.sequence
-        val current = drag.bounds.expand(4f/packet.transform.scale)
+        val unit = packet.density/packet.transform.scale
+        val grip = drag.pose?.let { Bounds.of(it.corners+it.handle(TURN_GAP_DP*unit)).expand(12f*unit) }
+        val current = drag.bounds.expand(4f/packet.transform.scale).union(grip)
         val dirty = current.union(previous).snapOut(packet.transform)
         previous = current
         return FrontPlan(dirty,selection=drag.bounds)
