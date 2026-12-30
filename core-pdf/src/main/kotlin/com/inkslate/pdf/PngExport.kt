@@ -34,12 +34,18 @@ private suspend fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: Pa
     val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     if (page.sourcePdfPageIndex == null) {
         canvas.drawColor(0xfffffefa.toInt())
-        paint.color = 0xffdce4e7.toInt()
-        paint.strokeWidth = 1f
-        page.pattern({ x, y, a, b, red ->
-            if (red) paint.color = 0xffbd7980.toInt()
-            canvas.drawLine(x, y, a, b, paint)
-        }, { x, y -> canvas.drawCircle(x, y, 1.7f, paint) })
+        val asset = page.backgroundAssetName
+        if (asset != null) {
+            val paper = checkNotNull(loadImage(asset)) { "缺少纸张底图" }
+            PaperDrawing().draw(canvas,page.width,page.height,paper,page.backgroundMode)
+        } else {
+            paint.color = 0xffdce4e7.toInt()
+            paint.strokeWidth = 1f
+            page.pattern({ x, y, a, b, red ->
+                if (red) paint.color = 0xffbd7980.toInt()
+                canvas.drawLine(x, y, a, b, paint)
+            }, { x, y -> canvas.drawCircle(x, y, 1.7f, paint) })
+        }
     }
     for (s in scene.renderList()) {
         currentCoroutineContext().ensureActive()
@@ -78,15 +84,21 @@ private suspend fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: Pa
     canvas.restore()
 }
 
-suspend fun thumbnail(page: PlannedPage, scene: PageScene, pdf: PdfTiles?,
+suspend fun thumbnail(page: PlannedPage, scene: PageScene, pdf: PdfTiles?, source: File? = null,
                       loadImage: (String) -> Bitmap? = { null }): Bitmap {
     val scale = 256f / max(page.width, page.height)
     val w = max(1, (page.width * scale).roundToInt())
     val h = max(1, (page.height * scale).roundToInt())
-    val background = page.sourcePdfPageIndex?.let { requireNotNull(pdf).thumbnail(it, w, h) }
     val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(result)
-    if (background != null) canvas.drawBitmap(background, 0f, 0f, null)
+    page.sourcePdfPageIndex?.let { index ->
+        if (pdf != null) canvas.drawBitmap(pdf.thumbnail(index,w,h),0f,0f,null)
+        // A shelf thumbnail is a one-shot render. Close the page and descriptor
+        // before releasing the background slot. Never open an editor or start indexing.
+        else openRenderer(requireNotNull(source)).use { reader ->
+            reader.openPage(index).use { it.renderRegion(result,w,h) }
+        }
+    }
     drawAnnotations(canvas, page, scene, w, h, loadImage)
     return result
 }

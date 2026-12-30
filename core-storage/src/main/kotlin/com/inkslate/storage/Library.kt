@@ -2,6 +2,9 @@ package com.inkslate.storage
 
 import androidx.room.*
 import androidx.room.ForeignKey.Companion.CASCADE
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.inkslate.canvas.BackgroundMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
 
@@ -19,9 +22,18 @@ data class FolderEntity(@PrimaryKey val id: String, val parentId: String?, val t
 data class DocumentEntity(
     @PrimaryKey val id: String, val folderId: String?, val title: String, val paperSize: String,
     val width: Float, val height: Float, val defaultTemplate: String, val type: String = "NOTE",
-    val favorite: Boolean = false, val trashedAt: Long? = null
+    val favorite: Boolean = false, val trashedAt: Long? = null,
+    @ColumnInfo(defaultValue = "0") val createdAt: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val updatedAt: Long = 0L,
+    val defaultBackgroundAsset: String? = null,
+    @ColumnInfo(defaultValue = "'FILL'") val defaultBackgroundMode: BackgroundMode = BackgroundMode.FILL
 ) {
     @get:Ignore val isTrashed get() = trashedAt != null
+
+    internal fun dated(fallback: Long): DocumentEntity {
+        val created = createdAt.takeIf { it > 0 } ?: fallback.coerceAtLeast(1L)
+        return copy(createdAt=created,updatedAt=maxOf(created,updatedAt))
+    }
 }
 
 @Serializable
@@ -30,14 +42,22 @@ data class DocumentEntity(
     indices = [Index(value = ["documentId","pageIndex"],unique = true)])
 data class PageEntity(
     @PrimaryKey val id: String, val documentId: String, val pageIndex: Int, val width: Float,
-    val height: Float, val template: String, val sourcePdfPageIndex: Int? = null
+    val height: Float, val template: String, val sourcePdfPageIndex: Int? = null,
+    val backgroundAssetName: String? = null,
+    @ColumnInfo(defaultValue = "'FILL'") val backgroundMode: BackgroundMode = BackgroundMode.FILL
 )
+
+enum class ShelfOrder { MODIFIED, CREATED, NAME }
 
 @Dao
 abstract class LibraryDao : CatalogDao() {
-    @Transaction open suspend fun syncPage(doc: String,scene: com.inkslate.canvas.PageScene) {
+    // Only a successful file write changes the document clock. Rebuilding derived
+    // search rows on a read must leave the user's shelf order alone.
+    @Transaction open suspend fun syncPage(doc: String,scene: com.inkslate.canvas.PageScene,
+                                           saved: Boolean = false) {
         val page = scene.pageId
         if (!exists(doc,page)) return
+        if (saved) touch(doc,System.currentTimeMillis())
         indexNotes(doc,page,scene.elements.filterIsInstance<com.inkslate.canvas.TextElement>().map { it.markdownText })
         clearLinks(page)
         for (card in scene.cards) if (hasOrigin(card.sourceDocId,card.sourcePageIndex))
@@ -87,18 +107,60 @@ abstract class LibraryDao : CatalogDao() {
     }
 
     @Query("SELECT * FROM folders WHERE trashedAt IS NULL ORDER BY title") abstract fun folders(): Flow<List<FolderEntity>>
-    @Query("SELECT * FROM documents WHERE trashedAt IS NULL ORDER BY title")
-    abstract fun notebooks(): Flow<List<DocumentEntity>>
+    @Query("""SELECT * FROM documents WHERE trashedAt IS NULL ORDER BY
+        CASE :orderBy WHEN 'MODIFIED' THEN updatedAt WHEN 'CREATED' THEN createdAt END DESC,
+        title COLLATE NOCASE ASC,id ASC""")
+    abstract fun notebooks(orderBy: ShelfOrder = ShelfOrder.MODIFIED): Flow<List<DocumentEntity>>
     @Query("SELECT * FROM pages WHERE documentId=:doc ORDER BY pageIndex")
     abstract suspend fun pages(doc: String): List<PageEntity>
     @Query("SELECT EXISTS(SELECT 1 FROM pages WHERE id=:page AND documentId=:doc)")
     abstract suspend fun exists(doc: String,page: String): Boolean
     @Insert abstract suspend fun insertFolder(folder: FolderEntity)
-    @Insert abstract suspend fun insertDocument(doc: DocumentEntity)
-    @Insert abstract suspend fun insertPage(page: PageEntity)
+    @Insert protected abstract suspend fun insertRow(doc: DocumentEntity)
+    internal suspend fun insertDocument(doc: DocumentEntity): DocumentEntity =
+        doc.dated(System.currentTimeMillis()).also { insertRow(it) }
+
+    @Insert protected abstract suspend fun insertPageRow(page: PageEntity)
+    @Transaction open suspend fun insertPage(page: PageEntity) {
+        insertPageRow(page)
+        touch(page.documentId,System.currentTimeMillis())
+    }
+
+    @Query("""UPDATE documents SET updatedAt = MAX(:now,updatedAt+1)
+        WHERE id=:id AND updatedAt < 9223372036854775807""")
+    protected abstract suspend fun touch(id: String,now: Long)
+    @Query("SELECT * FROM pages WHERE id=:id")
+    protected abstract suspend fun pageById(id: String): PageEntity?
+    @Query("SELECT * FROM pages WHERE documentId=:id ORDER BY pageIndex LIMIT 1")
+    abstract suspend fun firstPage(id: String): PageEntity?
     @Query("UPDATE folders SET title=:title WHERE id=:id") abstract suspend fun renameFolder(id: String,title: String)
-    @Query("UPDATE documents SET title=:title WHERE id=:id") abstract suspend fun renameDocument(id: String,title: String)
-    @Query("UPDATE pages SET template=:template WHERE id=:id") abstract suspend fun setTemplate(id: String,template: String)
+    @Query("UPDATE documents SET title=:title WHERE id=:id AND title<>:title")
+    protected abstract suspend fun changeTitle(id: String,title: String): Int
+    @Transaction open suspend fun renameDocument(id: String,title: String) {
+        if (changeTitle(id,title)>0) touch(id,System.currentTimeMillis())
+    }
+    suspend fun setTemplate(id: String,template: String) =
+        setPaper(id,template,null,BackgroundMode.FILL,PaperScope.PAGE)
+
+    @Transaction open suspend fun setPaper(id: String,template: String,asset: String?,
+                                           mode: BackgroundMode,scope: PaperScope) {
+        val page = checkNotNull(pageById(id))
+        require(page.sourcePdfPageIndex == null)
+        val doc = checkNotNull(document(page.documentId))
+        com.inkslate.canvas.PageTemplate.valueOf(template)
+        if (asset != null) require(doc.type != "INFINITE_CANVAS" && assetNamePattern.matches(asset))
+        val layout = if (asset == null) BackgroundMode.FILL else mode
+        val next = if (scope == PaperScope.PAGE) doc else doc.copy(defaultTemplate=template,
+            defaultBackgroundAsset=asset,defaultBackgroundMode=layout)
+        val targets = if (scope == PaperScope.ALL) pages(doc.id) else listOf(page)
+        val changed = targets.mapNotNull { row ->
+            if (row.sourcePdfPageIndex != null) null else row.copy(template=template,backgroundAssetName=asset,
+                backgroundMode=layout).takeUnless { it == row }
+        }
+        if (doc != next) updateDoc(next)
+        if (changed.isNotEmpty()) updatePages(changed)
+        if (doc != next || changed.isNotEmpty()) touch(doc.id,System.currentTimeMillis())
+    }
     @Query("DELETE FROM folders WHERE id=:id") abstract suspend fun deleteFolder(id: String)
     @Query("DELETE FROM documents WHERE id=:id") protected abstract suspend fun deleteRow(id: String)
     @Transaction open suspend fun deleteDocument(id: String) {
@@ -110,6 +172,11 @@ abstract class LibraryDao : CatalogDao() {
     @Query("SELECT sourcePdfPageIndex FROM pages WHERE id=:id AND documentId=:doc")
     protected abstract suspend fun origin(doc: String,id: String): Int?
     @Transaction open suspend fun deletePage(doc: String,id: String) {
+        if (!exists(doc,id)) return
+        removePage(doc,id)
+        touch(doc,System.currentTimeMillis())
+    }
+    private suspend fun removePage(doc: String,id: String) {
         origin(doc,id)?.let { clearOrigin(doc,it) }
         deletePageRow(doc,id)
         clearText(doc,id)
@@ -119,7 +186,8 @@ abstract class LibraryDao : CatalogDao() {
     @Query("SELECT documentId, COUNT(*) AS total FROM pages GROUP BY documentId")
     abstract fun counts(): Flow<List<PageCount>>
 
-    @Insert protected abstract suspend fun insertPages(rows: List<PageEntity>)
+    // Bulk import and restore insert metadata with the original document clock.
+    @Insert internal abstract suspend fun insertPages(rows: List<PageEntity>)
     @Update protected abstract suspend fun updatePages(rows: List<PageEntity>)
     @Query("UPDATE pages SET pageIndex=-1-pageIndex WHERE documentId=:doc")
     protected abstract suspend fun park(doc: String)
@@ -129,12 +197,13 @@ abstract class LibraryDao : CatalogDao() {
     protected abstract suspend fun clearDocument(doc: String)
     @Insert protected abstract suspend fun saveText(text: PdfText)
 
-    @Transaction open suspend fun importPdf(doc: DocumentEntity, rows: List<PageEntity>) {
+    @Transaction open suspend fun importPdf(doc: DocumentEntity, rows: List<PageEntity>): DocumentEntity {
         require(rows.isNotEmpty() && rows.withIndex().all { (i, p) ->
             p.documentId == doc.id && p.pageIndex == i && p.sourcePdfPageIndex == i
         })
-        insertDocument(doc)
+        val inserted = insertDocument(doc)
         insertPages(rows)
+        return inserted
     }
 
     // Reject stale plans and park every ordinal below zero to avoid UNIQUE collisions.
@@ -148,10 +217,12 @@ abstract class LibraryDao : CatalogDao() {
             val previous = old[p.id]
             require(if (previous == null) p.sourcePdfPageIndex == null else previous.copy(pageIndex = i) == p)
         }
+        if (before == after) return
         park(doc)
-        for (id in old.keys - ids) deletePage(doc,id)
+        for (id in old.keys - ids) removePage(doc,id)
         updatePages(after.filter { it.id in old })
         insertPages(after.filterNot { it.id in old })
+        touch(doc,System.currentTimeMillis())
     }
 
     // Only PDF source rows use non-negative source indices. A note row is a
@@ -199,7 +270,7 @@ abstract class LibraryDao : CatalogDao() {
     @Transaction open suspend fun create(doc: DocumentEntity,first: PageEntity) {
         require(first.documentId == doc.id && first.pageIndex == 0)
         insertDocument(doc)
-        insertPage(first)
+        insertPageRow(first)
     }
     @Transaction open suspend fun deleteTree(folder: String): List<String> {
         val before = documentIds()
@@ -209,7 +280,24 @@ abstract class LibraryDao : CatalogDao() {
 }
 
 @Database(entities = [FolderEntity::class,DocumentEntity::class,PageEntity::class,PdfText::class,
-    TagEntity::class,DocumentTagCrossRef::class,ExcerptLinkEntity::class,RestoreMarker::class], version = 3,exportSchema = true)
+    TagEntity::class,DocumentTagCrossRef::class,ExcerptLinkEntity::class,RestoreMarker::class], version = 4,exportSchema = true)
 abstract class Library : RoomDatabase() {
     abstract fun dao(): LibraryDao
 }
+
+val LIBRARY_3_4 = object : Migration(3,4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE documents ADD COLUMN createdAt INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE documents ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE documents ADD COLUMN defaultBackgroundAsset TEXT")
+        db.execSQL("ALTER TABLE documents ADD COLUMN defaultBackgroundMode TEXT NOT NULL DEFAULT 'FILL'")
+        db.execSQL("ALTER TABLE pages ADD COLUMN backgroundAssetName TEXT")
+        db.execSQL("ALTER TABLE pages ADD COLUMN backgroundMode TEXT NOT NULL DEFAULT 'FILL'")
+        // Older releases recorded no creation time. Backfill once without scanning page files.
+        val now = System.currentTimeMillis().coerceAtLeast(1L)
+        db.execSQL("UPDATE documents SET createdAt=?, updatedAt=?", arrayOf(now,now))
+    }
+}
+
+fun RoomDatabase.Builder<Library>.withLibraryMigrations() =
+    addMigrations(LIBRARY_1_2,LIBRARY_2_3,LIBRARY_3_4)

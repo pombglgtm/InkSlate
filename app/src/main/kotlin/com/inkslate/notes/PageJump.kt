@@ -19,6 +19,7 @@ import androidx.compose.ui.input.pointer.motionEventSpy
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -95,7 +96,18 @@ internal fun pageError(input: String,total: Int): String? = when {
                     Slider(slider,{ value ->
                         slider.value=value
                         target=value.roundToInt().coerceIn(1,total)
-                    },Modifier.fillMaxWidth().semantics { contentDescription="快速定位页码" }.motionEventSpy { e ->
+                    },Modifier.fillMaxWidth().semantics {
+                        contentDescription="快速定位页码"
+                        // A cancelled press before touch slop may never deliver "finished".
+                        // Accessibility changes are complete operations, independent of touch.
+                        setProgress { value ->
+                            if (!value.isFinite()) return@setProgress false
+                            val number = value.roundToInt().coerceIn(1,total)
+                            if (number == preview) return@setProgress false
+                            jump(number)
+                            true
+                        }
+                    }.onPreviewKeyEvent { released=true; false }.motionEventSpy { e ->
                         when (e.actionMasked) {
                             MotionEvent.ACTION_DOWN,MotionEvent.ACTION_CANCEL -> released=false
                             MotionEvent.ACTION_UP -> released=e.flags and MotionEvent.FLAG_CANCELED == 0

@@ -57,6 +57,20 @@ class PlanTest {
         assertTrue(tiles(0, 100000f, 100000f, Bounds(0f, 0f, 100000f, 100000f), 12f, 1024, 8).size <= 9)
     }
 
+    @Test fun substitutePrefersTheMostRecentMatchWithoutChangingEvictionOrder() {
+        val lru = ByteLru<Int,String>(9) { it.length.toLong() }
+        lru.put(1,"old")
+        lru.put(2,"new")
+        lru.put(3,"key")
+        assertEquals(2 to "new",lru.find { it < 3 })
+        assertEquals("old",lru.get(1))
+        assertEquals(1 to "old",lru.find { it < 3 })
+        assertEquals(2 to "new",lru.find { it == 2 })
+        lru.put(4,"add")
+        assertNull(lru.get(2))
+        assertEquals(9L,lru.used)
+    }
+
     @Test fun accessOrderedByteLimitAndReplacement() {
         val lru = ByteLru<Int, String>(6) { it.length.toLong() }
         lru.put(1, "abc")

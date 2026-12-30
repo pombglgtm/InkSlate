@@ -155,11 +155,19 @@ import kotlinx.coroutines.*
                                 DropdownMenuItem({ Text("上移") }, { model.movePage(i, i-1); close() }, enabled = i > 0)
                                 DropdownMenuItem({ Text("下移") }, { model.movePage(i, i+1); close() }, enabled = i < rows.lastIndex)
                                 DropdownMenuItem({ Text("删除") }, { menu = false; deleting = i }, enabled = rows.size > 1)
-                            } else PageTemplate.entries.forEach { template ->
-                                DropdownMenuItem({ Text(templateLabels[template.ordinal]) }, {
-                                    model.insertPage(at, template, i)
-                                    close()
-                                })
+                            } else {
+                                if (model.book?.defaultBackgroundAsset != null) {
+                                    DropdownMenuItem({ Text("沿用默认底图") }, {
+                                        model.insertPage(at,PageTemplate.BLANK,i,inherit=true)
+                                        close()
+                                    })
+                                }
+                                PageTemplate.entries.forEach { template ->
+                                    DropdownMenuItem({ Text(templateLabels[template.ordinal]) }, {
+                                        model.insertPage(at, template, i)
+                                        close()
+                                    })
+                                }
                             }
                         }
                     }
@@ -258,7 +266,8 @@ private enum class MenuPage(val label: String) {
 
 @Composable internal fun MoreTools(model: NotebookModel,doc: DocumentEntity,launch: (Output) -> Unit,
                                    finishInput: () -> Unit) {
-    var menu by remember(doc.id) { mutableStateOf<MenuPage?>(null) }
+    var menu by rememberSaveable(doc.id) { mutableStateOf<MenuPage?>(null) }
+    var choosingPaper by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
     var removing by remember(doc.id) { mutableStateOf<Int?>(null) }
     val index = model.index
     val total = model.pages.size
@@ -275,7 +284,18 @@ private enum class MenuPage(val label: String) {
         SettingsDialog(model.settings) { menu = null }
         return
     }
-    fun close() { menu = null }
+    fun close() { menu = null; choosingPaper = null }
+    if (page == MenuPage.TEMPLATE && choosingPaper != null) {
+        if (paper == null || choosingPaper != paper.id || paper.sourcePdfPageIndex != null || model.infinite) {
+            LaunchedEffect(Unit) { close() }
+            return
+        }
+        PaperPicker(model,paper.width,paper.height,false,null,paper.backgroundMode,{ choosingPaper=null }) { name,mode,scope ->
+            close()
+            model.customPaper(paper.id,name,mode,scope)
+        }
+        return
+    }
     fun back() { menu = if (page == MenuPage.MAIN) null else MenuPage.MAIN }
     Dialog(onDismissRequest=::back,properties=DialogProperties(usePlatformDefaultWidth=false)) {
         Box(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -308,12 +328,26 @@ private enum class MenuPage(val label: String) {
                                 { close(); backup.save(doc) },enabled=!model.busy)
                             DropdownMenuItem({Text("设置")},{ menu=MenuPage.SETTINGS })
                         }
-                        MenuPage.TEMPLATE -> PageTemplate.entries.filterNot {
-                            model.infinite && it == PageTemplate.CORNELL
-                        }.forEach { template ->
-                            DropdownMenuItem({Text(templateLabels[template.ordinal])},
-                                { close(); model.template(template) }, enabled=canChangePaper,
-                                trailingIcon={ if (paper?.template == template.name) Icon(Icons.Default.Check,null) })
+                        MenuPage.TEMPLATE -> {
+                            var inherit by remember { mutableStateOf(false) }
+                            if (!model.infinite) {
+                                DropdownMenuItem({ Text("自定义底图") },{ choosingPaper=paper?.id },enabled=canChangePaper,
+                                    leadingIcon={ Icon(Icons.Default.Image,null) },
+                                    trailingIcon={ if (paper?.backgroundAssetName != null) Icon(Icons.Default.Check,null)
+                                        else Icon(Icons.Default.ChevronRight,null) })
+                                HorizontalDivider()
+                                DropdownMenuItem({ Text("内置模板也设为新页默认") },{ inherit=!inherit },
+                                    leadingIcon={ Checkbox(inherit,null) },enabled=canChangePaper)
+                            }
+                            PageTemplate.entries.filterNot { model.infinite && it == PageTemplate.CORNELL }.forEach { template ->
+                                DropdownMenuItem({Text(templateLabels[template.ordinal])},{
+                                    close()
+                                    model.template(template,if (inherit) PaperScope.PAGE_AND_DEFAULT else PaperScope.PAGE)
+                                },enabled=canChangePaper,trailingIcon={
+                                    if (paper?.template == template.name && paper.backgroundAssetName == null)
+                                        Icon(Icons.Default.Check,null)
+                                })
+                            }
                         }
                         MenuPage.EXPORT -> Output.entries.filterNot { model.infinite && it == Output.STRIP }.forEach { output ->
                             val label = if (!model.infinite) output.label else

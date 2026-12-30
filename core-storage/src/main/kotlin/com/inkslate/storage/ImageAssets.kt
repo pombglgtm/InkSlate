@@ -21,19 +21,22 @@ import kotlinx.coroutines.*
 data class StoredImage(val name: String,val width: Int,val height: Int)
 
 /** Document-private immutable originals. Only the normalized crop lives in the page file. */
-class ImageAssets internal constructor(
+class ImageAssets private constructor(
     private val root: File,
-    private val documentId: String,
+    private val location: File,
     private val atomicMove: (Path,Path) -> Unit
 ) {
-    constructor(root: File,documentId: String) : this(root,documentId,{ from,to ->
-        Files.move(from,to,StandardCopyOption.ATOMIC_MOVE)
-    })
+    internal constructor(root: File,documentId: String,move: (Path,Path) -> Unit) :
+        this(root,File("documents/$documentId/assets"),move) { require(documentId.matches(validId)) }
 
-    init { require(documentId.matches(Regex("[A-Za-z0-9_-]{1,120}"))) }
+    constructor(root: File,documentId: String) : this(root,documentId,::moveImage)
 
-    private fun folder(): File {
-        val dir = File(root.canonicalFile,"documents/$documentId/assets")
+    internal companion object {
+        fun templates(root: File) = ImageAssets(root,File("paper-templates"),::moveImage)
+    }
+
+    internal fun folder(): File {
+        val dir = root.canonicalFile.resolve(location)
         require(dir.canonicalFile == dir) { "无效的图片目录" }
         return dir
     }
@@ -56,11 +59,36 @@ class ImageAssets internal constructor(
         }
     }
 
-    fun read(name: String,maxSide: Int = 2048): Bitmap {
-        require(name.matches(Regex("[A-Za-z0-9_-]{1,120}[.]png"))) { "无效的图片文件名" }
+    internal fun source(name: String): File {
+        require(name.matches(assetNamePattern)) { "无效的图片文件名" }
         val image = File(folder(),name)
         require(image.canonicalFile == image && image.isFile) { "找不到笔记中的图片" }
-        return decode(image,maxSide)
+        return image
+    }
+
+    fun read(name: String,maxSide: Int = 2048): Bitmap = decode(source(name),maxSide)
+
+    /** Copy normalized bytes, never an alias to the template. Reusing one private
+     * name across pages also lets the PDF writer share a single image object. */
+    internal suspend fun copyPaper(file: File): String {
+        val dir = folder()
+        Files.createDirectories(dir.toPath())
+        val stage = File.createTempFile("paper-",".tmp",dir)
+        try {
+            val hash = stage.outputStream().use { output ->
+                val digest = file.inputStream().use { it.transferChecked(output,64L*1024*1024).second }
+                output.fd.sync()
+                digest
+            }
+            validatePaper(stage)
+            val name = "paper-$hash.png"
+            val target = File(dir,name)
+            currentCoroutineContext().ensureActive()
+            if (target.exists()) {
+                require(source(name).sha() == hash) { "已有底图损坏，请先恢复备份" }
+            } else publish(stage.toPath(),target.toPath())
+            return name
+        } finally { stage.delete() }
     }
 
     private fun publish(stage: Path,target: Path,vararg fallback: StandardCopyOption) {
@@ -137,5 +165,25 @@ class ImageAssets internal constructor(
                 StoredImage(name,image.width,image.height)
             } finally { stage.delete() }
         } finally { original.delete() }
+    }
+}
+
+private fun moveImage(from: Path,to: Path) {
+    Files.move(from,to,StandardCopyOption.ATOMIC_MOVE)
+}
+
+/** Paper copies must be the normalized PNG, including when supplied by a ZIP. */
+internal fun validatePaper(file: File) {
+    require(file.isFile && file.length() in 1L..64L*1024*1024 && file.canonicalFile == file)
+    try {
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder,info,_ ->
+            require(info.mimeType == "image/png" && info.size.width in 1..2048 && info.size.height in 1..2048) {
+                "纸张底图格式或尺寸错误"
+            }
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.setTargetSampleSize(32)
+        }
+    } catch (e: OutOfMemoryError) {
+        throw IOException("内存不足，无法校验底图",e)
     }
 }

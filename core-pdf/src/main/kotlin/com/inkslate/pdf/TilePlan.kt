@@ -78,7 +78,7 @@ internal class ByteLru<K, V : Any>(private val capacity: Long, private val bytes
 
     // A temporary substitute must not promote an old entry past the current visible set.
     @Synchronized fun find(matches: (K) -> Boolean): Pair<K, V>? =
-        entries.entries.firstOrNull { matches(it.key) }?.toPair()
+        entries.entries.lastOrNull { matches(it.key) }?.toPair()
 
     @Synchronized fun put(key: K, value: V) {
         val size = bytes(value)

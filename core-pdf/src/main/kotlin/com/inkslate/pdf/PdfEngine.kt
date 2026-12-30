@@ -1,5 +1,6 @@
 package com.inkslate.pdf
 
+import com.inkslate.canvas.BackgroundMode
 import com.inkslate.canvas.PageTemplate
 import com.inkslate.canvas.Vec2
 
@@ -14,10 +15,13 @@ data class PlannedPage(
     val sourcePdfPageIndex: Int?,
     val width: Float,
     val height: Float,
-    val template: PageTemplate = PageTemplate.BLANK
+    val template: PageTemplate = PageTemplate.BLANK,
+    val backgroundAssetName: String? = null,
+    val backgroundMode: BackgroundMode = BackgroundMode.FILL
 ) {
     init {
         require(pageId.isNotBlank() && (sourcePdfPageIndex == null || sourcePdfPageIndex >= 0))
+        require(sourcePdfPageIndex == null || backgroundAssetName == null)
         require(width in 1f..100000f && height in 1f..100000f)
     }
 }

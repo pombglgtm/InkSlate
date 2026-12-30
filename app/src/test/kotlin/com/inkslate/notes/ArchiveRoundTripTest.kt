@@ -102,12 +102,52 @@ class ArchiveRoundTripTest {
         }
     }
 
+    // Both ZIPs are unmodified production exports from 1eca589, including PDF and cards.
+    @Test fun waveTwoFullAndSingleArchivesWithoutNewMetadataRemainRestorable() = runBlocking {
+        for ((name,type) in listOf("library" to BackupType.FULL_LIBRARY,"note" to BackupType.SINGLE_DOCUMENT)) {
+            val file = dir.resolve("$name.zip")
+            checkNotNull(javaClass.getResourceAsStream("/wave3/$name.zip")).use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            }
+            val timestamp = ZipFile(file).use { zip ->
+                val manifest = zip.getInputStream(zip.getEntry("manifest.json")).reader().readText()
+                for (absent in listOf("createdAt","updatedAt","defaultBackgroundAsset","defaultBackgroundMode")) {
+                    assertFalse(org.json.JSONObject(manifest).getJSONArray("documents").getJSONObject(0).has(absent))
+                }
+                assertFalse(manifest.contains("backgroundAssetName"))
+                org.json.JSONObject(manifest).getLong("timestamp")
+            }
+            Catalog().use { restored ->
+                assertEquals(type,restored.restore(file))
+                val d = restored.dao
+                val row = checkNotNull(d.document("note"))
+                assertTrue(timestamp>0)
+                assertEquals(note.copy(createdAt=timestamp,updatedAt=timestamp),row)
+                assertEquals(page,d.pages(row.id).first())
+                assertEquals("p",d.global("复习，").single().pageId)
+                assertTrue(restored.file("note/assets/excerpt.png").isFile)
+                assertEquals(2,restored.store.read("note","p").scene!!.cards.size)
+                if (type==BackupType.FULL_LIBRARY) {
+                    assertEquals("origin",d.global("Source Text 0").single().pageId)
+                    assertEquals(2,d.links().size)
+                    assertTrue(d.document("trash")!!.isTrashed)
+                }
+                val out=File("../build/reports/polish-w3/samples/archives").apply { mkdirs() }
+                restored.archive.export(out.resolve("upgraded-$name.zip"),if (name=="note") row.id else null)
+                println("LEGACY $name timestamp=$timestamp restored=${d.allDocs()} pages=${d.allPages()} links=${d.links()}")
+            }
+        }
+    }
+
     @After fun cleanup() { dir.deleteRecursively() }
 
     @Test fun productionFullAndSingleRoundTripsWithAssetsLinksSearchAndOrphanRemoval() = runBlocking {
         sample.mkdirs()
         Catalog().use { original ->
             original.fill()
+            val savedNote = checkNotNull(original.dao.document("note"))
+            assertTrue(savedNote.createdAt > 0 && savedNote.updatedAt > savedNote.createdAt)
+            assertEquals(note.copy(createdAt=savedNote.createdAt,updatedAt=savedNote.updatedAt),savedNote)
             val full = sample.resolve("library.zip")
             val single = sample.resolve("note.zip")
             original.archive.export(full)
@@ -129,7 +169,7 @@ class ArchiveRoundTripTest {
                 assertEquals(a.allTags().toSet(),b.allTags().toSet())
                 assertEquals(a.links().toSet(),b.links().toSet())
                 assertEquals(2,b.links().size)
-                assertEquals(note,b.document("note"))
+                assertEquals(savedNote,b.document("note"))
                 assertTrue(b.document("trash")!!.isTrashed)
                 assertTrue(b.global("回收").isEmpty())
                 assertEquals("origin",b.global("Source Text 0").single().pageId)
@@ -150,7 +190,7 @@ class ArchiveRoundTripTest {
                 }
                 assertEquals(BackupType.SINGLE_DOCUMENT,restored.restore(single))
                 val copy = b.allDocs().single { it.id !in setOf("pdf","note","trash") }
-                assertEquals(note.copy(id=copy.id),copy)
+                assertEquals(savedNote.copy(id=copy.id),copy)
                 val fresh = b.pages(copy.id).first()
                 assertNotEquals("p",fresh.id)
                 val cards = restored.store.read(copy.id,fresh.id).scene!!.cards
@@ -164,7 +204,7 @@ class ArchiveRoundTripTest {
             }
             Catalog().use { isolated ->
                 isolated.restore(single)
-                assertEquals(listOf(note),isolated.dao.allDocs())
+                assertEquals(listOf(savedNote),isolated.dao.allDocs())
                 assertEquals("p",isolated.dao.pages("note").first().id)
                 assertTrue(isolated.dao.links().isEmpty())
                 assertEquals(2,isolated.store.read("note","p").scene!!.cards.size)

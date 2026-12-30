@@ -19,7 +19,7 @@ import org.robolectric.annotation.SQLiteMode
 class MigrationTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private fun open() = Room.databaseBuilder(context, Library::class.java, "old.db")
-        .addMigrations(LIBRARY_1_2,LIBRARY_2_3).allowMainThreadQueries().build()
+        .withLibraryMigrations().allowMainThreadQueries().build()
 
     private inline fun Library.use(block: (Library) -> Unit) {
         try { block(this) } finally { close() }
@@ -73,6 +73,9 @@ class MigrationTest {
         val doc = DocumentEntity("pdf", null, "PDF", "PDF", 600f, 700f, "BLANK", "PDF_DOCUMENT")
         open().use { library ->
             val dao = library.dao()
+            val migrated = dao.allDocs().single()
+            assertTrue(migrated.createdAt > 0 && migrated.updatedAt == migrated.createdAt)
+            assertNull(migrated.defaultBackgroundAsset)
             assertEquals("kept", dao.pages("d").single().id)
             dao.importPdf(doc, rows)
             dao.indexPage(first, "第一段 线性代数，例题 + - * OR \"Hi\"")
@@ -85,7 +88,7 @@ class MigrationTest {
         open().use { library ->
             val dao = library.dao()
             val db = library.openHelper.writableDatabase
-            assertEquals(3, db.version)
+            assertEquals(4, db.version)
             db.query("SELECT title, favorite, folderId FROM documents WHERE id='d'").use {
                 assertTrue(it.moveToFirst())
                 assertEquals("M1", it.getString(0))

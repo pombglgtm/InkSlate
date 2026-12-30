@@ -57,9 +57,14 @@ internal data class BackupManifest(
         require(grouped.keys == docs)
         for (doc in documents) {
             validParent(doc.folderId,doc.trashedAt)
+            require(doc.createdAt >= 0 && doc.updatedAt >= 0 && (doc.updatedAt == 0L || doc.updatedAt >= doc.createdAt))
             require(doc.title.isNotBlank() && doc.type in setOf("NOTE","PDF_DOCUMENT","INFINITE_CANVAS","PAGED_NOTEBOOK"))
             if (doc.type == "PDF_DOCUMENT") require(doc.paperSize == "PDF") else PaperSize.valueOf(doc.paperSize)
             PageTemplate.valueOf(doc.defaultTemplate)
+            doc.defaultBackgroundAsset?.let {
+                require(doc.type != "INFINITE_CANVAS")
+                assetPath(doc.id,it)
+            }
             require(doc.width in 1f..100000f && doc.height in 1f..100000f)
             val rows = grouped.getValue(doc.id)
             if (doc.type == "INFINITE_CANVAS") require(rows.size == 1)
@@ -70,6 +75,10 @@ internal data class BackupManifest(
                     (i == 0 || p.pageIndex > rows[i-1].pageIndex) else p.pageIndex == i
                 require(ordinal && p.width in 1f..100000f && p.height in 1f..100000f)
                 PageTemplate.valueOf(p.template)
+                p.backgroundAssetName?.let {
+                    require(doc.type != "INFINITE_CANVAS" && p.sourcePdfPageIndex == null)
+                    assetPath(doc.id,it)
+                }
                 p.sourcePdfPageIndex?.let {
                     require(doc.type == "PDF_DOCUMENT" && it in 0 until 20000 && origins.add(it))
                 }
@@ -90,7 +99,14 @@ internal fun ancestors(doc: DocumentEntity,folders: List<FolderEntity>): List<Fo
 }
 
 internal val validId = Regex("[A-Za-z0-9_-]{1,120}")
-private val entryName = Regex("documents/$validId/(source[.]pdf|pages/$validId[.]bin|assets/$validId[.]png)")
+internal val assetNamePattern = Regex("$validId[.]png")
+private val entryName = Regex("documents/$validId/(source[.]pdf|pages/$validId[.]bin|assets/$assetNamePattern)")
+
+internal fun assetPath(document: String, name: String): String {
+    require(document.matches(validId) && name.matches(assetNamePattern)) { "图片文件名不合法" }
+    return "documents/$document/assets/$name"
+}
+
 internal val archiveJson = Json { encodeDefaults = true }
 data class ArchiveLimits(val entries: Int=100000,val bytes: Long=4L*1024*1024*1024,
     val manifestBytes: Int=16*1024*1024,val inputBytes: Long=5L*1024*1024*1024)
@@ -174,5 +190,8 @@ internal suspend fun unpack(input: InputStream,stage: File,limits: ArchiveLimits
     val manifest = archiveJson.decodeFromString<BackupManifest>(File(stage,"manifest.json").readBytes().decodeToString(throwOnInvalidSequence=true))
     require(manifest.sha256 == hashes) { "条目或校验和不一致" }
     manifest.validate()
-    return manifest
+    // A v1 archive may predate the document clocks. Repeated restores of that
+    // archive should preserve the same order instead of using import time.
+    val fallback = manifest.timestamp.takeIf { it > 0 } ?: System.currentTimeMillis()
+    return manifest.copy(documents=manifest.documents.map { it.dated(fallback) })
 }

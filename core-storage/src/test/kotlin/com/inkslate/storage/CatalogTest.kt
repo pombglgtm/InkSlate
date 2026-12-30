@@ -20,7 +20,7 @@ import org.robolectric.annotation.SQLiteMode
 class CatalogTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private val db by lazy { Room.databaseBuilder(context,Library::class.java,"catalog-test.db")
-        .addMigrations(LIBRARY_1_2,LIBRARY_2_3).allowMainThreadQueries().build() }
+        .withLibraryMigrations().allowMainThreadQueries().build() }
     private val dao get() = db.dao()
     private val root get() = context.cacheDir
     private val files by lazy { PageFiles(AtomicPageFileStore(root),dao) }
@@ -58,8 +58,12 @@ class CatalogTest {
             sqlite.execSQL("INSERT INTO pdf_text VALUES ('d','a',2,'旧版','${tokens("旧版")}')")
             sqlite.version = 2
         }
-        assertEquals(3,db.openHelper.writableDatabase.version)
+        assertEquals(4,db.openHelper.writableDatabase.version)
         runBlocking {
+            val migrated = dao.allDocs().single()
+            assertTrue(migrated.createdAt > 0 && migrated.updatedAt == migrated.createdAt)
+            assertNull(migrated.defaultBackgroundAsset)
+            assertNull(dao.pages("d").single().backgroundAssetName)
             assertEquals("旧版",dao.allFolders().single().title)
             assertTrue(dao.allDocs().single().favorite)
             assertEquals("a",dao.global("旧版").single().pageId)

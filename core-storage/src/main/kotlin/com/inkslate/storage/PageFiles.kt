@@ -6,6 +6,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+data class FirstSheet(val document: DocumentEntity,val page: PageEntity,val scene: PageScene)
+
 /**
  * Serializes the Room membership check and file operations across editor lifetimes.
  * Owned by the application repository, with no pane, scene or history fields.
@@ -14,15 +16,40 @@ import kotlinx.coroutines.sync.withLock
 class PageFiles(
     private val files: AtomicPageFileStore,
     private val dao: LibraryDao? = null,
+    private val invalidateCover: (String?) -> Unit = {},
     private val exists: suspend (String,String) -> Boolean
 ) {
-    constructor(files: AtomicPageFileStore,dao: LibraryDao) : this(files,dao,dao::exists)
+    constructor(files: AtomicPageFileStore,dao: LibraryDao,invalidateCover: (String?) -> Unit = {}) :
+        this(files,dao,invalidateCover,dao::exists)
 
     private val lock = Mutex()
     @Volatile var generation = 0L
         private set
     internal suspend fun <T> exclusive(block: suspend () -> T): T = lock.withLock { block() }
-    internal fun replaced() { generation++ }
+    internal fun replaced(single: String?) {
+        if (single == null) generation++
+        invalidateCover(single)
+    }
+
+    // Read only page one under the repository mutex. All decoding of PDF/images and
+    // thumbnail rasterization happens after this lock has been released.
+    suspend fun firstSheet(doc: String): FirstSheet? = lock.withLock {
+        val document = dao?.document(doc) ?: return null
+        val first = dao.firstPage(doc) ?: return null
+        val read = files.read(doc,first.id)
+        if (read.status == LoadStatus.DAMAGED) return null
+        FirstSheet(document,first,read.scene ?: PageScene(first.id,first.width,first.height))
+    }
+
+    /** Retire the old cover before committing a new first page. Any new reader will
+     * wait for the edit, including a failed edit whose previous content stays valid. */
+    suspend fun editPages(epoch: Long,doc: String,coverChanged: Boolean,removed: String? = null,
+                          write: suspend () -> Unit) = lock.withLock {
+        check(epoch == generation) { "旧会话已关闭" }
+        if (coverChanged) invalidateCover(doc)
+        write()
+        if (removed != null) files.deletePage(doc,removed)
+    }
 
     suspend fun index(epoch: Long,page: PageEntity,text: String) = lock.withLock {
         if (epoch == generation) dao?.indexPage(page,text)
@@ -33,8 +60,12 @@ class PageFiles(
     suspend fun save(epoch: Long,doc: String,scene: PageScene) = lock.withLock {
         check(epoch == generation) { "旧会话已关闭" }
         if (exists(doc,scene.pageId)) {
-            files.write(doc,scene)
-            dao?.syncPage(doc,scene)
+            if (dao?.firstPage(doc)?.id == scene.pageId) invalidateCover(doc)
+            // A rescue is durable only after write() has verified the separate copy.
+            // Refresh its clock/index too, then pass the original warning to PageWriter.
+            val rescued = try { files.write(doc,scene); null } catch (e: DamagedPageException) { e }
+            dao?.syncPage(doc,scene,saved=true)
+            if (rescued != null) throw rescued
         }
     }
 
@@ -65,11 +96,14 @@ class PageFiles(
     }
 
     suspend fun deletePage(doc: String,page: String,removeMetadata: suspend () -> Unit) = lock.withLock {
+        if (dao?.firstPage(doc)?.id == page) invalidateCover(doc)
         removeMetadata()
         files.deletePage(doc,page)
     }
 
     suspend fun deleteDocuments(removeMetadata: suspend () -> List<String>) = lock.withLock {
-        removeMetadata().forEach(files::deleteDocument)
+        val removed = removeMetadata()
+        removed.forEach(invalidateCover)
+        removed.forEach(files::deleteDocument)
     }
 }

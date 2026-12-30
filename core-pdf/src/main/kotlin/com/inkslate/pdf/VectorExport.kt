@@ -73,6 +73,9 @@ object VectorExport {
             PDDocument(memory()).use { output ->
                 output.version = maxOf(1.7f, input?.version ?: 0f)
                 val assets = mutableMapOf<String,PDImageXObject>()
+                fun image(name: String) = assets.getOrPut(name) {
+                    LosslessFactory.createFromImage(output,loadImage(name))
+                }
                 plan.pages.forEachIndexed { i, p ->
                     currentCoroutineContext().ensureActive()
                     val page = p.sourcePdfPageIndex?.let { retain(requireNotNull(input).getPage(it)) }
@@ -86,7 +89,7 @@ object VectorExport {
                     if (elements.isNotEmpty() || p.sourcePdfPageIndex == null) {
                         PDPageContentStream(output, page, AppendMode.APPEND, true, true).use { stream ->
                             val layer = VectorLayer(stream, box)
-                            if (p.sourcePdfPageIndex == null) layer.paper(p)
+                            if (p.sourcePdfPageIndex == null) layer.paper(p,p.backgroundAssetName?.let(::image))
                             val rich = RichVector(output,stream,box)
                             for (s in elements) {
                                 currentCoroutineContext().ensureActive()
@@ -108,14 +111,10 @@ object VectorExport {
                                             stream.restoreGraphicsState()
                                         }
                                     }
-                                    is ImageElement -> rich.image(s,assets.getOrPut(s.assetName) {
-                                        LosslessFactory.createFromImage(output,loadImage(s.assetName))
-                                    })
+                                    is ImageElement -> rich.image(s,image(s.assetName))
                                     is ExcerptCardElement -> if (s.assetName.isNotEmpty()) {
                                         val (photo,label) = s.parts()
-                                        rich.image(photo,assets.getOrPut(s.assetName) {
-                                            LosslessFactory.createFromImage(output,loadImage(s.assetName))
-                                        })
+                                        rich.image(photo,image(s.assetName))
                                         layer.begin(CARD_BAND,1f)
                                         rich.band(label)
                                         stream.restoreGraphicsState()
@@ -168,10 +167,19 @@ private class VectorLayer(private val stream: PDPageContentStream, private val b
         setNonStrokingColor(r, g, b)
     }
 
-    fun paper(page: PlannedPage) = with(stream) {
+    fun paper(page: PlannedPage,image: PDImageXObject?) = with(stream) {
         color(0xfffffefa.toInt())
         addRect(0f, 0f, page.width, page.height)
         fill()
+        if (image != null) {
+            val r = paperRect(page.width,page.height,image.width,image.height,page.backgroundMode)
+            saveGraphicsState()
+            addRect(0f,0f,page.width,page.height)
+            clip()
+            drawImage(image,r.left,page.height-r.bottom,r.width(),r.height())
+            restoreGraphicsState()
+            return@with
+        }
         setLineWidth(1f)
         color(0xffdce4e7.toInt())
         page.pattern({ x, y, a, b, red ->

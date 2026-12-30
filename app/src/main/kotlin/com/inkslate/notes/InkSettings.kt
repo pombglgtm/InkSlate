@@ -20,6 +20,7 @@ import androidx.core.content.edit
 import com.inkslate.canvas.*
 import com.inkslate.pdf.PdfNight
 import com.inkslate.pdf.PdfQuality
+import com.inkslate.storage.ShelfOrder
 import java.io.Closeable
 
 internal enum class SideAction(val title: String) {
@@ -30,6 +31,8 @@ internal enum class SideAction(val title: String) {
 internal class InkSettings(private val prefs: SharedPreferences,
                            private val penChanged: (PenBox) -> Unit = {}) : Closeable {
     private companion object {
+        const val TAP_HISTORY = "tapHistory"
+        const val ORDER = "shelfOrder"
         const val HOVER = "showStylusHover"
         const val QUALITY = "pdfQuality"
         const val NIGHT = "pdfNight"
@@ -43,6 +46,11 @@ internal class InkSettings(private val prefs: SharedPreferences,
         const val PREVIOUS = "brush.previous"
         const val FAVORITES = "favorites"
     }
+
+    private fun readOrder() = ShelfOrder.entries.find { it.name == prefs.all[ORDER] } ?: ShelfOrder.MODIFIED
+    var shelfOrder by mutableStateOf(readOrder())
+        private set
+    fun changeOrder(value: ShelfOrder) { prefs.edit { putString(ORDER,value.name) } }
 
     private fun readDock() = Dock.entries.find { it.name == prefs.all[DOCK] } ?: Dock.TOP
     private fun readNight() = PdfNight.entries.find { it.name == prefs.all[NIGHT] } ?: PdfNight.SMART
@@ -105,6 +113,11 @@ internal class InkSettings(private val prefs: SharedPreferences,
         side = value
     }
 
+    private fun readTapHistory() = prefs.all[TAP_HISTORY] as? Boolean ?: true
+    var tapHistory by mutableStateOf(readTapHistory())
+        private set
+    fun changeTapHistory(enabled: Boolean) { prefs.edit { putBoolean(TAP_HISTORY,enabled) } }
+
     private fun readHover() = prefs.all[HOVER] as? Boolean ?: false
     private fun readHold() = prefs.all[HOLD] as? Boolean ?: true
     private fun readQuality(): PdfQuality {
@@ -120,12 +133,14 @@ internal class InkSettings(private val prefs: SharedPreferences,
         private set
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == ORDER || key == null) shelfOrder = readOrder()
         if (key == DARK || key == null) dark = prefs.all[DARK] as? Boolean ?: false
         if (key == DOCK || key == null) dock = readDock()
         if (key == NIGHT || key == null) pdfNight = readNight()
         if (key == null || key == STYLUS || key == FAVORITES || key == RADIUS || key == MARKERS ||
             key.startsWith("brush.")) penChanged(readPen())
         if (key == "stylusPrimary" || key == null) side = readSide()
+        if (key == TAP_HISTORY || key == null) tapHistory = readTapHistory()
         if (key == HOVER || key == null) showHover = readHover()
         if (key == QUALITY || key == null) pdfQuality = readQuality()
         if (key == HOLD || key == null) holdToShape = readHold()
@@ -172,6 +187,11 @@ internal class InkSettings(private val prefs: SharedPreferences,
 }
 
 @Composable internal fun SettingsDialog(settings: InkSettings,close: () -> Unit) {
+    var help by rememberSaveable { mutableStateOf(false) }
+    if (help) {
+        GestureHelp { help=false }
+        return
+    }
     AlertDialog(
         onDismissRequest = close,
         title = { Text("设置") },
@@ -198,6 +218,17 @@ internal class InkSettings(private val prefs: SharedPreferences,
                     }
                     Checkbox(checked = settings.holdToShape,onCheckedChange = null)
                 }
+                Row(Modifier.fillMaxWidth().toggleable(settings.tapHistory,role=Role.Switch,
+                    onValueChange=settings::changeTapHistory).padding(vertical=10.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end=12.dp)) {
+                        Text("双指轻点撤销 / 三指轻点重做",style=MaterialTheme.typography.titleMedium)
+                        Text("关闭后仍可缩放、平移，也可用笔盒和键盘撤销或重做。",
+                            style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(settings.tapHistory,null)
+                }
+                TextButton({ help=true }) { Text("手势与快捷键说明") }
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 Text("PDF 渲染清晰度", style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary)

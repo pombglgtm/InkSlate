@@ -32,6 +32,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.inkslate.canvas.BackgroundMode
 import com.inkslate.canvas.PageTemplate
 import com.inkslate.canvas.PaperSize
 
@@ -99,7 +100,7 @@ private val paperLabels = listOf("A4","B5","16:9","自定义")
     }
 }
 
-private data class Item(val id: String,val title: String,val folder: Boolean)
+private data class Item(val id: String,val title: String,val folder: Boolean) : java.io.Serializable
 
 @Composable internal fun Shelf(model: NotebookModel) {
     val folders by model.folders.collectAsStateWithLifecycle(emptyList())
@@ -127,9 +128,12 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
         trash -> trashFolders
         else -> emptyList()
     }
+    val booksById = remember(books) { books.associateBy { it.id } }
     val children = dirs.map { Item(it.id,it.title,true) } + books.map { Item(it.id,it.title,false) }
-    val wide = currentWindowAdaptiveInfoV2().windowSizeClass.isWidthAtLeastBreakpoint(840)
-    var edit by remember { mutableStateOf<Item?>(null) }
+    val window = currentWindowAdaptiveInfoV2().windowSizeClass
+    val wide = window.isWidthAtLeastBreakpoint(840)
+    val compact = !window.isWidthAtLeastBreakpoint(600)
+    var edit by rememberSaveable { mutableStateOf<Item?>(null) }
     var remove by remember { mutableStateOf<Item?>(null) }
     BackHandler(current != null) { model.folder = current?.parentId }
     CatalogDialogs(model,state)
@@ -152,7 +156,7 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
             }
             model.desk?.takeIf { it.order.isNotEmpty() }?.let { TabBar(it,Modifier.fillMaxWidth()) }
             OutlinedTextField(state.query,{ state.query=it.take(128) },modifier=Modifier.fillMaxWidth(),singleLine=true,
-                placeholder={ Text("全库搜索 · 标题、标签、文本框、PDF 原文") },
+                placeholder={ Text(if (compact) "搜索标题、标签、正文" else "全库搜索 · 标题、标签、文本框、PDF 原文",maxLines=1,overflow=TextOverflow.Ellipsis) },
                 leadingIcon={ Icon(Icons.Default.Search,null) },
                 trailingIcon={ if (state.query.isNotEmpty()) Action(Icons.Default.Close,"清空搜索") { state.query="" } })
             Spacer(Modifier.height(14.dp))
@@ -161,11 +165,17 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     if (current != null) Action(Icons.AutoMirrored.Filled.ArrowBack,"上一级") { model.folder=current.parentId }
                     Text(current?.title ?: state.tag?.title ?: state.category.label,Modifier.weight(1f),
-                        style=MaterialTheme.typography.headlineSmall,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        style=if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall,
+                        maxLines=1,overflow=TextOverflow.Ellipsis)
+                    if (!trash) ShelfOrdering(model.settings)
                     if (trash) TextButton({ state.emptyTrash=true },enabled=children.isNotEmpty()) { Text("清空回收站") }
                     if (normal) {
                         Action(Icons.Default.CreateNewFolder,"新建文件夹") { edit=Item("","",true) }
-                        Button(onClick={edit=Item("","",false)}) { Icon(Icons.Default.Add,null); Text("新笔记") }
+                        Button(onClick={edit=Item("","",false)},
+                            contentPadding=if (compact) PaddingValues(horizontal=14.dp) else ButtonDefaults.ContentPadding) {
+                            if (!compact || current == null) Icon(Icons.Default.Add,null)
+                            Text("新笔记",maxLines=1)
+                        }
                     }
                 }
                 Spacer(Modifier.height(18.dp))
@@ -177,34 +187,19 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
                         OutlinedButton(onClick={edit=Item("","",false)}) { Text("新建笔记本") }
                     }
                 }
-                LazyVerticalGrid(GridCells.Adaptive(if (wide) 216.dp else 160.dp),
+                LazyVerticalGrid(GridCells.Adaptive(if (wide) 216.dp else 148.dp),
                     horizontalArrangement=Arrangement.spacedBy(16.dp),verticalArrangement=Arrangement.spacedBy(18.dp),
                     contentPadding=PaddingValues(bottom=28.dp)) {
                     items(children,key={it.id}) { item ->
                         var menu by remember { mutableStateOf(false) }
-                        val doc = books.firstOrNull { it.id == item.id }
+                        val doc = booksById[item.id]
                         ElevatedCard(onClick={ if (trash) menu=true else if (item.folder) model.folder=item.id else doc?.let(model::open) },
                             shape=RoundedCornerShape(16.dp)) {
-                            if (!item.folder) {
-                                val shades = listOf(0xff234e59,0xff42567c,0xff7e4a43,0xff645074)
-                                Box(Modifier.fillMaxWidth().height(142.dp).background(Color(shades[item.id.first().code%4]))) {
-                                    Box(Modifier.padding(start=14.dp).width(2.dp).fillMaxHeight().background(Color.White.copy(alpha=.24f)))
-                                    Column(Modifier.padding(start=32.dp,top=22.dp,end=12.dp)) {
-                                        Text(item.title,style=MaterialTheme.typography.titleLarge,color=Color.White,
-                                            maxLines=2,overflow=TextOverflow.Ellipsis)
-                                        Spacer(Modifier.height(16.dp))
-                                        Text(when (doc?.type) {
-                                            PDF_DOCUMENT -> "PDF · ${counts[doc.id] ?: "…"} 页"
-                                            INFINITE_CANVAS -> "无限画布"
-                                            else -> doc?.paperSize?.replace("RATIO_16_9","16:9")?.replace("CUSTOM","自定义").orEmpty()
-                                        },
-                                            color=Color.White.copy(alpha=.7f))
-                                    }
-                                }
-                            }
+                            if (doc != null) ShelfCover(model.host.covers,doc,counts[doc.id])
                             Row(Modifier.fillMaxWidth().padding(start=12.dp),verticalAlignment=Alignment.CenterVertically) {
                                 if (item.folder) Icon(Icons.Default.Folder,null,Modifier.padding(end=8.dp),tint=MaterialTheme.colorScheme.primary)
-                                Text(item.title,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
+                                Text(item.title,Modifier.weight(1f).padding(end=4.dp),
+                                    maxLines=2,overflow=TextOverflow.Ellipsis)
                                 if (!trash && doc != null) Action(if (doc.favorite) Icons.Default.Star else Icons.Default.StarBorder,
                                     if (doc.favorite) "取消收藏" else "加入收藏夹",doc.favorite) {
                                     model.action { model.catalog.favorite(doc.id,!doc.favorite) }
@@ -243,10 +238,19 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
         var width by rememberSaveable { mutableStateOf("900") }
         var height by rememberSaveable { mutableStateOf("1200") }
         var infinite by rememberSaveable { mutableStateOf(false) }
+        var picking by rememberSaveable { mutableStateOf(false) }
+        var background by rememberSaveable { mutableStateOf<String?>(null) }
+        var mode by rememberSaveable { mutableStateOf(BackgroundMode.FILL) }
+        var inherit by rememberSaveable { mutableStateOf(true) }
         val custom = !infinite && paper == PaperSize.CUSTOM
         val w = if (custom) width.toIntOrNull() ?: 0 else paper.width
         val h = if (custom) height.toIntOrNull() ?: 0 else paper.height
-        AlertDialog(onDismissRequest={edit=null},title={Text(if (!create) "重命名" else if (item.folder) "新建文件夹" else "新建笔记本")},
+        if (picking) PaperPicker(model,w.coerceIn(200,4096).toFloat(),h.coerceIn(200,4096).toFloat(),
+            true,background,mode,{ picking=false },{ name -> if (name == background) background=null }) { name,layout,_ ->
+            background = name
+            mode = layout
+            picking = false
+        } else AlertDialog(onDismissRequest={edit=null},title={Text(if (!create) "重命名" else if (item.folder) "新建文件夹" else "新建笔记本")},
             text={
                 Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(title,{title=it.take(80)},label={Text("名称")},singleLine=true)
@@ -255,6 +259,7 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
                             FilterChip(!infinite,{infinite=false},{Text("分页笔记本")})
                             FilterChip(infinite,{
                                 infinite=true
+                                background=null
                                 if (template==PageTemplate.CORNELL) template=PageTemplate.DOTTED
                             },{Text("无限画布")})
                         }
@@ -272,17 +277,33 @@ private data class Item(val id: String,val title: String,val folder: Boolean)
                         Text("模板")
                         Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                             PageTemplate.entries.filterNot { infinite && it==PageTemplate.CORNELL }.forEach {
-                                FilterChip(template==it,{template=it},{Text(templateLabels[it.ordinal])})
+                                FilterChip(background == null && template==it,{template=it; background=null},{Text(templateLabels[it.ordinal])})
+                            }
+                        }
+                        if (!infinite) {
+                            OutlinedButton({ picking=true },enabled=!model.busy) {
+                                Icon(Icons.Default.Image,null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("自定义底图")
+                            }
+                            if (background != null) {
+                                Text("已选底图 · ${mode.label}",style=MaterialTheme.typography.bodyMedium)
+                                Row(Modifier.fillMaxWidth().clickable { inherit = !inherit },
+                                    verticalAlignment=Alignment.CenterVertically) {
+                                    Checkbox(inherit,null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("新页沿用此底图")
+                                }
                             }
                         }
                     }
                 }
             },confirmButton={
-                TextButton(enabled=title.isNotBlank() && w in 200..4096 && h in 200..4096,onClick={
+                TextButton(enabled=!model.busy && title.isNotBlank() && w in 200..4096 && h in 200..4096,onClick={
                     when {
                         !create -> model.rename(item.id,title.trim(),item.folder)
                         item.folder -> model.newFolder(title.trim())
-                        else -> model.create(title.trim(),paper,w.toFloat(),h.toFloat(),template,infinite)
+                        else -> model.create(title.trim(),paper,w.toFloat(),h.toFloat(),template,infinite,background,mode,inherit)
                     }
                     edit=null
                 }) {Text("确定")}

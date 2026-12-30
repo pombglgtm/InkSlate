@@ -441,6 +441,38 @@ class WorkspaceTest {
         }
     }
 
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun importingPdfAndCreatingAnExcerptUseStoredClocksAndKeepTheSourceReadOnly() {
+        val input = app.cacheDir.resolve("source-test.pdf")
+        PDDocument().use { pdf ->
+            pdf.addPage(PDPage(PDRectangle(600f,800f)))
+            pdf.save(input)
+        }
+        home.importPdf(android.net.Uri.fromFile(input))
+        settled()
+        assertNull(home.message)
+        val reader = active
+        val original = reader.book!!
+        assertEquals(PDF_DOCUMENT,original.type)
+        assertTrue(original.createdAt > 0)
+        assertEquals(original.createdAt,original.updatedAt)
+        assertEquals(original,runBlocking { dao.document(original.id) })
+        space.captured(reader,reader.pages.first(),Bounds(.1f,.2f,.7f,.6f))
+        space.createNote(checkNotNull(space.capture))
+        settled()
+        assertTrue(home.message,space.paired)
+        val target = space.visible.single { it !== reader }
+        val note = target.book!!
+        val saved = runBlocking { dao.document(note.id)!! }
+        assertTrue(note.createdAt > 0)
+        assertEquals(note.createdAt,saved.createdAt)
+        assertTrue(saved.updatedAt > note.createdAt)
+        val card = target.active!!.scene.cards.single()
+        assertEquals(original.id,card.sourceDocId)
+        assertTrue(app.filesDir.resolve("documents/${note.id}/assets/${card.assetName}").isFile)
+        assertEquals(original,runBlocking { dao.document(original.id) })
+    }
+
     private fun openPdf(): NotebookModel {
         val doc = DocumentEntity("reader",null,"Lecture","PDF",600f,800f,"BLANK",PDF_DOCUMENT)
         val folder = app.filesDir.resolve("documents/reader").apply { mkdirs() }
@@ -712,6 +744,69 @@ class WorkspaceTest {
     private fun key(code: Int,meta: Int=0,text: Boolean=false) =
         active.shortcut(KeyEvent(0,10,KeyEvent.ACTION_DOWN,code,0,meta),text)
 
+    @Test fun multiTapHistoryCanBeDisabledAcrossBothPanesWithoutDisablingZoomPanKeysOrButtons() {
+        val (a,b) = split()
+        space.focus(a)
+        val pen = a.active!!
+        a.edit { add(TextElement("x",Bounds(0f,0f,80f,40f),Color.BLUE,0,"test")) }
+        val original = pen.scene
+        val two = ACTION_POINTER_DOWN or (1 shl ACTION_POINTER_INDEX_SHIFT)
+        val upTwo = ACTION_POINTER_UP or (1 shl ACTION_POINTER_INDEX_SHIFT)
+        val prefs = app.getSharedPreferences("pens",0)
+        InkViewHarness(a,lifecycle=a.life).use { h ->
+            h.current.present()
+            h.advance()
+            fun tap(at:Long,count:Int) {
+                val p = 300f to 360f
+                val q = 390f to 360f
+                val r = 480f to 360f
+                h.event(at,ACTION_DOWN,false,p)
+                h.event(at+10,two,false,p,q)
+                if (count==3) {
+                    h.event(at+20,ACTION_POINTER_DOWN or (2 shl ACTION_POINTER_INDEX_SHIFT),false,p,q,r)
+                    h.event(at+30,ACTION_POINTER_UP or (2 shl ACTION_POINTER_INDEX_SHIFT),false,p,q,r)
+                }
+                h.event(at+40,upTwo,false,p,q)
+                h.event(at+50,ACTION_UP,false,p)
+            }
+            tap(1000,2)
+            assertTrue(pen.scene.elements.isEmpty())
+            tap(1200,3)
+            assertEquals(original,pen.scene)
+            assertTrue(a.settings.tapHistory && b.settings.tapHistory)
+            b.settings.changeTapHistory(false)
+            h.advance()
+            assertFalse(a.settings.tapHistory || b.settings.tapHistory || home.settings.tapHistory)
+            InkSettings(prefs).use { assertFalse(it.tapHistory) }
+            tap(1400,2)
+            assertEquals("disabled two-finger undo",original,pen.scene)
+            assertTrue(key(KeyEvent.KEYCODE_Z,KeyEvent.META_CTRL_ON))
+            assertTrue(pen.scene.elements.isEmpty())
+            tap(1600,3)
+            assertTrue("disabled three-finger redo",pen.scene.elements.isEmpty())
+            assertTrue(key(KeyEvent.KEYCODE_Y,KeyEvent.META_CTRL_ON))
+            assertEquals(original,pen.scene)
+            val before = pen.viewport.scale
+            h.pinch(1800)
+            assertTrue(pen.viewport.scale > before*2)
+            val offset = pen.viewport.offset
+            h.event(2100,ACTION_DOWN,false,360f to 300f)
+            h.event(2110,two,false,360f to 300f,420f to 300f)
+            h.event(2120,ACTION_MOVE,false,260f to 240f,320f to 240f)
+            h.event(2130,upTwo,false,260f to 240f,320f to 240f)
+            h.event(2140,ACTION_UP,false,260f to 240f)
+            assertNotEquals(offset,pen.viewport.offset)
+            assertEquals(original,pen.scene)
+            assertTrue(b.active!!.scene.elements.isEmpty())
+        }
+        ComposePanel { Editor(a,a.book!!,a.life) {} }.use { ui ->
+            ui.click("撤销")
+            assertTrue(pen.scene.elements.isEmpty())
+            ui.click("重做")
+            assertEquals(original,pen.scene)
+        }
+    }
+
     @Test fun keyboardRoutesToFocusAndLeavesTextEntryAlone() {
         val (a,b) = split()
         space.focus(a)
@@ -883,6 +978,21 @@ class WorkspaceTest {
             panel.idle()
             assertFalse(space.paired)
             panel.inkView()
+        }
+    }
+
+    @Test fun delayedEraserPressPreservesTheLatestRadiusAndFilterFromTheOtherPane() {
+        val (a,b) = split()
+        space.focus(a)
+        val before = a.active!!.tools
+        ComposePanel { EraserButton(a,before,EraseMode.STROKE) }.use { ui ->
+            b.setTools(b.active!!.tools.copy(highlighterOnly=true,eraserRadius=31f))
+            ui.idle()
+            val latest = a.active!!.tools
+            assertEquals(31f,latest.eraserRadius,0f)
+            assertTrue(latest.highlighterOnly)
+            ui.click("整笔擦除")
+            assertEquals(latest.copy(tool=Tool.ERASER,eraser=EraseMode.STROKE),a.active!!.tools)
         }
     }
 

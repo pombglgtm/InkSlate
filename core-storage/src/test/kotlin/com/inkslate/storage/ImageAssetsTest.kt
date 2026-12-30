@@ -121,6 +121,40 @@ class ImageAssetsTest {
         assertTrue(Color.blue(bitmap.getPixel(10,90)) > 240)
     }
 
+    @Test fun templateCopiesSurviveDeletingTheReusableOriginalWithoutReencoding() = runBlocking {
+        val catalog = PaperTemplates(root)
+        val file = catalog.import { image(4096,512,Bitmap.CompressFormat.PNG).inputStream() }
+        assertEquals(2048,file.width)
+        assertEquals(256,file.height)
+        assertEquals(listOf(file.name),PaperTemplates(root).names())
+        val preview = catalog.preview(file.name)
+        assertTrue(preview.width in 80..480)
+        val png = root.resolve("paper-templates/${file.name}").readBytes()
+        val first = catalog.copyToDocument(file.name,"book")
+        assertEquals(first,catalog.copyToDocument(file.name,"book"))
+        val second = catalog.copyToDocument(file.name,"other")
+        assertTrue(first.matches(Regex("[A-Za-z0-9_-]{1,120}[.]png")))
+        assertEquals(listOf(first),folder.list()!!.toList())
+        for (path in listOf("../x.png","a/b.png","C:/x.png")) {
+            assertTrue(runCatching { catalog.copyToDocument(path,"book") }.isFailure)
+            assertTrue(runCatching { catalog.delete(path) }.isFailure)
+        }
+        assertTrue(runCatching { catalog.copyToDocument(file.name,"../escape") }.isFailure)
+        catalog.delete(file.name)
+        assertTrue(catalog.names().isEmpty())
+        assertFalse(preview.isRecycled)
+        assertTrue(runCatching { catalog.copyToDocument(file.name,"book") }.isFailure)
+        assertArrayEquals(png,folder.resolve(first).readBytes())
+        assertArrayEquals(png,root.resolve("documents/other/assets/$second").readBytes())
+        assertEquals(Color.BLUE,files.read(first).getPixel(1800,20))
+        assertTrue(runCatching { catalog.import { byteArrayOf(1,2).inputStream() } }.isFailure)
+        assertTrue(root.resolve("paper-templates").list()!!.isEmpty())
+        val evidence = java.io.File("../build/reports/polish-w3/samples/storage").apply { mkdirs() }
+        evidence.resolve("template-original.png").writeBytes(png)
+        folder.resolve(first).copyTo(evidence.resolve("private-after-delete.png"),overwrite=true)
+        Unit
+    }
+
     @Test fun invalidOrInterruptedInputNeverPublishesAndKeepsExistingAsset() = runBlocking {
         val bytes = image(40,20,Bitmap.CompressFormat.PNG)
         val saved = files.import { bytes.inputStream() }

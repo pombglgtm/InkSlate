@@ -18,12 +18,12 @@ internal const val PAGED_NOTEBOOK = "PAGED_NOTEBOOK"
 internal const val INFINITE_CANVAS = "INFINITE_CANVAS"
 
 internal fun PageEntity.planned() =
-    PlannedPage(id, sourcePdfPageIndex, width, height, PageTemplate.valueOf(template))
+    PlannedPage(id, sourcePdfPageIndex, width, height, PageTemplate.valueOf(template), backgroundAssetName, backgroundMode)
 
 internal fun List<PageEntity>.plan() = DocumentPagePlan(map(PageEntity::planned))
 
 internal fun PlannedPage.entity(doc: String, index: Int) =
-    PageEntity(pageId, doc, index, width, height, template.name, sourcePdfPageIndex)
+    PageEntity(pageId, doc, index, width, height, template.name, sourcePdfPageIndex, backgroundAssetName, backgroundMode)
 
 internal class PdfSession(private val dao: LibraryDao, val source: File, private val doc: String,
     memory: PdfMemory, private val files: PageFiles) : Closeable {
@@ -104,8 +104,8 @@ internal suspend fun InkApplication.importDocument(
         val rows = sizes.mapIndexed { i, box ->
             PageEntity(UUID.randomUUID().toString(), doc.id, i, box.width, box.height, doc.defaultTemplate, i)
         }
+        // Nothing fallible after the Room commit. SourcePdf owns the file until this returns.
         library.dao().importPdf(doc, rows)
-        doc
     }
 }
 

@@ -47,6 +47,7 @@ enum class PaperSize(val width: Int, val height: Int) {
     A4(840,1188), B5(704,1000), RATIO_16_9(1280,720), CUSTOM(900,1200)
 }
 enum class PageTemplate { BLANK, RULED, DOTTED, GRID, CORNELL }
+@Serializable enum class BackgroundMode { FILL, FIT }
 @Serializable enum class BrushType { FOUNTAIN_PEN, BALLPOINT, HIGHLIGHTER, DASHED, LASER }
 
 const val WORLD_LIMIT = 1e7f

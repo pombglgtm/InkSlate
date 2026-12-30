@@ -329,7 +329,10 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
     Box {
         Action(if (whole) Icons.AutoMirrored.Filled.Backspace else Icons.Default.ContentCut,
             if (whole) "整笔擦除" else "精准切分擦除",selected,caption=if (whole) "整笔擦" else "切分擦") {
-            if (selected) open = true else model.setTools(tools.copy(tool=Tool.ERASER,eraser=mode))
+            model.active?.tools?.let { current ->
+                if (current.tool == Tool.ERASER && current.eraser == mode) open = true
+                else model.setTools(current.copy(tool=Tool.ERASER,eraser=mode))
+            }
         }
         if (tools.highlighterOnly) Badge(Modifier.align(Alignment.TopEnd)) { Text("荧") }
         DropdownMenu(open,{ open=false }) {
@@ -346,7 +349,7 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                 Slider(slider,{ slider.value=it; setRadius(it) },
                     modifier=Modifier.fillMaxWidth().semantics { contentDescription="橡皮半径" })
                 Row(Modifier.fillMaxWidth().heightIn(min=48.dp).toggleable(tools.highlighterOnly,role=Role.Switch) {
-                    model.setTools(tools.copy(highlighterOnly=it))
+                    enabled -> model.active?.tools?.let { model.setTools(it.copy(highlighterOnly=enabled)) }
                 },verticalAlignment=Alignment.CenterVertically) {
                     Text("仅擦荧光笔",Modifier.weight(1f))
                     Switch(tools.highlighterOnly,null)

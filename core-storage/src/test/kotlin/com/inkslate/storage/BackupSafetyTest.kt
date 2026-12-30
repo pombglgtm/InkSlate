@@ -21,15 +21,15 @@ import org.robolectric.annotation.*
 class BackupSafetyTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private val root = Files.createTempDirectory("isolated-restore").toFile()
-    private fun open() = Room.databaseBuilder(context,Library::class.java,"isolated.db").allowMainThreadQueries().build()
+    private fun open() = Room.databaseBuilder(context,Library::class.java,"isolated.db").withLibraryMigrations().allowMainThreadQueries().build()
     private var db = open()
     private val dao get() = db.dao()
     private val files = PageFiles(AtomicPageFileStore(root),dao)
     private fun archive(limits: ArchiveLimits=ArchiveLimits(),hook: (String)->Unit={}) =
         LibraryBackup(root,db,files,{ _,_,_ -> error("no PDF in fixture") },limits,hook)
-    private val document = DocumentEntity("d",null,"import","A4",600f,800f,"BLANK")
+    private var document = DocumentEntity("d",null,"import","A4",600f,800f,"BLANK")
     private val page = PageEntity("p","d",0,600f,800f,"BLANK")
-    private val original = document.copy(title="protected")
+    private lateinit var original: DocumentEntity
     private val bin = root.resolve("documents/d/pages/p.bin")
     private fun scene(value: String) = PageScene("p",600f,800f,listOf(TextElement("t",Bounds(5f,6f,80f,60f),1,0,value)))
     private val zip = root.resolve("fixture.zip")
@@ -38,9 +38,14 @@ class BackupSafetyTest {
     @Before fun setup() = runBlocking {
         dao.create(document,page)
         files.save("d",scene("import"))
+        document = checkNotNull(dao.document("d"))
+        assertTrue(document.createdAt > 0 && document.updatedAt > document.createdAt)
         archive().export(zip)
-        dao.updateDoc(original)
+        dao.renameDocument("d","protected")
         files.save("d",scene("protected"))
+        original = checkNotNull(dao.document("d"))
+        assertTrue(original.updatedAt > document.updatedAt)
+        assertEquals(document.copy(title="protected",updatedAt=original.updatedAt),original)
         bytes = bin.readBytes()
     }
     @After fun close() { db.close(); root.deleteRecursively() }

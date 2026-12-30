@@ -843,6 +843,34 @@ class NotebookNavigationTest {
 
     @Test @Config(qualifiers="w480dp-h800dp-mdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun accessibilityCanSetPageAfterAnInterruptedPressThatNeverStartedDragging() {
+        ComposePanel { PagePosition(model,model.life::finishInput) }.use { ui ->
+            ui.click("1 / 8")
+            val root = ShadowDialog.getLatestDialog()!!.window!!.decorView as android.view.ViewGroup
+            val host = root.descendants.filterIsInstance<ViewRootForTest>().first()
+            host.measureAndLayoutForTest()
+            host.updateSemanticsForTest()
+            fun nodes(n: SemanticsNode): List<SemanticsNode> = listOf(n)+n.children.flatMap(::nodes)
+            val point = nodes(host.semanticsOwner.rootSemanticsNode).single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("快速定位页码")==true
+            }.touchBoundsInRoot.center
+            val now = android.os.SystemClock.uptimeMillis()
+            for (action in listOf(ACTION_DOWN,ACTION_CANCEL)) {
+                val event = android.view.MotionEvent.obtain(now,now,action,point.x,point.y,0)
+                try { host.view.dispatchTouchEvent(event) } finally { event.recycle() }
+                ui.idle()
+            }
+            assertEquals(0,model.completedJumps)
+            assertTrue(model.rich!!.pagePicker)
+            ui.edit { ui.label("快速定位页码")[SemanticsActions.SetProgress].action!!(6f) }
+            assertFalse(model.rich!!.pagePicker)
+            await { !model.busy && model.index==5 }
+            assertEquals(1,model.completedJumps)
+        }
+    }
+
+    @Test @Config(qualifiers="w480dp-h800dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun realSliderPreviewsWithoutJumpingAndCommitsOnceOnUpButNeverOnCancel() {
         ComposePanel { PagePosition(model,model.life::finishInput) }.use { ui ->
             ui.click("1 / 8")

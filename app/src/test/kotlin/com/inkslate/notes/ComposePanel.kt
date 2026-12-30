@@ -44,6 +44,7 @@ internal class ComposePanel(content: @Composable () -> Unit) : AutoCloseable {
 
     private fun nodes(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::nodes)
 
+    val activity get() = screen.get()
     val root get() = screen.get().window.decorView as ViewGroup
     fun windowFocus(focused: Boolean) { screen.windowFocusChanged(focused); idle() }
     fun inkViews() = root.descendants.filterIsInstance<InkView>().toList()

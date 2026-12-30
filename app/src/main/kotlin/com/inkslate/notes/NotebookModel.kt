@@ -23,10 +23,30 @@ class InkApplication : Application() {
         SourcePdf.initialize(this)
     }
     val library by lazy { Room.databaseBuilder(this,Library::class.java,"library.db")
-        .addMigrations(LIBRARY_1_2,LIBRARY_2_3).build().also { db ->
-            if (File(filesDir,"restore.journal").exists()) runBlocking(Dispatchers.IO) { recoverLibrary(filesDir,db) }
+        .withLibraryMigrations().build().also { db ->
+            if (File(filesDir,"restore.journal").exists()) runBlocking(Dispatchers.IO) {
+                covers.invalidate(null)
+                recoverLibrary(filesDir,db)
+            }
         } }
-    val store by lazy { PageFiles(AtomicPageFileStore(filesDir),library.dao()) }
+    val templates by lazy { PaperTemplates(filesDir) }
+    internal val covers by lazy {
+        ShelfCovers({ File(cacheDir,"shelf-v4") },
+            recovery={ getSharedPreferences("cover-recovery",MODE_PRIVATE) },render=::renderCover)
+    }
+    val store by lazy { PageFiles(AtomicPageFileStore(filesDir),library.dao(),covers::invalidate) }
+
+    private suspend fun renderCover(doc: String): android.graphics.Bitmap? {
+        val (book,row,scene) = store.firstSheet(doc) ?: return null
+        val board = book.type == INFINITE_CANVAS
+        val fitted = if (board) InfiniteCanvas.export(scene) else scene
+        val content = fitted ?: scene
+        val plan = row.planned().copy(width=content.width,height=content.height,
+            template=if (fitted == null) PageTemplate.GRID else PageTemplate.valueOf(row.template))
+        val source = row.sourcePdfPageIndex?.let { File(filesDir,"documents/$doc/source.pdf") }
+        val assets = ImageAssets(filesDir,doc)
+        return thumbnail(plan,content,null,source) { assets.read(it,320) }
+    }
 }
 
 class NotebookModel(app: Application) : AndroidViewModel(app) {
@@ -70,7 +90,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
 
     val folders = dao.folders()
-    val notebooks = dao.notebooks()
+    val notebooks by derivedStateOf { dao.notebooks(settings.shelfOrder) }
     var folder by mutableStateOf<String?>(null)
     var book by mutableStateOf<DocumentEntity?>(null)
         private set
@@ -302,12 +322,22 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun page(doc: DocumentEntity,number: Int) =
-        PageEntity(id(),doc.id,number,doc.width,doc.height,doc.defaultTemplate)
-    fun create(title: String,paper: PaperSize,w: Float,h: Float,template: PageTemplate,infinite: Boolean=false) = action {
-        val doc = DocumentEntity(id(),folder,title,paper.name,w,h,template.name,
-            if (infinite) INFINITE_CANVAS else PAGED_NOTEBOOK)
-        dao.create(doc,page(doc,0))
-        enter(doc)
+        PageEntity(id(),doc.id,number,doc.width,doc.height,doc.defaultTemplate,
+            backgroundAssetName=doc.defaultBackgroundAsset,backgroundMode=doc.defaultBackgroundMode)
+
+    fun create(title: String,paper: PaperSize,w: Float,h: Float,template: PageTemplate,infinite: Boolean=false,
+               background: String?=null,mode: BackgroundMode=BackgroundMode.FILL,inherit: Boolean=true) = action {
+        val docId = id()
+        val parent = folder
+        val asset = background?.takeUnless { infinite }?.let { host.templates.copyToDocument(it,docId) }
+        val layout = if (asset == null) BackgroundMode.FILL else mode
+        val paperType = if (asset == null) template.name else PageTemplate.BLANK.name
+        val doc = DocumentEntity(docId,parent,title,paper.name,w,h,paperType,
+            if (infinite) INFINITE_CANVAS else PAGED_NOTEBOOK,
+            defaultBackgroundAsset=asset?.takeIf { inherit },
+            defaultBackgroundMode=if (inherit) layout else BackgroundMode.FILL)
+        dao.create(doc,page(doc,0).copy(backgroundAssetName=asset,backgroundMode=layout))
+        enter(checkNotNull(dao.document(doc.id)))
     }
     fun open(doc: DocumentEntity) = action { enter(doc) }
     internal suspend fun enter(doc: DocumentEntity) {
@@ -368,13 +398,16 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
     fun addPage() {
         val current = book ?: return
-        insertPage(pages.size, PageTemplate.valueOf(current.defaultTemplate))
+        insertPage(pages.size, PageTemplate.valueOf(current.defaultTemplate), inherit=true)
     }
 
-    fun insertPage(at: Int, template: PageTemplate, referenceIndex: Int = pages.lastIndex) = action {
+    fun insertPage(at: Int, template: PageTemplate, referenceIndex: Int = pages.lastIndex,
+                   inherit: Boolean = false) = action {
         if (infinite) return@action
         val reference = pages[referenceIndex]
-        val draft = PlannedPage(id(), null, reference.width, reference.height, template)
+        val defaults = book?.takeIf { inherit }
+        val draft = PlannedPage(id(), null, reference.width, reference.height, template,
+            defaults?.defaultBackgroundAsset,defaults?.defaultBackgroundMode ?: BackgroundMode.FILL)
         changePages(pages.plan().insert(at, draft), at)
     }
 
@@ -396,11 +429,12 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         var cleanupError: Exception? = null
         val after = withContext(Dispatchers.IO + NonCancellable) {
             val next = plan.pages.mapIndexed { i, p -> p.entity(doc, i) }
-            if (removed == null) dao.applyPlan(doc, before, next)
-            else try {
-                host.store.deletePage(doc, removed) { dao.applyPlan(doc, before, next) }
+            try {
+                host.store.editPages(epoch,doc,before.first().id != next.first().id,removed) {
+                    dao.applyPlan(doc,before,next)
+                }
             } catch (e: Exception) {
-                if (dao.exists(doc, removed)) throw e
+                if (removed == null || dao.exists(doc, removed)) throw e
                 cleanupError = e
             }
             next
@@ -411,11 +445,29 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         cleanupError?.let { message = "页面已删除，文件清理失败 · ${it.message}" }
     }
 
-    fun template(template: PageTemplate) = action {
+    fun template(template: PageTemplate,scope: PaperScope = PaperScope.PAGE) =
+        applyPaper(pages.getOrNull(index)?.id,template,null,BackgroundMode.FILL,scope)
+
+    fun customPaper(pageId: String,name: String,mode: BackgroundMode,scope: PaperScope) =
+        applyPaper(pageId,PageTemplate.BLANK,name,mode,scope)
+
+    private fun applyPaper(pageId: String?,template: PageTemplate,name: String?,mode: BackgroundMode,scope: PaperScope) = action {
         val page = pages.getOrNull(index) ?: return@action
-        if (page.sourcePdfPageIndex != null) return@action
-        dao.setTemplate(page.id,template.name)
-        pages = pages.map { if (it.id == page.id) it.copy(template=template.name) else it }
+        if (page.id != pageId || page.sourcePdfPageIndex != null || infinite && name != null) return@action
+        val doc = page.documentId
+        val asset = name?.let { host.templates.copyToDocument(it,doc) }
+        if (host.store.generation != epoch || pages.getOrNull(index) != page) return@action
+        val first = pages.first()
+        val changesFirst = (scope == PaperScope.ALL || first.id == page.id) && first.sourcePdfPageIndex == null &&
+            (first.template != template.name || first.backgroundAssetName != asset || first.backgroundMode != mode)
+        withContext(Dispatchers.IO) {
+            host.store.editPages(epoch,doc,changesFirst) { dao.setPaper(page.id,template.name,asset,mode,scope) }
+        }
+        val rows = dao.pages(doc)
+        val current = checkNotNull(dao.document(doc))
+        if (book?.id != doc) return@action
+        book = current
+        pages = rows
         refresh()
     }
     private fun navigationFailed(reason: String) {

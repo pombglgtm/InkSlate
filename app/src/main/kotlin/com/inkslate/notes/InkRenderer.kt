@@ -16,7 +16,8 @@ internal data class Sheet(val pane: DocumentPaneSession?,val transform: Viewport
     val pdf: PdfTiles? = null, val keys: List<PdfRasterKey> = emptyList(),
     val infinite: Boolean = false, val images: SceneImages? = null, val selectedBox: BoxElement? = null,
     val hiddenId: String? = null,val crop: CropMode? = null,
-    val pose: SelectionFrame? = null,val hiddenIds: Set<String> = emptySet(),val density: Float = 1f)
+    val pose: SelectionFrame? = null,val hiddenIds: Set<String> = emptySet(),val density: Float = 1f,
+    val backgroundAssetName: String? = null,val backgroundMode: BackgroundMode = BackgroundMode.FILL)
 internal data class Frame(val sheets: List<Sheet>,val dark: Boolean,val revision: Int,
                           val night: PdfNight = PdfNight.SMART) {
     fun darkInk(sheet: Sheet) = dark && (sheet.pdf == null || night == PdfNight.SMART)
@@ -41,6 +42,7 @@ internal class InkRenderer(
     private val recorded = ArrayDeque<Long>()
     private val direct = Executor { it.run() }
     val front = FrontGeometry()
+    private val background = PaperDrawing()
     /** Draw PDF pixels before entering the world-space transform used by ink and selection. */
     private val nightFilter by lazy(LazyThreadSafetyMode.NONE) { ColorMatrixColorFilter(pdfNightMatrix()) }
     private val dimFilter by lazy(LazyThreadSafetyMode.NONE) {
@@ -129,6 +131,12 @@ internal class InkRenderer(
 
     private fun paper(canvas: Canvas,sheet: Sheet,visible: Bounds,dark: Boolean) {
         canvas.drawColor(if (dark) 0xff22282f.toInt() else 0xfffffefa.toInt())
+        sheet.backgroundAssetName?.let { name ->
+            sheet.images?.get(name)?.let {
+                background.draw(canvas,sheet.width,sheet.height,it,sheet.backgroundMode,dark)
+            }
+            return
+        }
         paint.reset()
         paint.color = if (dark) 0xff3c4953.toInt() else 0xffdce4e7.toInt()
         paint.strokeWidth = 1f

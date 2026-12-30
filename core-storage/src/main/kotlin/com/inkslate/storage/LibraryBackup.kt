@@ -13,7 +13,12 @@ typealias ExtractPdf = suspend (File,List<PageEntity>,suspend (PageEntity,String
 
 private fun PageEntity.path() = "documents/$documentId/pages/$id.bin"
 private fun source(id: String) = "documents/$id/source.pdf"
-private fun PageScene.assets(doc: String) = images.map { "documents/$doc/assets/${it.assetName}" }
+private fun PageScene.assets(doc: String) = images.map { assetPath(doc,it.assetName) }
+
+private fun backgrounds(docs: List<DocumentEntity>, pages: List<PageEntity>) = buildSet {
+    for (d in docs) d.defaultBackgroundAsset?.let { add(assetPath(d.id,it)) }
+    for (p in pages) p.backgroundAssetName?.let { add(assetPath(p.documentId,it)) }
+}
 private fun File.scene(row: PageEntity): PageScene {
     val scene = PageCodec.decode(safeEntry(row.path()).readBytes())
     require(scene.pageId == row.id && scene.width == row.width && scene.height == row.height)
@@ -39,7 +44,8 @@ class LibraryBackup(
                 val labels = assignments.map { it.tagId }.toSet()
                 val type = if (single == null) BackupType.FULL_LIBRARY else BackupType.SINGLE_DOCUMENT
                 val store = AtomicPageFileStore(root)
-                val assets = mutableSetOf<String>()
+                val papers = backgrounds(docs,pages)
+                val assets = papers.toMutableSet()
                 val links = mutableListOf<ExcerptLinkEntity>()
                 val external = mutableMapOf<String,String>()
                 ZipOutputStream(output.outputStream().buffered()).use { zip ->
@@ -66,7 +72,11 @@ class LibraryBackup(
                             }
                         }
                     }
-                    for (asset in assets) writer.add(asset,root.safeEntry(asset).inputStream())
+                    for (asset in assets) {
+                        val file = root.safeEntry(asset)
+                        if (asset in papers) validatePaper(file)
+                        writer.add(asset,file.inputStream())
+                    }
                     val manifest = BackupManifest(1,type,System.currentTimeMillis(),
                         if (single == null) folders else ancestors(docs.single(),folders),docs,pages,
                         dao.allTags().filter { single == null || it.id in labels },assignments,links,writer.hashes,external)
@@ -95,8 +105,9 @@ class LibraryBackup(
                     currentCoroutineContext().ensureActive()
                     checkpoint("validated")
                     withContext(NonCancellable) {
-                        RestoreSwitch(root,db).install(stage,if (full) null else ready.documents.single().id,{ phase ->
-                            if (phase == "committed" && full) files.replaced()
+                        val single = if (full) null else ready.documents.single().id
+                        RestoreSwitch(root,db).install(stage,single,{ phase ->
+                            if (phase == "committed") files.replaced(single)
                             checkpoint(phase)
                         }) {
                             if (full) {
@@ -116,7 +127,7 @@ class LibraryBackup(
                             ready.tags.forEach { dao.addTag(it) }
                             ready.documents.forEach { dao.insertDocument(it) }
                             ready.document_tags.forEach { dao.assign(it) }
-                            ready.pages.forEach { dao.insertPage(it) }
+                            dao.insertPages(ready.pages)
                             for (row in ready.pages) {
                                 val scene = stage.scene(row)
                                 dao.indexNotes(row.documentId,row.id,scene.elements.filterIsInstance<TextElement>().map { it.markdownText })
@@ -135,7 +146,12 @@ class LibraryBackup(
         val origins = m.pages.mapNotNull { p -> p.sourcePdfPageIndex?.let { p.documentId to it } }.toSet()
         val links = m.excerpt_links.associateBy { it.excerptId }.toMutableMap()
         val cards = mutableSetOf<String>()
-        val images = mutableSetOf<String>()
+        val images = backgrounds(m.documents,m.pages).toMutableSet()
+        for (image in images) {
+            currentCoroutineContext().ensureActive()
+            require(image in m.sha256) { "备份缺少底图" }
+            validatePaper(stage.safeEntry(image))
+        }
         for (p in m.pages) {
             currentCoroutineContext().ensureActive()
             required.add(p.path())
@@ -150,7 +166,7 @@ class LibraryBackup(
             }
             for (name in scene.assets(p.documentId)) {
                 stage.safeEntry(name)
-                if (images.add(name)) ImageAssets(stage,p.documentId).read(name.substringAfterLast('/'),64).recycle()
+                if (images.add(name)) ImageAssets(stage,p.documentId).read(name.substringAfterLast('/'),64)
             }
         }
         required.addAll(images)

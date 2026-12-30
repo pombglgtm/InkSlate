@@ -93,11 +93,11 @@ internal class InkView(context: Context,
         } else model.message = "画布绘制中断，正在恢复"
     }
     private var predictor: MotionEventPredictor? = null
-    private var framePage: String? = null
+    private var framePage: com.inkslate.storage.PageEntity? = null
 
     private fun isFrameCurrent(): Boolean {
         val page = if (reset == model.reset) anchor else model.index
-        return framePage == model.pages.getOrNull(page)?.id && display.frame.dark == model.dark &&
+        return framePage == model.pages.getOrNull(page) && display.frame.dark == model.dark &&
             display.frame.night == model.settings.pdfNight
     }
 
@@ -612,6 +612,12 @@ internal class InkView(context: Context,
             }
             val pdf = tiles?.takeIf { page.sourcePdfPageIndex != null }
             val visible = Bounds.of(listOf(local.world(Vec2(0f,0f)),local.world(layout.window)))
+            page.backgroundAssetName?.let { name ->
+                // Fill may crop the long side. SceneImages caps resolution by its shared budget.
+                val overscan = if (page.backgroundMode == BackgroundMode.FILL) 2f else 1f
+                val edge = ceil(max(page.width,page.height)*local.scale*overscan).toInt()
+                needs[name] = max(edge,needs[name] ?: 0)
+            }
             for (photo in pane?.scene?.images.orEmpty()) {
                 if (photo.bounds.intersects(visible)) {
                     val edge = ceil(max(photo.width,photo.height)*local.scale).toInt()
@@ -626,14 +632,15 @@ internal class InkView(context: Context,
             sheets.add(Sheet(pane,local,page.width,page.height,PageTemplate.valueOf(page.template),
                 if (showSelection) pane?.selectionBounds() else null,model.isDamaged(i),
                 pdf,keys.filter { it.page == page.sourcePdfPageIndex },model.infinite,images,
-                if (showSelection) pane?.selectedBox() else null,hiddenId,crop,pose,hiddenIds,density))
+                if (showSelection) pane?.selectedBox() else null,hiddenId,crop,pose,hiddenIds,density,
+                page.backgroundAssetName,page.backgroundMode))
         }
         if (surfaceReady && images != null && !scaling && !(lower && peer?.scaling == true) && !overlay.movingNow) {
             plannedImages = images
             images.plan(pdfWindow,needs)
         }
         discardStaleCover()
-        framePage = model.pages[anchor].id
+        framePage = model.pages[anchor]
         display.update(Frame(sheets,model.dark,model.revision,model.settings.pdfNight), commit)
         overlay.updateColors(display.frame)
         cursor.invalidate()
@@ -1141,8 +1148,8 @@ internal class InkView(context: Context,
                         hitSheet(screen)?.let { tap(it,it.transform.world(screen),e.eventTime) }
                         performClick()
                     }
-                    2 -> model.edit { undo() }
-                    3 -> model.edit { redo() }
+                    2 -> if (model.settings.tapHistory) model.edit { undo() }
+                    3 -> if (model.settings.tapHistory) model.edit { redo() }
                     0 -> if (!lower && !model.infinite && !model.continuous && !pinched && abs(panX) > max(72*density,width*.18f) &&
                         tr.scale <= layoutForBook().fitScale*1.05f) model.jump(anchor + if (panX < 0) 1 else -1)
                 }
