@@ -93,6 +93,19 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
     private var pressure = 0
     private val single = PdfWindow()
     private val windows = mutableMapOf<PdfWindow, WindowState>()
+    private var paired = false
+    private var reserveDock = false
+    // Up to five visible sheets per camera and an extra anchor in the magnifier.
+    // Reserve these slots before either pane submits, independent of arrival order.
+    private val slots get() = if (paired) max(11,memory.previewSlots) else memory.previewSlots
+
+    @Synchronized fun partition(twoPanes: Boolean,dock: Boolean): Boolean {
+        if (closed || paired == twoPanes && reserveDock == dock) return false
+        paired = twoPanes
+        reserveDock = dock
+        resetWindows()
+        return true
+    }
     private var ringWanted: Set<PdfTileKey> = emptySet()
     private var prefetchWanted: Set<PdfTileKey> = emptySet()
     private var wanted: Set<PdfTileKey> = emptySet()
@@ -144,9 +157,9 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
                 if (key !in wanted && key.bytes <= free && add(key)) free -= key.bytes
             }
         }
-        val slots = (memory.previewSlots - wanted.count { it.preview }).coerceAtLeast(0)
+        val freeSlots = (slots - wanted.count { it.preview }).coerceAtLeast(0)
         prefetchWanted = windows.values.asSequence().flatMap { it.nearby }
-            .filterNot { it in wanted }.distinct().take(slots).toSet()
+            .filterNot { it in wanted }.distinct().take(freeSlots).toSet()
         // Keep active pixels ahead of stale pages, even when a new neighbour arrives.
         wanted.forEach { cache(it).get(it) }
     }
@@ -161,12 +174,17 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
                               owner: PdfWindow = single, split: Boolean = false,
                               neighbour: (Int) -> PlannedPage? = { null }): PdfWindowPlan {
         if (closed) return PdfWindowPlan(emptyList(), emptyList(), emptyList(), generation)
-        val thirds = when { owner.dock -> 1; split -> 2; else -> 3 }
+        val share = when {
+            paired -> memory.available * (if (owner.dock) 1 else 2) / (if (reserveDock) 5 else 4)
+            owner.dock -> memory.available / 3
+            split -> memory.available * 2 / 3
+            else -> memory.available
+        }
         // A dock can attach before its main window has submitted the smaller quota.
         // The joint cap takes precedence, including during that one-frame transition.
         val reserved = windows.filterKeys { it !== owner }.values
             .flatMap { it.layout.visible }.distinct().sumOf { if (it.preview) 0L else it.bytes }
-        val budget = min(memory.available*thirds/3, memory.available-reserved)
+        val budget = min(share, memory.available-reserved)
         val last = windows[owner]
         val movement = pages.firstNotNullOfOrNull { view ->
             val old = last?.views?.find { it.page == view.page }?.transform
@@ -182,14 +200,14 @@ class PdfTiles(private val file: File, val memory: PdfMemory) : Closeable {
                 val old = last.views.first { it.page == page }
                 pages.any { it.page == page && it.transform.scale == old.transform.scale }
             } else emptyMap()
-        val layout = memory.layout(pages,width,height,quality,generation,pressure,budget,direction,ceilings)
+        val layout = memory.layout(pages,width,height,quality,generation,pressure,budget,direction,ceilings,slots)
         val nearby = buildList {
             if (!owner.dock && pressure == 0 && width > 0 && height > 0) {
                 val radius = if (memory.previewSlots >= 7) 2 else 1
                 for (n in 1..radius) for (offset in listOf(n, -n)) {
                     val row = neighbour(offset) ?: continue
                     val index = row.sourcePdfPageIndex ?: continue
-                    memory.preview(index, row.width, row.height, pressure)?.let { add(it) }
+                    memory.preview(index, row.width, row.height, pressure, slots)?.let { add(it) }
                 }
             }
         }

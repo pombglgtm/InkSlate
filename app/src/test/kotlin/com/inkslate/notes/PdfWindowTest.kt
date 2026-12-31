@@ -125,6 +125,74 @@ class PdfWindowTest {
         }
     }
 
+    @Test fun sameBookReservesTwoMainsAndAMagnifierBeforeAnyOfSixArrivalOrders() {
+        val orders = listOf("012","021","102","120","201","210")
+        for (heap in listOf(192,256,384,512)) {
+            val memory = PdfMemory(heap,heap.toLong() shl 20)
+            val cameras = listOf(PdfWindow(),PdfWindow(),PdfWindow(true))
+            val sizes = listOf(1509 to 1592,1509 to 1132,1509 to 460)
+            val views = listOf(9,179,179).mapIndexed { i,page -> PdfViewport(page,595f,842f,
+                if (i==2) ViewportTransform(14f,Vec2(-3000f,-3400f),true)
+                else ViewportTransform(3.5f,Vec2(-520.375f,-828.25f))) }
+            var baseline: List<List<PdfTileKey>>? = null
+            for (order in orders) PdfTiles(File("plan-only.pdf"),memory).use { tiles ->
+                tiles.setQuality(PdfQuality.ULTRA)
+                fun plan(i: Int,split: Boolean=true): PdfWindowPlan {
+                    val (width,height) = sizes[i]
+                    return tiles.request(listOf(views[i]),width,height,cameras[i],split) { d ->
+                        PlannedPage("n$i-$d",views[i].page+d,595f,842f)
+                    }
+                }
+                val solo = plan(0,false)
+                assertTrue(tiles.partition(true,true))
+                val plans = order.map { it.digitToInt() }.associateWith { plan(it) }
+                val keys = cameras.indices.map { plans.getValue(it).visible }
+                if (baseline == null) baseline=keys else assertEquals("heap=$heap order=$order",baseline,keys)
+                for ((i,frame) in keys.withIndex()) {
+                    val high = frame.filterNot { it.preview }
+                    assertTrue(high.isNotEmpty())
+                    assertTrue(high.sumOf { it.bytes } <= memory.detail * (if (i==2) 1 else 2) / 5)
+                }
+                val last = plans.values.last()
+                val joint = (keys.flatten()+last.overscan+last.prefetch).distinct()
+                val detail = joint.filterNot { it.preview }.sumOf { it.bytes }
+                val previews = joint.filter { it.preview }.sumOf { it.bytes }
+                assertTrue(detail <= memory.detail && previews <= memory.previews)
+                assertTrue(detail+previews+memory.inFlight+memory.thumbnails <= memory.limit)
+                println("TWIN heap=$heap order=$order count=${keys.map { it.size }} detail=$detail previews=$previews")
+                tiles.release(cameras.last())
+                assertTrue(tiles.partition(true,false))
+                val halves = listOf(plan(1),plan(0))
+                for (half in halves) assertTrue(half.visible.any { !it.preview })
+                assertTrue(halves.flatMap { it.visible }.sumOf { if (it.preview) 0L else it.bytes }<=memory.detail)
+                tiles.release(cameras[1])
+                assertTrue(tiles.partition(false,false))
+                val restored = plan(0,false)
+                assertEquals(solo.visible,restored.visible)
+                assertEquals(solo.generation,restored.generation)
+                assertEquals(solo.overscan,restored.overscan)
+                assertEquals(solo.prefetch,restored.prefetch)
+            }
+        }
+    }
+
+    @Test fun elevenDistinctSheetsCanOccupyTheSharedPreviewBudgetWithoutCrossEviction() {
+        for (heap in listOf(192,256,384,512)) {
+            val memory = PdfMemory(heap,Long.MAX_VALUE)
+            PdfTiles(File("plan-only.pdf"),memory).use { pdf ->
+                pdf.partition(true,true)
+                fun plan(first: Int, count: Int) = pdf.request(List(count) { i ->
+                    PdfViewport(first+i,595f,842f,ViewportTransform(.3f,Vec2(0f,i*260f)))
+                },600,1400,PdfWindow(count==1),true) { d -> PlannedPage("n$d",50+d,595f,842f) }
+                val all = listOf(plan(0,5),plan(10,5),plan(20,1))
+                val previews = all.flatMap { it.visible }.filter { it.preview }.distinct()
+                assertEquals(11,previews.size)
+                assertTrue(previews.sumOf { it.bytes } <= memory.previews)
+                assertTrue(all.last().prefetch.isEmpty())
+            }
+        }
+    }
+
     @Test fun simultaneousViewsShareOneSerialPageAndRetireOnlyTheirOwnKeys() = runBlocking {
         tiles().use { tiles ->
             val main = PdfWindow()

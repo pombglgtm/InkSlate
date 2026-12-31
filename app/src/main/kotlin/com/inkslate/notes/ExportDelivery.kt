@@ -1,16 +1,54 @@
 package com.inkslate.notes
 
+import com.inkslate.pdf.PageRange
+import com.inkslate.storage.PageEntity
 import java.io.File
 import java.io.OutputStream
 import java.io.Serializable
+import java.util.BitSet
 import kotlinx.coroutines.*
 
 internal enum class Output(val label: String, val suffix: String) {
     VECTOR("批注 PDF · 保留原文", ".pdf"), PAGE("当前页 PNG", ".png"), STRIP("全部页面长图 PNG", "-长图.png")
 }
 
+/** Capture the logical selection when the picker is launched. A bit per page keeps
+ * the saved Activity state small, even for a long book. Never reinterpret positions
+ * after a reorder, a restore or a close/reopen while the provider was in front. */
+internal data class PageSubset(private val order: String, private val positions: BitSet) : Serializable {
+    fun select(rows: List<PageEntity>,currentOrder: String): List<PageEntity> {
+        check(currentOrder == order) { "页序已变更，请重新选择导出范围" }
+        return rows.filterIndexed { i,_ -> positions[i] }.also {
+            check(it.isNotEmpty() && it.size == positions.cardinality()) { "请重新选择导出页面" }
+        }
+    }
+
+    companion object {
+        fun of(document: OpenDocument,range: PageRange? = null): PageSubset {
+            val bits = BitSet(document.pages.size)
+            if (range == null) check(document.annotations.ready) { "请等待批注索引完成" }
+            document.pages.forEachIndexed { i,row ->
+                if (range?.contains(i+1) ?: (row.bookmarked || row.id in document.annotations)) bits.set(i)
+            }
+            require(!bits.isEmpty) { "没有符合条件的页面" }
+            return PageSubset(document.pageOrder,bits)
+        }
+    }
+}
+
 internal data class ExportRequest(val kind: Output, val documentId: String, val pageId: String,
-                                  val keepTape: Boolean = false) : Serializable {
+                                  val keepTape: Boolean = false, val subset: PageSubset? = null) : Serializable {
+    fun rows(document: OpenDocument): List<PageEntity> {
+        check(document.book.id == documentId) { "文档已切换" }
+        if (subset != null) {
+            check(kind == Output.VECTOR && document.book.type != INFINITE_CANVAS)
+            return subset.select(document.pages,document.pageOrder)
+        }
+        return if (kind == Output.PAGE) {
+            listOf(checkNotNull(document.pages.find { it.id == pageId }) { "页面已删除" })
+        } else document.pages
+    }
+
     suspend fun validate(busy: Boolean, currentId: String?, save: suspend () -> Boolean) {
         check(!busy) { "另一项操作正在进行" }
         check(documentId == currentId) { "文档已切换" }

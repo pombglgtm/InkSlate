@@ -69,7 +69,10 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                         val desk = model.desk
                         if (desk != null) {
                             TabBar(desk,if (narrow) Modifier.widthIn(max=122.dp) else Modifier.weight(2f))
-                            Action(Icons.Default.VerticalSplit,"左右分屏",desk.paired,caption="双开") { desk.toggle() }
+                            Action(Icons.Default.VerticalSplit,"左右分屏",desk.paired,caption="双开") {
+                                lifecycle.finishInput()
+                                if (desk.paired) desk.toggle() else desk.choosing = true
+                            }
                         } else Text(doc.title,(if (narrow) Modifier.widthIn(max=112.dp) else Modifier.weight(1f)).padding(horizontal=4.dp),
                             style=MaterialTheme.typography.titleMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
                         Row(if (narrow) Modifier else Modifier.weight(4f).horizontalScroll(rememberScrollState()),
@@ -79,6 +82,7 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                                 enabled=!model.busy,caption="摘录") {
                                 lifecycle.finishInput()
                                 model.rich?.let { it.zoom.close(); it.capturing = !it.capturing; it.placingText = false }
+                                model.document?.updateWindows()
                                 model.refresh()
                             }
                             InsertTools(model,lifecycle::finishInput)
@@ -102,7 +106,13 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                             }
                         }
                     }
-                    if (!model.infinite) PagePosition(model,lifecycle::finishInput)
+                    if (!model.infinite) {
+                        PagePosition(model,lifecycle::finishInput)
+                        val marked = model.pages.getOrNull(index)?.bookmarked == true
+                        Action(if (marked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                            if (marked) "移除本页书签" else "添加本页书签",selected=marked,
+                            enabled=!model.busy && index in model.pages.indices,click=model::toggleBookmark)
+                    }
                     Action(Icons.Default.Fullscreen,"全屏沉浸") { fullscreen(true) }
                     MoreTools(model,doc,export,lifecycle::finishInput)
                 }
@@ -115,7 +125,7 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
             PaneRow(model,Modifier.weight(1f).fillMaxHeight()) { view ->
                 Column(Modifier.fillMaxSize()) {
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                        key(view.book?.id) {
+                        key(view.paneId) {
                             val owner = if (view === model) lifecycle else view.life
                             AndroidView(factory={InkView(it).apply { bind(view,owner) }},modifier=Modifier.fillMaxSize(),
                                 update={it.update(view.revision,view.dark,view.settings.showHover,

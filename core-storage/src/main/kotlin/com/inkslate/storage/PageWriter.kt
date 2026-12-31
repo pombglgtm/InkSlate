@@ -13,7 +13,7 @@ enum class FlushResult(val canNavigate: Boolean) {
     SAVED(true), DAMAGED_WITH_COPY(true), FAILED(false), TIMED_OUT(false), CANCELLED(false)
 }
 
-/** One writer per editor. Pending revisions are replaced by identity, only after durable success. */
+/** One writer per open document. Pending revisions are replaced by identity, only after durable success. */
 class PageWriter(
     private val scope: CoroutineScope,
     private val save: suspend (String,PageScene) -> Unit,

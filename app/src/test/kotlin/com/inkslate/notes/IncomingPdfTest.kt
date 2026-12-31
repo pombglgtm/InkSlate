@@ -283,7 +283,7 @@ class IncomingPdfTest {
                 assertEquals(PDF_DOCUMENT,space.current!!.book!!.type)
                 assertTrue(space.paired)
                 for (pane in panes) {
-                    assertTrue(space.tabs.containsKey(pane.documentId))
+                    assertSame(pane,space.opened(pane.documentId)?.active)
                     assertEquals(pane.scene,runBlocking { app.store.read(pane.documentId,pane.pageId).scene })
                 }
             }

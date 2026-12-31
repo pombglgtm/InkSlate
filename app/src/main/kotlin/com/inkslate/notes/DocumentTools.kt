@@ -5,7 +5,6 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.compose.foundation.*
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,7 +17,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -52,7 +50,7 @@ import kotlinx.coroutines.*
 
 @Composable internal fun DocumentTools(model: NotebookModel, doc: DocumentEntity,
     finishInput: () -> Unit) {
-    var panel by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
+    var panel by rememberSaveable(model.paneId,doc.id) { mutableStateOf<String?>(null) }
     if (!model.infinite) Action(Icons.Default.GridView, "页面与目录", enabled = !model.busy) {
         finishInput()
         model.clearNavigationError()
@@ -124,10 +122,32 @@ import kotlinx.coroutines.*
 
 @Composable private fun Pages(model: NotebookModel, close: () -> Unit) {
     var deleting by remember { mutableStateOf<Int?>(null) }
-    val rows = model.pages
-    LazyVerticalGrid(GridCells.Adaptive(132.dp), state = rememberLazyGridState(model.index),
+    val document = model.document ?: return
+    val rows = document.pages
+    val notes = document.annotations
+    var filter by rememberSaveable(model.paneId) { mutableStateOf(PageFilter.ALL) }
+    LaunchedEffect(notes) { notes.start() }
+    Row(Modifier.horizontalScroll(rememberScrollState()),Arrangement.spacedBy(8.dp)) {
+        PageFilter.entries.forEach { choice ->
+            FilterChip(filter == choice,{ filter=choice },{ Text(choice.label) })
+        }
+    }
+    if (filter == PageFilter.ANNOTATED && !notes.ready) {
+        AnnotationStatus(notes)
+        return
+    }
+    val visible by remember(document,filter) { derivedStateOf { document.filtered(filter) } }
+    if (visible.isEmpty()) {
+        Text(if (filter == PageFilter.BOOKMARKED) "暂无书签，点按页码旁的书签图标即可添加" else "这本文档还没有批注",
+            Modifier.fillMaxWidth().padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+    val grid = key(filter) { rememberLazyGridState(visible.indexOf(model.index).coerceAtLeast(0)) }
+    LazyVerticalGrid(GridCells.Adaptive(132.dp), state = grid,
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        itemsIndexed(rows, key = { _, p -> p.id }) { i, page ->
+        // Always use the full logical ordinal for management, even on a sparse result.
+        items(visible, key = { rows[it].id }) { i ->
+            val page = rows[i]
             var menu by remember { mutableStateOf(false) }
             var insertion by remember { mutableStateOf<Int?>(null) }
             var failed by remember { mutableStateOf(false) }
@@ -146,6 +166,8 @@ import kotlinx.coroutines.*
                         ?: Text(if (failed) "预览不可用" else "…")
                 }
                 Row(Modifier.padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (page.bookmarked) Icon(Icons.Default.Bookmark,"已加书签",
+                        Modifier.size(16.dp),tint=MaterialTheme.colorScheme.primary)
                     val tag = page.sourcePdfPageIndex?.let { "PDF ${it+1}" } ?: "笔记"
                     Text("${i+1} · $tag", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
                     Box {
@@ -269,7 +291,7 @@ private enum class MenuPage(val label: String) {
 
 @Composable internal fun MoreTools(model: NotebookModel,doc: DocumentEntity,launch: (ExportRequest) -> Unit,
                                    finishInput: () -> Unit) {
-    var menu by rememberSaveable(doc.id) { mutableStateOf<MenuPage?>(null) }
+    var menu by rememberSaveable(model.paneId,doc.id) { mutableStateOf<MenuPage?>(null) }
     var choosingPaper by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
     var removing by remember(doc.id) { mutableStateOf<Int?>(null) }
     val index = model.index
@@ -300,6 +322,10 @@ private enum class MenuPage(val label: String) {
         return
     }
     fun back() { menu = if (page == MenuPage.MAIN) null else MenuPage.MAIN }
+    if (page == MenuPage.EXPORT && !model.infinite) {
+        ExportOptions(model,::close,::back) { request -> close(); launch(request) }
+        return
+    }
     Dialog(onDismissRequest=::back,properties=DialogProperties(usePlatformDefaultWidth=false)) {
         Box(Modifier.fillMaxSize().safeDrawingPadding()) {
             Spacer(Modifier.matchParentSize().clickable { close() })
@@ -358,21 +384,14 @@ private enum class MenuPage(val label: String) {
                             }
                         }
                         MenuPage.EXPORT -> {
-                            var keepTape by rememberSaveable(doc.id) { mutableStateOf(false) }
-                            Row(Modifier.fillMaxWidth().toggleable(keepTape,role=Role.Checkbox,
-                                onValueChange={ keepTape=it }).padding(16.dp),verticalAlignment=Alignment.CenterVertically) {
-                                Checkbox(keepTape,null)
-                                Text("保留复习遮挡胶带（导出挖空卷）",Modifier.padding(start=10.dp),
-                                    style=MaterialTheme.typography.bodyMedium)
-                            }
-                            if (keepTape) Text("导出时全部盖住。PDF 原文仍可提取，不能用于脱敏。",
-                                Modifier.padding(horizontal=16.dp),style=MaterialTheme.typography.bodySmall)
-                            Output.entries.filterNot { model.infinite && it == Output.STRIP }.forEach { output ->
-                                val label = if (!model.infinite) output.label else
-                                    if (output == Output.VECTOR) "按内容导出 PDF" else "按内容导出 PNG"
+                            // Paged documents use ExportOptions. The board keeps its content bounds.
+                            var keepTape by rememberSaveable(model.paneId,doc.id) { mutableStateOf(false) }
+                            TapeOption(keepTape) { keepTape=it }
+                            listOf(Output.VECTOR,Output.PAGE).forEach { output ->
+                                val label = if (output == Output.VECTOR) "按内容导出 PDF" else "按内容导出 PNG"
                                 DropdownMenuItem({Text(label)},{
                                     close()
-                                    if (model.infinite && model.active?.scene?.forExport(keepTape)?.contentBounds() == null)
+                                    if (model.active?.scene?.forExport(keepTape)?.contentBounds() == null)
                                         model.message = "画布为空，请先添加内容"
                                     else if (paper != null) launch(ExportRequest(output,doc.id,paper.id,keepTape))
                                 },enabled=!model.busy && paper != null)

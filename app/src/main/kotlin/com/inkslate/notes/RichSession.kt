@@ -2,6 +2,8 @@ package com.inkslate.notes
 
 import android.graphics.Bitmap
 import androidx.compose.runtime.*
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import com.inkslate.canvas.*
 import com.inkslate.storage.ImageAssets
 import java.io.Closeable
@@ -9,13 +11,21 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlin.math.*
 
-internal data class TextDraft(val pageId: String,val element: TextElement,val original: TextElement?)
+/** A pane can leave composition while its peer edits the very same element.
+ * Keep its unsaved input here and the original identity for saveText's conflict check. */
+internal class TextDraft(val pageId: String,val element: TextElement,val original: TextElement?) {
+    val input = mutableStateOf(TextFieldValue(element.markdownText,TextRange(element.markdownText.length)))
+    val color = mutableIntStateOf(element.colorArgb)
+    val font = mutableFloatStateOf(element.fontSize)
+    val alignment = mutableStateOf(element.alignment)
+    val fill = mutableStateOf(element.fill)
+    val border = mutableStateOf(element.border)
+}
 internal enum class CropMode { RECTANGLE, FREEHAND }
 internal enum class BoardView { HOME, CONTENT }
 
-/** Only the open document owns the clipboard, draft and image requests. */
-internal class RichSession(val assets: ImageAssets,onImages: (Boolean) -> Unit) : Closeable {
-    val images = SceneImages(assets,onImages)
+/** View-local editing state. The document owns the decoded images and their lifetime. */
+internal class RichSession(val assets: ImageAssets,val images: SceneImages) : Closeable {
     val zoom = ZoomSession()
     val laser = LaserTrails()
     var clipboard by mutableStateOf<PaneSelection?>(null)
@@ -24,6 +34,7 @@ internal class RichSession(val assets: ImageAssets,onImages: (Boolean) -> Unit) 
     var placingText by mutableStateOf(false)
     var draft by mutableStateOf<TextDraft?>(null)
     var pagePicker by mutableStateOf(false)
+    var exportPicker by mutableStateOf(false)
     var crop by mutableStateOf<CropMode?>(null)
     var reconciled = false
     var boardView: BoardView? = null
@@ -54,7 +65,6 @@ internal class RichSession(val assets: ImageAssets,onImages: (Boolean) -> Unit) 
         clearPage(null)
         laser.clear()
         clipboard = null
-        images.close()
     }
 }
 

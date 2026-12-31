@@ -57,9 +57,9 @@ class PdfMemory(memoryClassMb: Int, maxMemory: Long = Runtime.getRuntime().maxMe
     }
 
     /** Same key for every role, including an off-screen neighbour with no viewport. */
-    internal fun preview(page: Int, width: Float, height: Float, pressure: Int): PdfTileKey? {
+    internal fun preview(page: Int, width: Float, height: Float, pressure: Int, slots: Int = previewSlots): PdfTileKey? {
         require(page >= 0 && width in 1f..100000f && height in 1f..100000f)
-        val bytes = min(inFlight, previews / previewSlots)
+        val bytes = min(inFlight, previews / slots)
         if (bytes < 4) return null
         val longest = max(width, height)
         val side = max(1, fit(width, height, bytes, 1536) shr pressure.coerceIn(0, 2))
@@ -76,10 +76,10 @@ class PdfMemory(memoryClassMb: Int, maxMemory: Long = Runtime.getRuntime().maxMe
      * large neighbour. Render order is independent of that allocation order. */
     internal fun layout(pages: List<PdfViewport>, width: Int, height: Int, quality: PdfQuality,
                         generation: Long, pressure: Int, budget: Long, direction: Vec2?,
-                        ceilings: Map<Int,Int> = emptyMap()): TileLayout {
+                        ceilings: Map<Int,Int> = emptyMap(), slots: Int = previewSlots): TileLayout {
         if (width<=0 || height<=0 || pages.isEmpty()) return TileLayout(emptyList(),emptyList())
         val views = pages.take(5).filter { it.area(width,height)>0 }.distinctBy { it.page }
-        val keys = views.mapNotNull { preview(it.page,it.width,it.height,pressure) }.toMutableList()
+        val keys = views.mapNotNull { preview(it.page,it.width,it.height,pressure,slots) }.toMutableList()
         if (views.isEmpty() || pressure>=2 || keys.isEmpty()) return TileLayout(keys,emptyList())
         val goal = if (pressure>0) PdfQuality.STANDARD else quality
         val center = Vec2(width*.5f,height*.5f)

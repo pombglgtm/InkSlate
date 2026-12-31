@@ -45,35 +45,16 @@ class CanvasHistory(private val capacity: Int = 100) {
     }
 }
 
-class DocumentPaneSession(
-    val documentId: String, initial: PageScene,
-    val sessionId: String = UUID.randomUUID().toString(),
-    private val dirty: (PageScene) -> Unit = {}
-) {
-    val pageId = initial.pageId
+/** One command log and one spatial index for the entire lifetime of a loaded page.
+ * Commands capture this state only, so closing a window never retains its viewport. */
+private class PageContent(val documentId: String, initial: PageScene, val dirty: (PageScene) -> Unit) {
     val history = CanvasHistory()
-    private val index = SpatialIndex().apply { rebuild(initial.elements) }
-    private val byId = initial.elements.associateByTo(mutableMapOf()) { it.id }
+    val index = SpatialIndex().apply { rebuild(initial.elements) }
+    val byId = initial.elements.associateByTo(mutableMapOf()) { it.id }
     @Volatile var scene = initial
         private set
-    // Each page session follows its owning editor's reading mode, never a shared default.
-    var continuous = true
-    var viewport = ViewportTransform()
-    var viewportSize: Vec2? = null
-    var tools = PenBox()
-        @Synchronized set(value) {
-            field = value
-            if (value.tool != Tool.LASSO) selected = emptySet()
-        }
-    private var oriented: SelectionFrame? = null
-    var selected: Set<String> = emptySet()
-        private set(value) {
-            field = value
-            oriented = null
-        }
-
-    @Synchronized fun visible(box: Bounds): List<SceneElement> =
-        index.queryRect(box).mapNotNull(byId::get).sortedWith(sceneOrder)
+    var version = 0L
+        private set
 
     private fun applyEdit(edit: Edit) {
         val next = scene.elements.toMutableList()
@@ -87,12 +68,56 @@ class DocumentPaneSession(
             byId[e.id] = e
         }
         scene = updated
-        selected = selected.intersect(byId.keys)
+        version++
     }
+
+    fun execute(change: Edit) = history.execute({ applyEdit(change) }, { applyEdit(change.reversed()) })
+}
+
+/** The document owns a session per page. Bindings share its contents and monitor,
+ * but tools, camera and selection are local to the pane (including on the same page). */
+class DocumentPaneSession private constructor(private val page: PageContent, val sessionId: String) {
+    constructor(documentId: String, initial: PageScene, sessionId: String = UUID.randomUUID().toString(),
+                dirty: (PageScene) -> Unit = {}) : this(PageContent(documentId,initial,dirty),sessionId)
+
+    fun bind(paneId: String) = DocumentPaneSession(page,paneId)
+    val documentId get() = page.documentId
+    val pageId get() = scene.pageId
+    val history get() = page.history
+    val scene get() = page.scene
+    private val index get() = page.index
+    private val byId get() = page.byId
+    var continuous = true
+    var viewport = ViewportTransform()
+    var viewportSize: Vec2? = null
+    var tools = PenBox()
+        set(value) = synchronized(page) {
+            field = value
+            if (value.tool != Tool.LASSO) selected = emptySet()
+        }
+
+    // A peer edit, including undo, invalidates stale handles before the next hit test.
+    private var selectionVersion = 0L
+    private var oriented: SelectionFrame? = null
+        get() = field.takeIf { selectionVersion == page.version }
+    var selected: Set<String> = emptySet()
+        get() = synchronized(page) { if (selectionVersion == page.version) field else emptySet() }
+        private set(value) {
+            field = value
+            selectionVersion = page.version
+            oriented = null
+        }
+
+    fun visible(box: Bounds): List<SceneElement> = synchronized(page) {
+        index.queryRect(box).mapNotNull(byId::get).sortedWith(sceneOrder)
+    }
+
     private fun record(change: Edit) {
         if (change.removed == change.added) return
-        history.execute({ applyEdit(change) }, { applyEdit(change.reversed()) })
-        dirty(scene)
+        val keep = selected
+        page.execute(change)
+        selected = keep.intersect(byId.keys)
+        page.dirty(scene)
     }
     private fun replace(ids: Set<String>, transform: (SceneElement) -> List<SceneElement>) {
         val before = mutableListOf<IndexedValue<SceneElement>>()
@@ -109,12 +134,12 @@ class DocumentPaneSession(
         }
         record(Edit(before,after))
     }
-    @Synchronized fun add(e: SceneElement) {
+    fun add(e: SceneElement): Unit = synchronized(page) {
         require(e.id !in byId)
         record(Edit(emptyList(),listOf(IndexedValue(scene.elements.size,e))))
     }
-    @Synchronized fun erase(path: List<Vec2>, radius: Float, mode: EraseMode,
-                            highlighterOnly: Boolean = tools.highlighterOnly) {
+    fun erase(path: List<Vec2>, radius: Float, mode: EraseMode,
+                            highlighterOnly: Boolean = tools.highlighterOnly): Unit = synchronized(page) {
         if (path.isEmpty()) return
         val sweep = Eraser.Sweep(path,radius,highlighterOnly)
         replace(sweep.candidates(index)) {
@@ -127,19 +152,20 @@ class DocumentPaneSession(
     }
     /** Only a real crossing may consume the gesture. The sweep intersects individual
      * segments and shape contours, never the bounding box or unrelated objects. */
-    @Synchronized fun eraseScribble(points: List<StrokePoint>, unit: Float, nibWidth: Float): Boolean {
+    fun eraseScribble(points: List<StrokePoint>, unit: Float, nibWidth: Float): Boolean = synchronized(page) {
         val scrub = ScribbleDetector.recognizedPath(points,unit) ?: return false
         val before = scene
         erase(scrub.map { it.pos },min(nibWidth*.5f,2f*unit),EraseMode.STROKE,highlighterOnly=false)
         return before !== scene
     }
-    @Synchronized fun lasso(polygon: List<Vec2>) {
+    fun lasso(polygon: List<Vec2>): Unit = synchronized(page) {
         selected = index.queryPolygon(polygon).filterTo(mutableSetOf()) { id ->
             val item = byId.getValue(id)
             item.intersects(polygon)
         }
     }
-    @Synchronized fun selectionBounds(includeMasked: Boolean = false) = selected.takeIf { it.isNotEmpty() }?.let { ids ->
+    fun selectionBounds(includeMasked: Boolean = false): Bounds? = synchronized(page) {
+        val ids = selected.takeIf { it.isNotEmpty() } ?: return null
         Bounds.of(ids.flatMap { id ->
             val item = byId.getValue(id)
             // The index and selection box follow the visible crop. Rotation must
@@ -148,13 +174,15 @@ class DocumentPaneSession(
                 item.handles() else item.bounds.corners
         })
     }
-    @Synchronized fun selectionFrame(): SelectionFrame? =
+    fun selectionFrame(): SelectionFrame? = synchronized(page) {
         oriented ?: selectedBox()?.selectionFrame() ?: selectionBounds()?.let { SelectionFrame(it) }
+    }
 
-    @Synchronized fun selectedElements(): List<SceneElement> =
+    fun selectedElements(): List<SceneElement> = synchronized(page) {
         selected.map { byId.getValue(it) }.sortedWith(sceneOrder)
+    }
 
-    @Synchronized fun rotateSelectionTo(degrees: Float) {
+    fun rotateSelectionTo(degrees: Float): Unit = synchronized(page) {
         val start = selectionFrame() ?: return
         val target = start.turnTo(degrees,selectionBounds(includeMasked=true) ?: return) ?: return
         if (target == start) return
@@ -162,8 +190,8 @@ class DocumentPaneSession(
         transform(radians=start.turnRadians(target.degrees))
         if (scene !== previous) oriented = target
     }
-    @Synchronized fun clearSelection() { selected = emptySet() }
-    @Synchronized fun deleteSelection() = replace(selected) { emptyList() }
+    fun clearSelection(): Unit = synchronized(page) { selected = emptySet() }
+    fun deleteSelection() = synchronized(page) { replace(selected) { emptyList() } }
 
     private fun SceneElement.atLayer(layer: Int): SceneElement = when (this) {
         is StrokeElement -> copy(zIndex=layer,underlay=false)
@@ -173,23 +201,23 @@ class DocumentPaneSession(
         is ExcerptCardElement -> copy(zIndex=layer)
         is TapeElement -> copy(zIndex=layer)
     }
-    @Synchronized fun selectOnly(id: String) { selected = if (id in byId) setOf(id) else emptySet() }
-    @Synchronized fun selectedBox() = selected.singleOrNull()?.let { byId[it] as? BoxElement }
-    @Synchronized fun element(id: String) = byId[id]
-    @Synchronized fun updateElement(next: SceneElement) {
+    fun selectOnly(id: String): Unit = synchronized(page) { selected = if (id in byId) setOf(id) else emptySet() }
+    fun selectedBox() = synchronized(page) { selected.singleOrNull()?.let { byId[it] as? BoxElement } }
+    fun element(id: String) = synchronized(page) { byId[id] }
+    fun updateElement(next: SceneElement): Unit = synchronized(page) {
         if (byId[next.id]?.javaClass == next.javaClass) replace(setOf(next.id)) { listOf(next) }
     }
-    @Synchronized fun toggleAllTapes() {
+    fun toggleAllTapes(): Unit = synchronized(page) {
         val tapes = scene.tapes
         if (tapes.isEmpty()) return
         val reveal = tapes.any { !it.revealed }
         replace(tapes.mapTo(mutableSetOf()) { it.id }) { listOf((it as TapeElement).copy(revealed=reveal)) }
     }
-    @Synchronized fun copySelection(): PaneSelection? {
+    fun copySelection(): PaneSelection? = synchronized(page) {
         val center = selectionBounds()?.center ?: return null
         return PaneSelection(documentId,scene.elements.filter { it.id in selected }.sortedWith(sceneOrder),center)
     }
-    @Synchronized fun paste(clip: PaneSelection, target: Vec2): Boolean {
+    fun paste(clip: PaneSelection, target: Vec2): Boolean = synchronized(page) {
         if (documentId != clip.owner) return false
         val delta = target-clip.center
         if (clip.elements.any { !it.bounds.canMove(clip.center,delta,1f,0f) }) return false
@@ -197,7 +225,7 @@ class DocumentPaneSession(
         return true
     }
 
-    @Synchronized fun reorder(step: LayerStep) {
+    fun reorder(step: LayerStep): Unit = synchronized(page) {
         if (selected.isEmpty()) return
         val ordered = scene.elements.sortedWith(sceneOrder)
         val changed = ordered.toMutableList()
@@ -228,10 +256,10 @@ class DocumentPaneSession(
         record(Edit(originals,rebased+copies))
         selected = copies.mapTo(mutableSetOf()) { it.value.id }
     }
-    @Synchronized fun transform(
+    fun transform(
         delta: Vec2 = Vec2(0f,0f), scale: Float = 1f, radians: Float = 0f,
         color: Int? = null, duplicate: Boolean = false
-    ) {
+    ): Unit = synchronized(page) {
         val bounds = selectionBounds(includeMasked=radians != 0f) ?: return
         val pose = selectionFrame() ?: return
         val center = pose.center
@@ -250,6 +278,6 @@ class DocumentPaneSession(
             oriented = next
         }
     }
-    @Synchronized fun undo() { if (history.undo()) { selected = emptySet(); dirty(scene) } }
-    @Synchronized fun redo() { if (history.redo()) { selected = emptySet(); dirty(scene) } }
+    fun undo(): Unit = synchronized(page) { if (history.undo()) { selected = emptySet(); page.dirty(scene) } }
+    fun redo(): Unit = synchronized(page) { if (history.redo()) { selected = emptySet(); page.dirty(scene) } }
 }

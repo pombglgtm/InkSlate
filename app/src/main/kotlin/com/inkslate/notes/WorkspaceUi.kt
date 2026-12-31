@@ -84,16 +84,26 @@ internal val LocalBackup = staticCompositionLocalOf<BackupActions?> { null }
     val request = space.capture
     if (space.choosing || request != null) {
         val docs by home.notebooks.collectAsStateWithLifecycle(emptyList())
-        val choices = docs.filter { it.id != space.active && (request == null || it.type != PDF_DOCUMENT) }
+        val choices = docs.filter { it.id != current?.book?.id && (request == null || it.type != PDF_DOCUMENT) }
+            .sortedBy { space.opened(it.id) == null }
         fun dismiss() { space.choosing=false; space.capture=null }
-        AlertDialog(::dismiss,title={ Text(if (request == null) "选择另一本文档" else "发送摘录到笔记") },
+        AlertDialog(::dismiss,title={ Text(if (request == null) "选择对照文档" else "发送摘录到笔记") },
             text={
-                LazyColumn {
-                    items(choices,key={it.id}) { doc ->
-                        TextButton({
+                Column {
+                    if (request == null && current?.book != null) {
+                        val book = checkNotNull(current.book)
+                        Button({
                             dismiss()
-                            if (request == null) home.action { space.show(doc,true) } else space.deliver(request,doc)
-                        }) { Text(doc.title + if (doc.id in space.tabs) " · 已打开" else "") }
+                            home.action { space.show(book,split=true) }
+                        },Modifier.fillMaxWidth()) { Text("同文档双开（对照不同页）") }
+                    }
+                    LazyColumn {
+                        items(choices,key={it.id}) { doc ->
+                            TextButton({
+                                dismiss()
+                                if (request == null) home.action { space.show(doc,true) } else space.deliver(request,doc)
+                            }) { Text(doc.title + if (space.opened(doc.id) != null) " · 已打开" else "") }
+                        }
                     }
                 }
             },confirmButton={ TextButton({ dismiss(); space.createNote(request) }) {
@@ -105,7 +115,9 @@ internal val LocalBackup = staticCompositionLocalOf<BackupActions?> { null }
 @Composable internal fun TabBar(space: Workspace,modifier: Modifier = Modifier) {
     Row(modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
         for (id in space.order) key(id) {
-            val doc = requireNotNull(space.tabs[id]?.book)
+            val camera = requireNotNull(space.tabs[id])
+            val doc = requireNotNull(camera.book)
+            val label = if (camera.document?.paired == true) "${doc.title} · ${camera.index+1}" else doc.title
             val active = id == space.active
             Surface(shape=RoundedCornerShape(12.dp),color=when {
                 active -> MaterialTheme.colorScheme.primaryContainer
@@ -113,11 +125,11 @@ internal val LocalBackup = staticCompositionLocalOf<BackupActions?> { null }
                 else -> MaterialTheme.colorScheme.surfaceContainer
             },modifier=Modifier.padding(horizontal=3.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
-                    Text(doc.title,Modifier.clickable { space.home.open(doc) }.widthIn(max=144.dp)
+                    Text(label,Modifier.clickable { space.activate(id) }.widthIn(max=144.dp)
                         .padding(start=12.dp,top=9.dp,bottom=9.dp),maxLines=1,overflow=TextOverflow.Ellipsis,
                         style=MaterialTheme.typography.labelLarge)
                     IconButton({ space.closeTab(id) },Modifier.size(36.dp)) {
-                        Icon(Icons.Default.Close,"关闭标签 ${doc.title}",Modifier.size(16.dp))
+                        Icon(Icons.Default.Close,"关闭标签 $label",Modifier.size(16.dp))
                     }
                 }
             }
@@ -149,7 +161,7 @@ internal val LocalBackup = staticCompositionLocalOf<BackupActions?> { null }
     }
     Box(modifier.onSizeChanged { if (size != it) drag.cancel(); size = it }) {
         Row(Modifier.fillMaxSize()) {
-            for ((index,view) in views.withIndex()) key(view) {
+            for ((index,view) in views.withIndex()) key(view.paneId) {
                 if (index == 1 && space != null) {
                     Box(Modifier.width(16.dp).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainer)
                         .pointerInteropFilter { event ->

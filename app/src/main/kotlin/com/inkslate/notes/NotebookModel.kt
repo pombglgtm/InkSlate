@@ -1,6 +1,5 @@
 package com.inkslate.notes
 
-import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.net.Uri
@@ -58,23 +57,20 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private val epoch = host.store.generation
     internal val previousBrush get() = settings.previous()
     private val dao = host.library.dao()
-    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val paneId = UUID.randomUUID().toString()
+    internal var document by mutableStateOf<OpenDocument?>(null)
+        private set
     private val prefs = host.getSharedPreferences("pens",Context.MODE_PRIVATE)
     internal val palette = InkPalette(prefs)
     internal val settings = InkSettings(prefs,::applyPenPreferences)
-    private val writer = PageWriter(io,{ doc,scene -> host.store.save(epoch,doc,scene) }) { e ->
-        viewModelScope.launch {
-            // drain() notifies observers before completing its save barrier. For a jump,
-            // publish the error in savedForJump's final UI turn, when retry is actionable.
-            // A durable rescue copy can navigate and still needs its own warning.
-            if (e is DamagedPageException) message = e.message
-            else if (requestedJump == null) message = "保存失败，退出前请重试 · ${e.message}"
-        }
+    internal fun saveFailed(issue: Throwable) {
+        // During a jump, publish failures when retry becomes actionable.
+        if (issue is DamagedPageException) message = issue.message
+        else if (requestedJump == null) message = "保存失败，退出前请重试 · ${issue.message}"
     }
 
     val counts = dao.counts()
-    internal var pdf by mutableStateOf<PdfSession?>(null)
-        private set
+    internal val pdf get() = document?.pdf
     internal var rich by mutableStateOf<RichSession?>(null)
         private set
     val infinite get() = book?.type == INFINITE_CANVAS
@@ -100,15 +96,15 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     val folders = dao.folders()
     val notebooks by derivedStateOf { dao.notebooks(settings.shelfOrder) }
     var folder by mutableStateOf<String?>(null)
-    var book by mutableStateOf<DocumentEntity?>(null)
-        private set
-    var pages by mutableStateOf(emptyList<PageEntity>())
-        private set
+    val book get() = document?.book
+    val pages get() = document?.pages.orEmpty()
     var index by mutableIntStateOf(0)
         private set
     var message by mutableStateOf<String?>(null)
-    var busy by mutableStateOf(false)
-        internal set
+    private var localBusy by mutableStateOf(false)
+    var busy: Boolean
+        get() = localBusy || document?.changing == true
+        internal set(value) { localBusy = value }
     private var readingMode by mutableStateOf(true)
     var continuous: Boolean
         get() = readingMode
@@ -126,14 +122,13 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     var reset by mutableIntStateOf(0)
         private set
     private val sessions = mutableStateMapOf<String,DocumentPaneSession>()
-    private val damaged = mutableStateListOf<String>()
     private var loader: Job? = null
     private data class Jump(val row: PageEntity, val toggleLayout: Boolean,val textIndex: Int? = null)
     private var requestedJump: Jump? = null
     private var scroll: Job? = null
     private var readingDelay: Job? = null
     private var latestFocus = 0
-    private var editVersion = 0L
+    private val editVersion get() = document?.editVersion
     internal var completedJumps by mutableIntStateOf(0)
         private set
     internal var navigationError by mutableStateOf<String?>(null)
@@ -158,10 +153,17 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         setTools(tools.copy(tool=Tool.INK,preset=settings.remembered(type)))
     val active get() = sessionAt(index)
     fun sessionAt(i: Int) = pages.getOrNull(i)?.let { sessions[it.id] }
-    fun isDamaged(i: Int) = pages.getOrNull(i)?.id in damaged
+    fun isDamaged(i: Int) = pages.getOrNull(i)?.id in document?.damaged.orEmpty()
     fun refresh() { revision++ }
+
+    internal fun pageChanged(id: String) {
+        val pane = sessions[id] ?: return
+        if (pane === active && pane.selectedBox() !is ImageElement) rich?.crop = null
+        refresh()
+        life.pageChanged(id)
+    }
     fun flushBlocking(timeoutMs: Long = 1500L): FlushResult {
-        val result = writer.flushBlocking(timeoutMs)
+        val result = document?.writer?.flushBlocking(timeoutMs) ?: FlushResult.SAVED
         when (result) {
             FlushResult.TIMED_OUT -> message = "保存仍在后台进行，尚未确认写入完成"
             FlushResult.CANCELLED -> message = "等待保存被中断，尚未确认写入完成"
@@ -171,17 +173,18 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         }
         return result
     }
-    internal suspend fun canNavigate() = writer.flushForNavigation().await().canNavigate
-    internal fun pendingSave() = writer.flushForNavigation()
+    internal suspend fun canNavigate() = pendingSave().await().canNavigate
+    internal fun pendingSave(): Deferred<FlushResult> =
+        document?.writer?.flushForNavigation() ?: CompletableDeferred(FlushResult.SAVED)
     internal suspend fun awaitPage() { loader?.join() }
     override fun onCleared() {
-        savePosition()
+        // Workspace persists the focused camera while all pane identities are intact.
+        // A discarded comparison tab must never overwrite that position during teardown.
+        if (desk == null) savePosition()
         desk?.takeIf { it.home === this }?.close()
         settings.close()
         palette.close()
-        pdf?.close()
-        rich?.close()
-        writer.flush().invokeOnCompletion { io.cancel() }
+        detachDocument()
     }
 
     private val frozen get() = desk?.let { it.home !== this && it.home.busy } == true
@@ -270,8 +273,11 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
 
     internal fun export(request: ExportRequest, uri: Uri) {
         if (uri == exporting) return // A duplicate result cannot own an in-flight destination.
-        val occupied = busy
+        val opened = document
+        val occupied = busy || frozen || opened?.panes?.any { it.busy || it.rich?.draft != null } == true
         if (!occupied) {
+            opened?.panes?.forEach { it.life.finishInput() }
+            opened?.changing = true
             busy = true
             exporting = uri
             message = null
@@ -279,10 +285,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         }
         val job = viewModelScope.launchExport(host.createdDocument(uri, request.kind), prepare = {
             request.validate(occupied, book?.id, ::canNavigate)
-            val rows = if (request.kind == Output.PAGE) {
-                listOf(checkNotNull(pages.find { it.id == request.pageId }) { "页面已删除" })
-            } else pages
-            val latest = sessions.mapValues { it.value.scene }
+            val rows = request.rows(checkNotNull(opened))
+            val latest = opened.panes.flatMap { it.sessions.values }.associate { it.pageId to it.scene }
             val source = pdf?.source
             val assets = rich?.assets
             val board = infinite
@@ -297,6 +301,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             else message = "已导出 · ${request.kind.label}"
             if (!occupied) {
                 exporting = null
+                opened?.changing = false
                 progress = null
                 busy = false
             }
@@ -306,7 +311,10 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
 
     internal suspend fun thumbnailFor(row: PageEntity): android.graphics.Bitmap {
-        val scene = sessions[row.id]?.scene
+        // A different camera may own the only copy newer than the last .bin.
+        val opened = checkNotNull(document)
+        check(row.documentId == opened.book.id)
+        val scene = opened.panes.firstNotNullOfOrNull { it.sessions[row.id]?.scene }
         val tiles = pdf?.tiles
         val assets = rich?.assets
         val board = infinite
@@ -329,14 +337,14 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     fun rename(id: String,title: String,isFolder: Boolean) = action {
         if (isFolder) dao.renameFolder(id,title) else {
             dao.renameDocument(id,title)
-            desk?.tabs?.get(id)?.renameOpen(title)
+            desk?.opened(id)?.renameOpen(title)
         }
     }
     internal fun move(id: String,isFolder: Boolean,from: String?,target: String?) = action {
         dao.moveItem(id,isFolder,from,target)
         if (!isFolder) {
-            val opened = desk?.tabs?.get(id) ?: this
-            opened.book?.takeIf { it.id == id && it.folderId != target }?.let { opened.book = it.copy(folderId=target) }
+            val opened = (desk?.opened(id) ?: this).document
+            if (opened?.book?.id == id) opened.book = opened.book.copy(folderId=target)
         }
     }
     fun remove(id: String,isFolder: Boolean) = action {
@@ -384,75 +392,85 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         enter(checkNotNull(dao.document(docId)))
     }
     fun open(doc: DocumentEntity) = action { enter(doc) }
-    internal suspend fun enter(doc: DocumentEntity,targetPage: String? = null) {
+    internal suspend fun enter(doc: DocumentEntity,targetPage: String? = null,shared: OpenDocument? = null) {
         desk?.let { if (it.home === this) return it.show(doc) }
         if (book != null && !canNavigate()) return
-        savePosition()
-        scroll?.cancel()
-        loader?.cancel()
-        sessions.clear()
-        damaged.clear()
-        pages = dao.pages(doc.id)
-        if (pages.isEmpty()) {
+        require(shared == null || shared.book.id == doc.id)
+        val rows = shared?.pages ?: dao.pages(doc.id).ifEmpty {
             dao.insertPage(page(doc,0))
-            pages = dao.pages(doc.id)
+            dao.pages(doc.id)
         }
         val explicit = targetPage?.let { id ->
-            pages.indexOfFirst { it.id == id }.also { check(it >= 0) { "目标页已移除" } }
+            rows.indexOfFirst { it.id == id }.also { check(it >= 0) { "目标页已移除" } }
         }
-        pdf?.close()
-        rich?.close()
-        rich = RichSession(ImageAssets(host.filesDir,doc.id)) { failed ->
-            if (book?.id == doc.id) {
-                if (failed) message = "图片未能加载，请选中图片后点重试"
-                refresh()
-            }
-        }
-        book = doc
-        renderers(1)
+        savePosition()
+        detachDocument()
+        val opened = shared ?: OpenDocument(host,doc,rows)
+        document = opened
+        opened.attach(this)
+        rich = RichSession(opened.assets,opened.images)
+        if (desk == null) opened.renderers(1,listOf(this))
         continuous = !infinite && (prefs.all["continuous."+doc.id] as? Boolean ?: true)
         select(explicit ?: if (infinite) 0 else settings.lastPage(doc.id,pages))
     }
-    private var shares = 0
-    internal fun renderers(visible: Int) {
-        val doc = book ?: return
-        if (shares == visible && (visible == 0 || doc.type != PDF_DOCUMENT || pdf != null)) return
-        shares = visible
-        rich?.images?.budget(visible)
-        pdf?.close()
-        pdf = if (visible > 0 && doc.type == PDF_DOCUMENT) {
-            val mb = host.getSystemService(ActivityManager::class.java)?.memoryClass ?: 128
-            val memory = PdfMemory(mb/visible,Runtime.getRuntime().maxMemory()/visible)
-            PdfSession(dao, File(host.filesDir,"documents/${doc.id}/source.pdf"),doc.id,memory,host.store)
-        } else null
-        refresh()
-    }
 
-    internal fun renameOpen(title: String) { book = book?.copy(title=title) }
-    fun leave() = action {
-        if (!canNavigate()) return@action
-        savePosition()
+    private fun detachDocument() {
         scroll?.cancel()
+        readingDelay?.cancel()
         loader?.cancel()
-        pdf?.close()
-        pdf = null
-        if (infinite) continuous = true
         rich?.close()
         rich = null
         sessions.clear()
-        damaged.clear()
-        book = null
-        pages = emptyList()
+        document?.detach(this)
+        document = null
+    }
+
+    internal fun renameOpen(title: String) { document?.let { it.book = it.book.copy(title=title) } }
+    fun leave() = action {
+        if (!canNavigate()) return@action
+        savePosition()
+        if (infinite) continuous = true
+        detachDocument()
         immersive = false
     }
+
+    /** Finish real input before raising the shared busy guard. The second camera
+     * must not race a structural edit or lose a draft to a page-list reset. */
+    private fun changeDocument(change: suspend () -> Unit) {
+        val opened = document ?: return
+        val panes = opened.panes
+        if (busy || frozen) return
+        if (panes.any { it.busy || it.rich?.draft != null }) {
+            message = "请先完成当前编辑"
+            return
+        }
+        panes.forEach { it.life.finishInput() }
+        action {
+            opened.changing = true
+            try { change() } finally { opened.changing = false }
+        }
+    }
+
+    fun toggleBookmark() {
+        val opened = document ?: return
+        val position = index
+        val row = pages.getOrNull(position) ?: return
+        if (infinite) return
+        changeDocument {
+            check(dao.setBookmark(row.documentId,row.id,!row.bookmarked) == 1) { "目标页已移除" }
+            opened.publish(opened.pages.toMutableList().apply { set(position,row.copy(bookmarked=!row.bookmarked)) })
+            opened.panes.forEach { it.refresh() }
+        }
+    }
+
     fun addPage() {
         val current = book ?: return
         insertPage(pages.size, PageTemplate.valueOf(current.defaultTemplate), inherit=true)
     }
 
     fun insertPage(at: Int, template: PageTemplate, referenceIndex: Int = pages.lastIndex,
-                   inherit: Boolean = false) = action {
-        if (infinite) return@action
+                   inherit: Boolean = false) = changeDocument {
+        if (infinite) return@changeDocument
         val reference = pages[referenceIndex]
         val defaults = book?.takeIf { inherit }
         val draft = PlannedPage(id(), null, reference.width, reference.height, template,
@@ -460,25 +478,29 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         changePages(pages.plan().insert(at, draft), if (at <= index) index+1 else at)
     }
 
-    fun movePage(from: Int, to: Int) = action {
-        if (infinite) return@action
+    fun movePage(from: Int, to: Int) = changeDocument {
+        if (infinite) return@changeDocument
         changePages(pages.plan().move(from, to), to)
     }
 
-    fun deletePage(at: Int = index) = action {
-        if (pages.size <= 1) return@action
+    fun deletePage(at: Int = index) = changeDocument {
+        if (pages.size <= 1) return@changeDocument
         val next = if (at < index) index-1 else minOf(index,pages.lastIndex-1)
         changePages(pages.plan().delete(at),next,pages[at].id)
     }
 
     private suspend fun changePages(plan: DocumentPagePlan, target: Int, removed: String? = null) {
-        val doc = book?.id ?: return
+        val opened = document ?: return
+        val doc = opened.book.id
         val before = pages
-        if (!canNavigate()) return
-        loader?.cancel()
+        val positions = opened.panes.associateWith { before[it.index].id }
+        check(canNavigate()) { "保存未完成，请先重试保存" }
         var cleanupError: Exception? = null
         val after = withContext(Dispatchers.IO + NonCancellable) {
-            val next = plan.pages.mapIndexed { i, p -> p.entity(doc, i) }
+            val original = before.associateBy { it.id }
+            val next = plan.pages.mapIndexed { i, p ->
+                original[p.pageId]?.copy(pageIndex=i) ?: p.entity(doc,i)
+            }
             try {
                 host.store.editPages(epoch,doc,before.first().id != next.first().id,removed) {
                     dao.applyPlan(doc,before,next)
@@ -489,9 +511,18 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             }
             next
         }
-        removed?.let { sessions.remove(it); damaged.remove(it) }
-        pages = after
-        select(target)
+        removed?.let(opened::remove)
+        opened.publish(after,reordered=true)
+        for ((pane,id) in positions) {
+            removed?.let { pane.sessions.remove(it) }
+            val samePage = after.indexOfFirst { it.id == id }
+            val next = when {
+                pane === this -> target
+                samePage >= 0 -> samePage
+                else -> pane.index.coerceIn(after.indices)
+            }
+            pane.select(next)
+        }
         cleanupError?.let { message = "页面已删除，文件清理失败 · ${it.message}" }
     }
 
@@ -501,12 +532,12 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     fun customPaper(pageId: String,name: String,mode: BackgroundMode,scope: PaperScope) =
         applyPaper(pageId,PageTemplate.BLANK,name,mode,scope)
 
-    private fun applyPaper(pageId: String?,template: PageTemplate,name: String?,mode: BackgroundMode,scope: PaperScope) = action {
-        val page = pages.getOrNull(index) ?: return@action
-        if (page.id != pageId || page.sourcePdfPageIndex != null || infinite && name != null) return@action
+    private fun applyPaper(pageId: String?,template: PageTemplate,name: String?,mode: BackgroundMode,scope: PaperScope) = changeDocument {
+        val page = pages.getOrNull(index) ?: return@changeDocument
+        if (page.id != pageId || page.sourcePdfPageIndex != null || infinite && name != null) return@changeDocument
         val doc = page.documentId
         val asset = name?.let { host.templates.copyToDocument(it,doc) }
-        if (host.store.generation != epoch || pages.getOrNull(index) != page) return@action
+        if (host.store.generation != epoch || pages.getOrNull(index) != page) return@changeDocument
         val first = pages.first()
         val changesFirst = (scope == PaperScope.ALL || first.id == page.id) && first.sourcePdfPageIndex == null &&
             (first.template != template.name || first.backgroundAssetName != asset || first.backgroundMode != mode)
@@ -515,10 +546,11 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         }
         val rows = dao.pages(doc)
         val current = checkNotNull(dao.document(doc))
-        if (book?.id != doc) return@action
-        book = current
-        pages = rows
-        refresh()
+        if (book?.id != doc) return@changeDocument
+        val opened = checkNotNull(document)
+        opened.book = current
+        opened.publish(rows)
+        opened.panes.forEach { it.refresh() }
     }
     private fun navigationFailed(reason: String) {
         navigationError = reason
@@ -572,6 +604,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         life.stopMotion()
         if (row == null || row.documentId != book?.id) return navigationFailed("目标页已失效")
         if (frozen || busy && requestedJump == null) return navigationFailed("正在处理其他操作，请稍后重试")
+        if (!busy) life.finishInput()
         clearNavigationError()
         requestedJump = Jump(row,toggle,textIndex)
         if (busy) return // One save barrier, latest destination wins.
@@ -633,6 +666,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         readingDelay?.cancel()
         readingDelay = null
         if (infinite || book == null || epoch != host.store.generation) return
+        val focused = desk?.current
+        if (focused !== this && focused?.document === document) return
         pages.getOrNull(index)?.let { settings.rememberPage(it,index) }
     }
 
@@ -647,34 +682,31 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         active?.tools = tools
         refresh()
         val window = listOf(i,i-1,i+1,i-2,i+2).mapNotNull { pages.getOrNull(it) }
+        val opened = checkNotNull(document)
+        val keep = window.mapTo(hashSetOf()) { it.id }
+        sessions.keys.toList().filterNot(keep::contains).forEach(sessions::remove)
+        opened.retain(this,keep)
         loader = viewModelScope.launch {
-            val keep = window.map { it.id }.toSet()
-            sessions.keys.toList().filterNot(keep::contains).forEach(sessions::remove)
             for (page in window) {
-                if (sessions.containsKey(page.id) || page.id in damaged) continue
+                if (sessions.containsKey(page.id) || page.id in opened.damaged) continue
                 try {
-                    val (result,pane) = withContext(Dispatchers.IO) {
-                        val read = host.store.read(page.documentId,page.id)
-                        val scene = read.scene ?: PageScene(page.id,page.width,page.height)
-                        require(scene.width == page.width && scene.height == page.height)
-                        read to DocumentPaneSession(page.documentId,scene) { updated ->
-                            writer.dirty(page.documentId,updated)
-                            editVersion++
-                        }
-                    }
-                    when (result.status) {
-                        LoadStatus.DAMAGED -> { damaged.add(page.id); message = "页面损坏，原件和备份已保留" }
+                    val (status,session) = opened.load(page)
+                    ensureActive()
+                    when (status) {
+                        LoadStatus.DAMAGED -> { opened.damaged.add(page.id); message = "页面损坏，原件和备份已保留" }
                         LoadStatus.RECOVERED -> message = "已从备份恢复页面"
                         LoadStatus.RESCUED -> message = "原文件损坏，当前显示另存的恢复副本"
                         else -> Unit
                     }
-                    if (result.status != LoadStatus.DAMAGED) {
-                        pane.continuous = continuous
-                        pane.tools = tools
-                        sessions[page.id] = pane
+                    if (status != LoadStatus.DAMAGED) {
+                        sessions[page.id] = session.bind(paneId).also {
+                            it.continuous = continuous
+                            it.tools = tools
+                        }
+                        opened.annotations.update(page.id,session.scene.elements.isNotEmpty())
                     }
                 } catch (e: CancellationException) { throw e }
-                  catch (e: Exception) { damaged.add(page.id); message = "读取失败 · ${e.message}" }
+                  catch (e: Exception) { opened.damaged.add(page.id); message = "读取失败 · ${e.message}" }
                 refresh()
             }
         }

@@ -152,6 +152,7 @@ internal fun NotebookModel.toggleZoom() {
     if (busy) return
     rich?.capturing = false
     rich?.zoom?.toggle()
+    document?.updateWindows()
     refresh()
 }
 

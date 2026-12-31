@@ -257,6 +257,23 @@ internal class InkView(context: Context,
             surfaceHeight = 0
         }
         retry.isVisible = false
+        releaseWindows()
+    }
+
+    internal fun pageChanged(id: String) {
+        if (veil.isVisible) veil.discardContent(model.dark,display.lastSubmission)
+        if (!surfaceReady || display.frame.sheets.none { it.pane?.pageId == id }) return
+        overlay.checkHandoff(model.rich?.crop)
+        // The input owner and its magnifier already submit a final commit. Redraw
+        // an idle comparison camera immediately, even before Compose's next frame.
+        if (model.document?.paired == true && gesture == null && mirrored == null) redraw()
+    }
+
+    internal fun replanPdf() {
+        if (surfaceReady && model.pdf != null) redraw()
+    }
+
+    internal fun releaseWindows() {
         requests?.clear()
         plannedPdf?.release(pdfWindow)
         plannedPdf = null
@@ -380,8 +397,7 @@ internal class InkView(context: Context,
             failed = { pdf, e ->
                 if (current(pdf)) {
                     if (e is OutOfMemoryError && pdf.reduceMemory()) {
-                        model.refresh()
-                        redraw()
+                        model.document?.pdfReduced(lifecycle)
                         model.message = "内存不足，已降低 PDF 显示清晰度"
                     } else model.message = "PDF 局部渲染失败，请调整缩放或清晰度后重试"
                 }
@@ -621,7 +637,7 @@ internal class InkView(context: Context,
                 page.sourcePdfPageIndex?.let { PdfViewport(it, page.width, page.height, local) }
             }
             plannedPdf = tiles
-            tiles.request(regions,width,height,pdfWindow,split=reader!=null) { offset ->
+            tiles.request(regions,width,height,pdfWindow,split=reader!=null || model.document?.paired==true) { offset ->
                 model.pages.getOrNull(anchor + offset)?.planned()
             }
         } else null

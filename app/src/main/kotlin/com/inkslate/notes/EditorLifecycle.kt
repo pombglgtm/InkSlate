@@ -31,6 +31,18 @@ internal class EditorLifecycle {
         try { finishDock?.invoke() }
         finally { finishActive?.invoke() }
     }
+    fun releaseWindows() {
+        main?.releaseWindows()
+        dock?.releaseWindows()
+    }
+    fun replanPdf() {
+        main?.replanPdf()
+        dock?.replanPdf()
+    }
+    fun pageChanged(id: String) {
+        main?.pageChanged(id)
+        dock?.pageChanged(id)
+    }
     fun stopMotion() {
         main?.stopMotion()
         dock?.stopMotion()

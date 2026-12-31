@@ -22,7 +22,6 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.inkslate.canvas.*
@@ -32,17 +31,18 @@ import com.inkslate.pdf.color
 import kotlin.math.*
 
 /** In the editor window, with a fixed input area independent of the scrollable controls. */
-@Composable internal fun TextPanel(model: NotebookModel,draft: TextDraft) = key(draft.element.id) {
+@Composable internal fun TextPanel(model: NotebookModel,draft: TextDraft) = key(model.paneId,draft.element.id) {
     val initial = draft.element
-    var content by rememberSaveable(stateSaver=TextFieldValue.Saver) {
-        mutableStateOf(TextFieldValue(initial.markdownText,TextRange(initial.markdownText.length)))
+    var content by draft.input
+    var color by draft.color
+    var font by draft.font
+    var alignment by draft.alignment
+    var fill by draft.fill
+    var border by draft.border
+    DisposableEffect(draft) {
+        onDispose { if (content.composition != null) content=content.copy(composition=null) }
     }
     var tooLong by rememberSaveable { mutableStateOf(false) }
-    var color by rememberSaveable { mutableIntStateOf(initial.colorArgb) }
-    var font by rememberSaveable { mutableFloatStateOf(initial.fontSize) }
-    var alignment by rememberSaveable { mutableStateOf(initial.alignment) }
-    var fill by rememberSaveable { mutableStateOf(initial.fill) }
-    var border by rememberSaveable { mutableStateOf(initial.border) }
     var palette by rememberSaveable { mutableStateOf(false) }
     var preview by rememberSaveable { mutableStateOf(false) }
     val edited = initial.copy(markdownText=content.text,fontSize=font,colorArgb=color,
@@ -75,7 +75,7 @@ import kotlin.math.*
         val compact = height < 242.dp
         val expanded = height >= 338.dp
         // In a pair keep the edited pane in view, whichever pane owns the draft.
-        val leading = side && model.desk?.right?.let { it == model.book?.id } == true
+        val leading = side && model.desk?.right?.let { it == model.paneId } == true
         val shape = when {
             leading -> RoundedCornerShape(topEnd=20.dp,bottomEnd=20.dp)
             side -> RoundedCornerShape(topStart=20.dp,bottomStart=20.dp)

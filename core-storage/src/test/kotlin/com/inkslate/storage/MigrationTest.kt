@@ -88,7 +88,8 @@ class MigrationTest {
         open().use { library ->
             val dao = library.dao()
             val db = library.openHelper.writableDatabase
-            assertEquals(4, db.version)
+            assertEquals(5, db.version)
+            assertTrue(dao.allPages().none { it.bookmarked })
             db.query("SELECT title, favorite, folderId FROM documents WHERE id='d'").use {
                 assertTrue(it.moveToFirst())
                 assertEquals("M1", it.getString(0))

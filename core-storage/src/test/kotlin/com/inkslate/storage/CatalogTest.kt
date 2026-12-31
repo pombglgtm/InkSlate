@@ -99,12 +99,13 @@ class CatalogTest {
             sqlite.execSQL("INSERT INTO pdf_text VALUES ('d','a',2,'旧版','${tokens("旧版")}')")
             sqlite.version = 2
         }
-        assertEquals(4,db.openHelper.writableDatabase.version)
+        assertEquals(5,db.openHelper.writableDatabase.version)
         runBlocking {
             val migrated = dao.allDocs().single()
             assertTrue(migrated.createdAt > 0 && migrated.updatedAt == migrated.createdAt)
             assertNull(migrated.defaultBackgroundAsset)
             assertNull(dao.pages("d").single().backgroundAssetName)
+            assertFalse(dao.pages("d").single().bookmarked)
             assertEquals("旧版",dao.allFolders().single().title)
             assertTrue(dao.allDocs().single().favorite)
             assertEquals("a",dao.global("旧版").single().pageId)

@@ -94,7 +94,7 @@ class WorkspaceTest {
             b.addPage()
             settled()
             val second = b.book!!
-            space.closeTab(doc.id)
+            space.closeTab(checkNotNull(space.opened(doc.id)).paneId)
             settled()
             home.open(doc)
             settled()
@@ -126,7 +126,7 @@ class WorkspaceTest {
         settled()
         val key = "reading.${doc.id}"
         val last = a.active!!.pageId
-        space.closeTab(doc.id)
+        space.closeTab(checkNotNull(space.opened(doc.id)).paneId)
         settled()
         val stale = GlobalHit(doc.id,doc.title,"文本框","已删","missing",1,-1)
         home.action { space.show(doc,hit=stale) }
@@ -137,7 +137,7 @@ class WorkspaceTest {
         settled()
         assertEquals(last,active.active!!.pageId)
         for (bad in listOf("","-9:gone","bad:$last","98765432123456:gone",null)) {
-            space.closeTab(doc.id)
+            space.closeTab(checkNotNull(space.opened(doc.id)).paneId)
             settled()
             if (bad==null) prefs.edit().putInt(key,3).apply() else prefs.edit().putString(key,bad).apply()
             home.open(doc)
@@ -159,13 +159,13 @@ class WorkspaceTest {
             assertEquals(hit.pageId,active.active!!.pageId)
             assertEquals(hit.pageId to 0,active.rich!!.focusText)
         }
-        space.closeTab(doc.id)
+        space.closeTab(checkNotNull(space.opened(doc.id)).paneId)
         settled()
         explicit()
         active.focus(3,active.reset)
         await { active.index==3 }
         explicit()
-        space.closeTab(doc.id)
+        space.closeTab(checkNotNull(space.opened(doc.id)).paneId)
         settled()
         home.open(doc)
         settled()
@@ -813,7 +813,7 @@ class WorkspaceTest {
         val reader = create("close")
         val zoom = reader.rich!!.zoom
         reader.toggleZoom()
-        space.closeTab(reader.book!!.id)
+        space.closeTab(reader.paneId)
         settled()
         assertNull(space.current)
         assertFalse(zoom.enabled)
@@ -995,13 +995,13 @@ class WorkspaceTest {
         settled()
         home.remove(first.id,false)
         settled()
-        assertFalse(first.id in space.tabs)
+        assertNull(space.opened(first.id))
         assertTrue(runBlocking { dao.document(first.id)!!.isTrashed })
         home.open(b.book!!)
         settled()
-        space.closeTab(board.book!!.id)
+        space.closeTab(board.paneId)
         settled()
-        space.closeTab(b.book!!.id)
+        space.closeTab(b.paneId)
         settled()
         assertNull(space.current)
     }
@@ -1019,7 +1019,7 @@ class WorkspaceTest {
         val pane = a.active!!
         InkViewHarness(a,lifecycle=a.life).use {
             it.event(200,ACTION_DOWN,true,170f to 220f)
-            space.closeTab(pane.documentId)
+            space.closeTab(a.paneId)
             settled()
         }
         assertEquals(1,runBlocking { app.store.read(pane.documentId,pane.pageId) }.scene!!.elements.size)

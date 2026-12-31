@@ -90,6 +90,28 @@ class PageFiles(
         return relevant.size
     }
 
+    /** Only candidates with a main, backup or rescue file need decoding. Release the
+     * repository mutex between pages so saves and interactive reads take precedence. */
+    suspend fun annotatedPages(epoch: Long,doc: String,pages: Set<String>): Set<String> {
+        val candidates = lock.withLock {
+            check(epoch == generation) { "旧会话已关闭" }
+            files.storedPages(doc).intersect(pages)
+        }
+        val hits = mutableSetOf<String>()
+        for (id in candidates) {
+            currentCoroutineContext().ensureActive()
+            lock.withLock {
+                check(epoch == generation) { "旧会话已关闭" }
+                if (exists(doc,id)) {
+                    val read = files.read(doc,id)
+                    check(read.status != LoadStatus.DAMAGED) { "有页面损坏，未能核实批注" }
+                    if (read.scene?.elements?.isNotEmpty() == true) hits.add(id)
+                }
+            }
+        }
+        return hits
+    }
+
     suspend fun read(doc: String,page: String): PageRead = lock.withLock {
         require(exists(doc,page)) { "页面已删除" }
         files.read(doc,page)

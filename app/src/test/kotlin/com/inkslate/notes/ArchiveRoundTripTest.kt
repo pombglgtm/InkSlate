@@ -272,7 +272,7 @@ class ArchiveRoundTripTest {
             await()
             assertEquals(0,reader.index)
             assertNull(reader.pages[0].sourcePdfPageIndex)
-            space.closeTab("pdf")
+            space.closeTab(reader.paneId)
             await()
             assertFalse(space.paired)
             writer.setTools(writer.active!!.tools.copy(tool=Tool.INK))
@@ -283,7 +283,7 @@ class ArchiveRoundTripTest {
                 await()
             }
             assertEquals(listOf(card),writer.active!!.scene.elements)
-            assertEquals("pdf",space.left)
+            assertEquals("pdf",space.tabs[space.left]?.book?.id)
             val reopened = space.current!!
             assertEquals(2,reopened.index)
             InkViewHarness(reopened,lifecycle=reopened.life).use { h ->

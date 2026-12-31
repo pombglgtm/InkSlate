@@ -52,8 +52,12 @@ internal class Workspace(val home: NotebookModel) {
     init { home.desk = this }
     fun resize(value: Float) { ratio = value.coerceIn(.25f,.75f) }
 
+    /** Tabs are addressed by pane, resource ownership and shelf actions by document. */
+    fun opened(docId: String): NotebookModel? =
+        current?.takeIf { it.book?.id == docId } ?: tabs.values.firstOrNull { it.book?.id == docId }
+
     fun focus(model: NotebookModel) {
-        val id = model.book?.id ?: return
+        val id = model.paneId
         if (active == id || model !in visible || locked) return
         current?.let {
             it.life.finishInput()
@@ -63,12 +67,24 @@ internal class Workspace(val home: NotebookModel) {
             it.refresh()
         }
         active = id
+        model.savePosition()
+        model.document?.updateWindows()
     }
 
     private fun arrange(first: String?,second: String?,focus: String?) {
         require(second == null || first != null && first != second)
         require(focus == first || focus == second)
         val full = current?.immersive == true && focus != null
+        // A comparison camera lives only while the pair is visible. Keep the focused
+        // camera when collapsing, even when it was the second one opened.
+        val keep = setOfNotNull(first,second)
+        for (group in tabs.values.groupBy { it.document }.values) if (group.size > 1) {
+            val surviving = group.filter { it.paneId in keep }
+            if (surviving.size < 2) {
+                val primary = surviving.singleOrNull() ?: current?.takeIf { it in group } ?: group.first()
+                group.filterNot { it === primary }.forEach { release(it.paneId) }
+            }
+        }
         left = first
         right = second
         active = focus
@@ -80,25 +96,35 @@ internal class Workspace(val home: NotebookModel) {
                 model.rich?.zoom?.close()
                 model.rich?.capturing = false
             }
-            model.renderers(if (model in views) views.size else 0)
+        }
+        val groups = views.groupBy { it.document }
+        for (doc in tabs.values.mapNotNull { it.document }.distinct()) {
+            doc.renderers(groups.size,groups[doc].orEmpty())
         }
     }
 
     fun fullscreen(value: Boolean) {
         visible.forEach { it.life.finishInput(); it.immersive=value; it.refresh() }
+        visible.mapNotNull { it.document }.distinct().forEach { it.updateWindows() }
     }
 
-    private suspend fun editor(doc: DocumentEntity,targetPage: String? = null): NotebookModel {
+    private suspend fun editor(doc: DocumentEntity,targetPage: String? = null,comparison: NotebookModel? = null): NotebookModel {
         val live = checkNotNull(dao.document(doc.id)?.takeUnless { it.isTrashed }) { "文档已移入回收站或被删除" }
-        tabs[doc.id]?.let { return it }
+        val existing = opened(doc.id)
+        if (comparison == null && existing != null) return existing
+        if (comparison != null) {
+            check(comparison.book?.id == doc.id)
+            tabs.values.firstOrNull { it !== comparison && it.book?.id == doc.id }?.let { return it }
+        }
         val store = ViewModelStore()
         try {
             val model = ViewModelProvider(store,ViewModelProvider.AndroidViewModelFactory(app))[NotebookModel::class.java]
             model.desk = this
-            model.enter(live,targetPage)
-            stores[doc.id] = store
-            tabs[doc.id] = model
-            order.add(doc.id)
+            val source = comparison?.pages?.get(comparison.index)?.id
+            model.enter(live,targetPage ?: source,comparison?.document)
+            stores[model.paneId] = store
+            tabs[model.paneId] = model
+            order.add(model.paneId)
             return model
         } catch (e: Throwable) { store.clear(); throw e }
     }
@@ -107,7 +133,7 @@ internal class Workspace(val home: NotebookModel) {
         val all = order.mapNotNull { tabs[it] }
         all.forEach { it.life.finishInput() }
         check(all.none { it.busy || it.rich?.draft != null }) { "请先完成当前编辑" }
-        check(all.map { it.pendingSave() }.awaitAll().all { it.canNavigate }) { "保存未完成，已保留打开的标签" }
+        check(all.distinctBy { it.document }.map { it.pendingSave() }.awaitAll().all { it.canNavigate }) { "保存未完成，已保留打开的标签" }
         all.forEach { it.savePosition() }
     }
 
@@ -115,7 +141,7 @@ internal class Workspace(val home: NotebookModel) {
         val all = order.mapNotNull { tabs[it] }
         all.forEach { it.life.finishInput() }
         // Submit every writer before waiting, even if the first IO queue stalls.
-        val saves = all.map { it.pendingSave() }
+        val saves = all.distinctBy { it.document }.map { it.pendingSave() }
         all.forEach { it.savePosition() }
         val saved = runBlocking { withTimeoutOrNull(timeout) { saves.awaitAll() } }
         if (saved == null) home.message = "仍在后台保存，尚未确认全部写入"
@@ -124,8 +150,9 @@ internal class Workspace(val home: NotebookModel) {
 
     suspend fun show(doc: DocumentEntity,split: Boolean=false,hit: GlobalHit?=null) {
         drain()
-        val model = editor(doc,hit?.pageId)
-        val id = doc.id
+        val comparison = current?.takeIf { split && !paired && it.book?.id == doc.id }
+        val model = editor(doc,hit?.pageId,comparison)
+        val id = model.paneId
         when {
             id == left || id == right -> arrange(left,right,id)
             split && left != null -> arrange(left,id,id)
@@ -133,6 +160,12 @@ internal class Workspace(val home: NotebookModel) {
             else -> arrange(id,right,id)
         }
         if (hit?.pageId != null) model.showHit(hit)
+    }
+
+    fun activate(id: String) {
+        val model = tabs[id] ?: return
+        if (model in visible) focus(model)
+        else model.book?.let { home.open(it) }
     }
 
     fun toggle() {
@@ -145,21 +178,31 @@ internal class Workspace(val home: NotebookModel) {
     }
 
     fun shelf() = home.action { drain(); arrange(null,null,null) }
-    fun closeTab(id: String) = home.action { drain(); discard(listOf(id)) }
+    fun closeTab(paneId: String) = home.action { drain(); removePanes(listOf(paneId)) }
+
+    private fun release(id: String) {
+        tabs.remove(id)
+        order.remove(id)
+        stores.remove(id)?.clear()
+    }
 
     fun discard(ids: List<String>) {
-        for (id in ids) {
-            tabs.remove(id)
-            order.remove(id)
-            stores.remove(id)?.clear()
-        }
+        val removed = ids.toHashSet()
+        removePanes(order.filter { tabs[it]?.book?.id in removed })
+    }
+
+    private fun removePanes(ids: List<String>) {
+        ids.forEach(::release)
         if (left == null) return
         val first = left?.takeIf(tabs::containsKey) ?: right?.takeIf(tabs::containsKey) ?: order.lastOrNull()
         val second = right?.takeIf { it != first && it in tabs }
         arrange(first,second,active?.takeIf { it in tabs } ?: first)
     }
 
-    fun close() { discard(order.toList()) }
+    fun close() {
+        tabs.values.forEach { it.savePosition() }
+        removePanes(order.toList())
+    }
 
     fun captured(model: NotebookModel,page: PageEntity,bounds: Bounds) {
         val doc = model.book ?: return
@@ -183,7 +226,8 @@ internal class Workspace(val home: NotebookModel) {
         val index = checkNotNull(request.page.sourcePdfPageIndex)
         check(origin.id != target.id && target.type != PDF_DOCUMENT && dao.hasOrigin(origin.id,index))
         val note = editor(target)
-        if (note !in visible) arrange(origin.id,target.id,origin.id)
+        val source = checkNotNull(opened(origin.id))
+        if (note !in visible) arrange(source.paneId,note.paneId,source.paneId)
         note.awaitPage()
         val pane = checkNotNull(note.active) { "目标笔记页面不可用" }
         val assets = checkNotNull(note.rich).assets
@@ -215,8 +259,8 @@ internal class Workspace(val home: NotebookModel) {
         drain()
         check(dao.link(link.excerptId) == link) { "摘录已移除" }
         val note = editor(target,link.targetPageId)
-        if (note in visible) arrange(left,right,target.id)
-        else arrange(link.sourceDocId,target.id,target.id)
+        if (note in visible) arrange(left,right,note.paneId)
+        else arrange(checkNotNull(opened(link.sourceDocId)).paneId,note.paneId,note.paneId)
         note.showHit(GlobalHit(target.id,target.title,"摘录","",link.targetPageId,null,null))
         note.awaitPage()
         val pane = checkNotNull(note.active)
@@ -235,10 +279,8 @@ internal class Workspace(val home: NotebookModel) {
         val rows = dao.pages(source.id)
         val page = rows.plan().logicalIndex(link.sourcePageIndex) ?: error("原 PDF 页面已移除")
         val pdf = editor(source,rows[page].id)
-        val target = checkNotNull(note.book).id
-        if (source.id == target) arrange(left,right,target)
-        else if (pdf in visible) arrange(left,right,source.id)
-        else arrange(source.id,target,source.id)
+        if (pdf in visible) arrange(left,right,pdf.paneId)
+        else arrange(pdf.paneId,note.paneId,pdf.paneId)
         pdf.reveal(page,link.rect())
     }
 

@@ -245,7 +245,7 @@ class StudyPanelTest {
             }
             space.focus(model)
             assertTrue(space.paired)
-            if (side) assertEquals(space.right,model.book!!.id)
+            if (side) assertEquals(space.right,model.paneId)
         }
         val pane=model.active!!
         model.beginText(pane,Vec2(40f,80f))

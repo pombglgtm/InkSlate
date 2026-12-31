@@ -44,7 +44,8 @@ data class PageEntity(
     @PrimaryKey val id: String, val documentId: String, val pageIndex: Int, val width: Float,
     val height: Float, val template: String, val sourcePdfPageIndex: Int? = null,
     val backgroundAssetName: String? = null,
-    @ColumnInfo(defaultValue = "'FILL'") val backgroundMode: BackgroundMode = BackgroundMode.FILL
+    @ColumnInfo(defaultValue = "'FILL'") val backgroundMode: BackgroundMode = BackgroundMode.FILL,
+    @ColumnInfo(defaultValue = "0") val bookmarked: Boolean = false
 )
 
 enum class ShelfOrder { MODIFIED, CREATED, NAME }
@@ -137,6 +138,8 @@ abstract class LibraryDao : CatalogDao() {
     abstract fun notebooks(orderBy: ShelfOrder = ShelfOrder.MODIFIED): Flow<List<DocumentEntity>>
     @Query("SELECT * FROM pages WHERE documentId=:doc ORDER BY pageIndex")
     abstract suspend fun pages(doc: String): List<PageEntity>
+    @Query("UPDATE pages SET bookmarked=:marked WHERE documentId=:doc AND id=:page")
+    abstract suspend fun setBookmark(doc: String,page: String,marked: Boolean): Int
     @Query("SELECT EXISTS(SELECT 1 FROM pages WHERE id=:page AND documentId=:doc)")
     abstract suspend fun exists(doc: String,page: String): Boolean
     @Insert abstract suspend fun insertFolder(folder: FolderEntity)
@@ -304,7 +307,7 @@ abstract class LibraryDao : CatalogDao() {
 }
 
 @Database(entities = [FolderEntity::class,DocumentEntity::class,PageEntity::class,PdfText::class,
-    TagEntity::class,DocumentTagCrossRef::class,ExcerptLinkEntity::class,RestoreMarker::class], version = 4,exportSchema = true)
+    TagEntity::class,DocumentTagCrossRef::class,ExcerptLinkEntity::class,RestoreMarker::class], version = 5,exportSchema = true)
 abstract class Library : RoomDatabase() {
     abstract fun dao(): LibraryDao
 }
@@ -323,5 +326,11 @@ val LIBRARY_3_4 = object : Migration(3,4) {
     }
 }
 
+val LIBRARY_4_5 = object : Migration(4,5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE pages ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
 fun RoomDatabase.Builder<Library>.withLibraryMigrations() =
-    addMigrations(LIBRARY_1_2,LIBRARY_2_3,LIBRARY_3_4)
+    addMigrations(LIBRARY_1_2,LIBRARY_2_3,LIBRARY_3_4,LIBRARY_4_5)
