@@ -18,7 +18,7 @@ import org.robolectric.annotation.*
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class BookmarkStorageTest {
     private val app = RuntimeEnvironment.getApplication()
-    private val out = File("../build/reports/v1.1.0/samples/storage").apply { mkdirs() }
+    private val out = File("../build/reports/v1.2.0-rc1/samples/storage").apply { mkdirs() }
     private fun fixture(name: String) = checkNotNull(javaClass.getResourceAsStream("/study/$name"))
 
     // Synthetic database and unmodified library archive produced by v1.0.0 (eee0c2e).
@@ -37,7 +37,7 @@ class BookmarkStorageTest {
             try {
                 val dao = db.dao()
                 val sql = db.openHelper.writableDatabase
-                assertEquals(5,sql.version)
+                assertEquals(6,sql.version)
                 assertEquals(2,dao.allFolders().size)
                 assertEquals(3,dao.allDocs().size)
                 assertTrue(dao.document("book")!!.favorite)
@@ -55,7 +55,7 @@ class BookmarkStorageTest {
                 println("v4->${sql.version} pass=$pass pages=${dao.allPages()}")
             } finally { db.close() }
         }
-        file.copyTo(out.resolve("room-v5.db"),overwrite=true)
+        file.copyTo(out.resolve("room-v6.db"),overwrite=true)
         Unit
     }
 

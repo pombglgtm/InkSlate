@@ -24,6 +24,11 @@ import com.inkslate.storage.PageEntity
 import com.inkslate.storage.ShelfOrder
 import java.io.Closeable
 
+internal enum class SplitOrientation(val action: String) {
+    HORIZONTAL("切换上下分屏"), VERTICAL("切换左右分屏");
+    fun other() = if (this == HORIZONTAL) VERTICAL else HORIZONTAL
+}
+
 internal enum class SideAction(val title: String) {
     ERASE("切换橡皮擦"), SELECT("切换套索"), PREVIOUS("切换上一笔刷")
 }
@@ -41,6 +46,8 @@ internal data class TapePreset(val width: Float = 30f,val color: Int = 0xff51bba
 internal class InkSettings(private val prefs: SharedPreferences,
                            private val penChanged: (PenBox) -> Unit = {}) : Closeable {
     private companion object {
+        const val EXCERPTS = "excerptFrames"
+        const val ORIENTATION = "splitOrientation"
         const val TAP_HISTORY = "tapHistory"
         const val ORDER = "shelfOrder"
         const val HOVER = "showStylusHover"
@@ -106,6 +113,15 @@ internal class InkSettings(private val prefs: SharedPreferences,
         prefs.edit { putString(QUICK,colors.joinToString(",",transform=::rgbHex)) }
     }
     fun resetQuickColors() { prefs.edit { remove(QUICK) } }
+
+    private fun readOrientation() = SplitOrientation.entries.find { it.name == prefs.all[ORIENTATION] }
+        ?: SplitOrientation.HORIZONTAL
+    var splitOrientation by mutableStateOf(readOrientation())
+        private set
+    fun changeOrientation(value: SplitOrientation) { prefs.edit { putString(ORIENTATION,value.name) } }
+    var showExcerptFrames by mutableStateOf(prefs.all[EXCERPTS] as? Boolean ?: true)
+        private set
+    fun changeExcerptFrames(enabled: Boolean) { prefs.edit { putBoolean(EXCERPTS,enabled) } }
 
     private fun readOrder() = ShelfOrder.entries.find { it.name == prefs.all[ORDER] } ?: ShelfOrder.MODIFIED
     var shelfOrder by mutableStateOf(readOrder())
@@ -217,6 +233,8 @@ internal class InkSettings(private val prefs: SharedPreferences,
         private set
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == EXCERPTS || key == null) showExcerptFrames = prefs.all[EXCERPTS] as? Boolean ?: true
+        if (key == ORIENTATION || key == null) splitOrientation = readOrientation()
         if (key == QUICK || key == null) quickColors = readQuickColors()
         if (key == ORDER || key == null) shelfOrder = readOrder()
         if (key == DARK || key == null) dark = prefs.all[DARK] as? Boolean ?: false
@@ -367,6 +385,12 @@ internal class InkSettings(private val prefs: SharedPreferences,
                 }
                 HorizontalDivider(Modifier.padding(vertical=8.dp))
                 PdfNightOptions(settings)
+                Row(Modifier.fillMaxWidth().toggleable(settings.showExcerptFrames,role=Role.Switch,
+                    onValueChange=settings::changeExcerptFrames).padding(vertical=10.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("显示原文摘录框",Modifier.weight(1f))
+                    Switch(settings.showExcerptFrames,null)
+                }
                 HorizontalDivider(Modifier.padding(vertical=8.dp))
                 Text("手写笔侧键动作",style=MaterialTheme.typography.labelLarge)
                 Column(Modifier.selectableGroup()) {

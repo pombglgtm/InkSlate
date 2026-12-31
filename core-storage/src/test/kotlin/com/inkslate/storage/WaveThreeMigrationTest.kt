@@ -33,7 +33,7 @@ class WaveThreeMigrationTest {
             try {
                 val db = library.openHelper.writableDatabase
                 val dao = library.dao()
-                assertEquals(5,db.version)
+                assertEquals(6,db.version)
                 assertTrue(dao.allPages().none { it.bookmarked })
                 assertEquals(2,dao.allFolders().size)
                 assertEquals(FolderEntity("folder","root","单元"),dao.allFolders().single { it.id=="folder" })
@@ -61,8 +61,8 @@ class WaveThreeMigrationTest {
                 println("UPGRADE v3->${db.version} pass=${it+1} docs=${dao.allDocs()} pages=${dao.allPages()} fts=${dao.global("银杏")}")
             } finally { library.close() }
         }
-        val out = File("../build/reports/v1.1.0/samples/storage").apply { mkdirs() }
-        file.copyTo(out.resolve("from-v3-room-v5.db"),overwrite=true)
+        val out = File("../build/reports/v1.2.0-rc1/samples/storage").apply { mkdirs() }
+        file.copyTo(out.resolve("from-v3-room-v6.db"),overwrite=true)
         Unit
     }
 }

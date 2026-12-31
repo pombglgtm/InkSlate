@@ -29,7 +29,7 @@ internal class ScribbleFeedback {
             return false
         }
         val p = sheet.transform.screen(world)
-        paint.color = if (frame.darkInk(sheet)) 0xff7ae4db.toInt() else 0xff08766e.toInt()
+        paint.color = if (frame.darkInkAt(sheet,p)) 0xff7ae4db.toInt() else 0xff08766e.toInt()
         paint.alpha = (165*(1f-age)).toInt()
         paint.strokeWidth = density*2f
         canvas.drawCircle(p.x,p.y,(6f+11f*age)*density,paint)

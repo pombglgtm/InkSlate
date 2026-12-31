@@ -32,6 +32,7 @@ internal data class BackupManifest(
         val labels = ids(tags.map { it.id })
         ids(pages.map { it.id })
         ids(excerpt_links.map { it.excerptId })
+        require(excerpt_links.all { it.note == it.note.excerptNotePrefix() }) { "摘录备注超过 500 字" }
         require((dirs intersect docs).isEmpty())
         val byId = folders.associateBy { it.id }
         fun validParent(id: String?,trash: Long?) {
@@ -74,6 +75,9 @@ internal data class BackupManifest(
                 val ordinal = if (doc.type == "NOTE") p.pageIndex >= 0 &&
                     (i == 0 || p.pageIndex > rows[i-1].pageIndex) else p.pageIndex == i
                 require(ordinal && p.width in 1f..100000f && p.height in 1f..100000f)
+                p.margins.checkSize(p.width,p.height)
+                require(p.marginTemplate == p.margins.pattern.name) { "留白底纹不合法" }
+                require(doc.type != "INFINITE_CANVAS" || !p.margins.expanded)
                 PageTemplate.valueOf(p.template)
                 p.backgroundAssetName?.let {
                     require(doc.type != "INFINITE_CANVAS" && p.sourcePdfPageIndex == null)

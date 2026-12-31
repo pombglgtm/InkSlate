@@ -68,8 +68,9 @@ internal class GestureOverlay(
         val current = packet ?: return
         val sheet = frame.sheets.firstOrNull { it.pane === pane } ?: return
         val dark = frame.darkInk(sheet)
-        if (current.dark == dark) return
-        packet = current.copy(dark=dark)
+        val clip = frame.dimClip(sheet)
+        if (current.dark == dark && current.dimClip == clip) return
+        packet = current.copy(dark=dark,dimClip=clip)
         invalidate()
     }
 

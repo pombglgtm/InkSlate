@@ -208,14 +208,32 @@ fun BoxElement.hit(world: Vec2, slop: Float = 0f): Boolean = when (this) {
     else -> toLocal(world) in frame
 }
 
+const val EXCERPT_NOTE_LIMIT = 500
+
+/** Count Unicode scalar values, never split a surrogate pair at the editor limit. */
+fun String.excerptNotePrefix(): String {
+    var index = 0
+    var remaining = EXCERPT_NOTE_LIMIT
+    while (index < length && remaining-- > 0) {
+        val point = codePointAt(index)
+        if (point in 0xd800..0xdfff || point == 0) break
+        index += Character.charCount(point)
+    }
+    return substring(0,index)
+}
+
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable data class ExcerptCardElement(
     override val id: String, @SerialName("bounds") override val frame: Bounds,
     override val colorArgb: Int, override val zIndex: Int, val excerptId: String,
     override val rotation: Float = 0f, val assetName: String = "", val sourceTitle: String = "",
     val sourceDocId: String = "", val sourcePageIndex: Int = 0,
-    val normalizedRect: Bounds = Bounds(0f,0f,1f,1f), val createdAt: Long = 0
+    val normalizedRect: Bounds = Bounds(0f,0f,1f,1f), val createdAt: Long = 0,
+    // Only an imported detached screenshot can carry a snapshot. Linked notes live in Room.
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val detachedNote: String = ""
 ) : BoxElement {
     init {
+        require(detachedNote.isEmpty() || (sourceDocId.isEmpty() && detachedNote == detachedNote.excerptNotePrefix()))
         require(sourcePageIndex >= 0 && normalizedRect.width > 0 && normalizedRect.height > 0)
         require(normalizedRect.corners.all { it.x in 0f..1f && it.y in 0f..1f })
     }

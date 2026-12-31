@@ -16,7 +16,7 @@ data class PdfText(
 )
 
 data class PageCount(val documentId: String, val total: Int)
-data class SearchHit(val pageId: String, val sourcePdfPageIndex: Int, val snippet: String) {
+data class SearchHit(val pageId: String, val sourcePdfPageIndex: Int, val snippet: String, val excerptId: String? = null) {
     val textIndex get() = if (sourcePdfPageIndex < 0) -1-sourcePdfPageIndex else null
 }
 

@@ -249,7 +249,7 @@ class WorkspaceTest {
         split()
         val height = mutableIntStateOf(300)
         ComposePanel {
-            PaneRow(active,Modifier.fillMaxWidth().height(height.intValue.dp)) {}
+            PaneSplit(active,Modifier.fillMaxWidth().height(height.intValue.dp)) {}
         }.use { panel ->
             val x = panel.root.width*.5f
             fun send(action: Int) {

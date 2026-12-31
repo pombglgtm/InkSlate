@@ -21,7 +21,7 @@ private fun backgrounds(docs: List<DocumentEntity>, pages: List<PageEntity>) = b
 }
 private fun File.scene(row: PageEntity): PageScene {
     val scene = PageCodec.decode(safeEntry(row.path()).readBytes())
-    require(scene.pageId == row.id && scene.width == row.width && scene.height == row.height)
+    require(scene.pageId == row.id && scene.width == row.totalW && scene.height == row.totalH)
     return scene
 }
 
@@ -58,14 +58,14 @@ class LibraryBackup(
                         currentCoroutineContext().ensureActive()
                         val read = store.read(page.documentId,page.id)
                         check(read.status != LoadStatus.DAMAGED) { "页面损坏，无法完整备份" }
-                        val scene = read.scene ?: PageScene(page.id,page.width,page.height)
-                        require(scene.width == page.width && scene.height == page.height)
+                        val scene = read.scene ?: PageScene(page.id,page.totalW,page.totalH)
+                        require(scene.width == page.totalW && scene.height == page.totalH)
                         writer.add(page.path(),if (read.status == LoadStatus.OK) root.safeEntry(page.path()).inputStream()
                             else PageCodec.encode(scene).inputStream())
                         assets.addAll(scene.assets(page.documentId))
                         for (card in scene.cards) {
                             if (dao.hasOrigin(card.sourceDocId,card.sourcePageIndex)) {
-                                links.add(card.link(page.documentId,page.id))
+                                links.add(card.link(page.documentId,page.id).withSavedNote(dao.link(card.excerptId)))
                                 if (card.sourceDocId !in ids) external.getOrPut(card.sourceDocId) {
                                     root.safeEntry(source(card.sourceDocId)).sha()
                                 }
@@ -161,7 +161,7 @@ class LibraryBackup(
                 require(card.sourceDocId.isEmpty() || card.sourceDocId.matches(validId))
                 val link = links.remove(card.excerptId)
                 if (card.sourceDocId to card.sourcePageIndex in origins || link != null && card.sourceDocId in m.externalSources) {
-                    require(card.assetName.isNotEmpty() && card.link(p.documentId,p.id) == link)
+                    require(card.assetName.isNotEmpty() && card.link(p.documentId,p.id) == link?.copy(note=""))
                 } else require(link == null)
             }
             for (name in scene.assets(p.documentId)) {
@@ -247,7 +247,8 @@ class LibraryBackup(
                     else -> ""
                 }
                 item.copy(excerptId=if (copy || item.excerptId in taken) fresh() else item.excerptId,
-                    sourceDocId=origin).also { if (origin.isNotEmpty()) links.add(it.link(id,key)) }
+                    sourceDocId=origin,detachedNote=if (origin.isEmpty()) ref?.note ?: item.detachedNote else ""
+                ).also { if (origin.isNotEmpty()) links.add(it.link(id,key).copy(note=checkNotNull(ref).note)) }
             }
             if (key != page.id || items != scene.elements) {
                 val old = stage.safeEntry(page.path())

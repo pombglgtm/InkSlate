@@ -99,7 +99,7 @@ class CatalogTest {
             sqlite.execSQL("INSERT INTO pdf_text VALUES ('d','a',2,'旧版','${tokens("旧版")}')")
             sqlite.version = 2
         }
-        assertEquals(5,db.openHelper.writableDatabase.version)
+        assertEquals(6,db.openHelper.writableDatabase.version)
         runBlocking {
             val migrated = dao.allDocs().single()
             assertTrue(migrated.createdAt > 0 && migrated.updatedAt == migrated.createdAt)

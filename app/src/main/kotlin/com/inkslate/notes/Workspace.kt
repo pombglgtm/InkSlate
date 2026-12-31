@@ -51,6 +51,15 @@ internal class Workspace(val home: NotebookModel) {
 
     init { home.desk = this }
     fun resize(value: Float) { ratio = value.coerceIn(.25f,.75f) }
+    val orientation get() = home.settings.splitOrientation
+    fun switchOrientation() {
+        if (locked || visible.any { it.busy }) return
+        visible.forEach {
+            it.life.finishInput()
+            it.rich?.excerptBar = null
+        }
+        home.settings.changeOrientation(orientation.other())
+    }
 
     /** Tabs are addressed by pane, resource ownership and shelf actions by document. */
     fun opened(docId: String): NotebookModel? =
@@ -64,6 +73,8 @@ internal class Workspace(val home: NotebookModel) {
             it.savePosition()
             it.rich?.zoom?.close()
             it.rich?.capturing = false
+            it.rich?.excerptPanel = false
+            it.rich?.excerptBar = null
             it.refresh()
         }
         active = id
@@ -132,7 +143,7 @@ internal class Workspace(val home: NotebookModel) {
     suspend fun drain() {
         val all = order.mapNotNull { tabs[it] }
         all.forEach { it.life.finishInput() }
-        check(all.none { it.busy || it.rich?.draft != null }) { "请先完成当前编辑" }
+        check(all.none { it.busy || it.rich?.draft != null || it.rich?.noteDraft != null }) { "请先完成当前编辑" }
         check(all.distinctBy { it.document }.map { it.pendingSave() }.awaitAll().all { it.canNavigate }) { "保存未完成，已保留打开的标签" }
         all.forEach { it.savePosition() }
     }
@@ -257,7 +268,7 @@ internal class Workspace(val home: NotebookModel) {
 
     suspend fun openCard(link: ExcerptLinkEntity,target: DocumentEntity) {
         drain()
-        check(dao.link(link.excerptId) == link) { "摘录已移除" }
+        check(link.sameCard(dao.link(link.excerptId)) && target.id == link.targetDocId) { "摘录已移除" }
         val note = editor(target,link.targetPageId)
         if (note in visible) arrange(left,right,note.paneId)
         else arrange(checkNotNull(opened(link.sourceDocId)).paneId,note.paneId,note.paneId)
@@ -270,7 +281,26 @@ internal class Workspace(val home: NotebookModel) {
         note.refresh()
     }
 
+    fun openCard(link: ExcerptLinkEntity) = home.action {
+        openCard(link,checkNotNull(dao.document(link.targetDocId)) { "引用笔记已移除" })
+    }
+
+    fun unlink(link: ExcerptLinkEntity,deleteCard: Boolean) = home.action {
+        drain()
+        val epoch = app.store.generation
+        val target = opened(link.targetDocId)?.document
+        withContext(NonCancellable) {
+            val change = app.pageEdits.unlink(epoch,link,deleteCard)
+            if (change != null) target?.publishEdit(change)
+        }
+        home.message = if (deleteCard) "已删除摘录和引用卡片" else "已解除链接，笔记中的图片已保留"
+    }
+
     fun follow(note: NotebookModel,card: ExcerptCardElement) = home.action {
+        if (card.sourceDocId.isEmpty() && card.detachedNote.isNotEmpty()) {
+            note.rich?.detachedNote = card.detachedNote
+            return@action
+        }
         drain()
         val link = dao.link(card.excerptId) ?: error("原 PDF 或原页已删除，仍可查看摘录图片")
         val source = dao.document(link.sourceDocId) ?: error("原 PDF 已删除")

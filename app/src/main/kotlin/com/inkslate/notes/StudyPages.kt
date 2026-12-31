@@ -64,6 +64,7 @@ private enum class Scope { ALL, MARKED, CUSTOM }
     var scope by rememberSaveable(model.paneId) { mutableStateOf(Scope.ALL) }
     var input by rememberSaveable(model.paneId) { mutableStateOf("") }
     var keepTape by rememberSaveable(model.paneId) { mutableStateOf(false) }
+    var originalOnly by rememberSaveable(model.paneId) { mutableStateOf(false) }
     DisposableEffect(session) {
         session.exportPicker = true
         onDispose { session.exportPicker = false }
@@ -82,7 +83,7 @@ private enum class Scope { ALL, MARKED, CUSTOM }
         if (model.busy || model.document !== doc || kind == Output.VECTOR && !allowed) return
         val subset = if (kind != Output.VECTOR || scope == Scope.ALL) null
             else PageSubset.of(doc,if (scope == Scope.CUSTOM) range.getOrThrow() else null)
-        launch(ExportRequest(kind,doc.book.id,page.id,keepTape,subset))
+        launch(ExportRequest(kind,doc.book.id,page.id,keepTape,subset,kind == Output.VECTOR && originalOnly))
     }
     Dialog(onDismissRequest=back,properties=DialogProperties(usePlatformDefaultWidth=false)) {
         Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding(),contentAlignment=Alignment.Center) {
@@ -122,6 +123,14 @@ private enum class Scope { ALL, MARKED, CUSTOM }
                         OutlinedTextField(input,{ input=it },Modifier.fillMaxWidth().padding(horizontal=16.dp),
                             label={ Text("页码，例如 1-5, 12, 18-25") },isError=hint!=null,singleLine=true,
                             supportingText={ Text(hint ?: "共 ${range.getOrThrow().count} 页，按文档顺序导出") })
+                    }
+                    if (doc.book.type == PDF_DOCUMENT) {
+                        Row(Modifier.fillMaxWidth().toggleable(originalOnly,role=Role.Checkbox) { originalOnly=it }
+                            .padding(horizontal=16.dp).heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically) {
+                            Checkbox(originalOnly,null)
+                            Text("仅导出原 PDF 区域（忽略留白）",Modifier.padding(start=10.dp),
+                                style=MaterialTheme.typography.bodyMedium)
+                        }
                     }
                     TapeOption(keepTape) { keepTape=it }
                     Button({ export(Output.VECTOR) },Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp),

@@ -5,6 +5,7 @@ import androidx.room.ForeignKey.Companion.CASCADE
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.inkslate.canvas.BackgroundMode
+import com.inkslate.canvas.PageMargins
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
 
@@ -45,8 +46,25 @@ data class PageEntity(
     val height: Float, val template: String, val sourcePdfPageIndex: Int? = null,
     val backgroundAssetName: String? = null,
     @ColumnInfo(defaultValue = "'FILL'") val backgroundMode: BackgroundMode = BackgroundMode.FILL,
-    @ColumnInfo(defaultValue = "0") val bookmarked: Boolean = false
-)
+    @ColumnInfo(defaultValue = "0") val bookmarked: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val marginLeft: Float = 0f,
+    @ColumnInfo(defaultValue = "0") val marginRight: Float = 0f,
+    @ColumnInfo(defaultValue = "0") val marginTop: Float = 0f,
+    @ColumnInfo(defaultValue = "0") val marginBottom: Float = 0f,
+    @ColumnInfo(defaultValue = "'BLANK'") val marginTemplate: String = "BLANK"
+) {
+    @get:Ignore val margins get() = PageMargins(marginLeft,marginRight,marginTop,marginBottom,
+        PageMargins.pattern(marginTemplate))
+    @get:Ignore val totalW get() = width + marginLeft + marginRight
+    @get:Ignore val totalH get() = height + marginTop + marginBottom
+    @get:Ignore val pdfRect get() = margins.rect(width,height)
+
+    fun withMargins(value: PageMargins): PageEntity {
+        value.checkSize(width,height)
+        return copy(marginLeft=value.left,marginRight=value.right,marginTop=value.top,
+            marginBottom=value.bottom,marginTemplate=value.pattern.name)
+    }
+}
 
 enum class ShelfOrder { MODIFIED, CREATED, NAME }
 
@@ -55,14 +73,24 @@ abstract class LibraryDao : CatalogDao() {
     // Only a successful file write changes the document clock. Rebuilding derived
     // search rows on a read must leave the user's shelf order alone.
     @Transaction open suspend fun syncPage(doc: String,scene: com.inkslate.canvas.PageScene,
-                                           saved: Boolean = false) {
+                                           saved: Boolean = false,
+                                           undoNotes: Map<String,ExcerptLinkEntity> = emptyMap()): List<ExcerptLinkEntity> {
         val page = scene.pageId
-        if (!exists(doc,page)) return
+        if (!exists(doc,page)) return emptyList()
         if (saved) touch(doc,System.currentTimeMillis())
         indexNotes(doc,page,scene.elements.filterIsInstance<com.inkslate.canvas.TextElement>().map { it.markdownText })
-        clearLinks(page)
-        for (card in scene.cards) if (hasOrigin(card.sourceDocId,card.sourcePageIndex))
-            insertLink(card.link(doc,page))
+        // Rebuilding the index must not replace independently edited notes with defaults.
+        val previous = targetLinks(page).associateBy { it.excerptId }
+        val current = scene.cards.mapNotNull { card ->
+            if (!hasOrigin(card.sourceDocId,card.sourcePageIndex)) null
+            else card.link(doc,page).withSavedNote(previous[card.excerptId] ?: undoNotes[card.excerptId])
+        }
+        if (previous.size != current.size || current.any { previous[it.excerptId] != it }) {
+            clearLinks(page)
+            current.forEach { insertLink(it) }
+        }
+        val retained = current.mapTo(hashSetOf()) { it.excerptId }
+        return previous.values.filter { it.note.isNotEmpty() && it.excerptId !in retained }
     }
 
     @Query("UPDATE folders SET parentId=:target WHERE id=:id")
@@ -138,6 +166,11 @@ abstract class LibraryDao : CatalogDao() {
     abstract fun notebooks(orderBy: ShelfOrder = ShelfOrder.MODIFIED): Flow<List<DocumentEntity>>
     @Query("SELECT * FROM pages WHERE documentId=:doc ORDER BY pageIndex")
     abstract suspend fun pages(doc: String): List<PageEntity>
+    internal suspend fun revised(doc: String,rows: List<PageEntity>) {
+        if (rows.isNotEmpty()) updatePages(rows)
+        touch(doc,System.currentTimeMillis())
+    }
+
     @Query("UPDATE pages SET bookmarked=:marked WHERE documentId=:doc AND id=:page")
     abstract suspend fun setBookmark(doc: String,page: String,marked: Boolean): Int
     @Query("SELECT EXISTS(SELECT 1 FROM pages WHERE id=:page AND documentId=:doc)")
@@ -283,7 +316,7 @@ abstract class LibraryDao : CatalogDao() {
     }
 
     @Query("""SELECT t.pageId, t.sourcePdfPageIndex,
-        substr(t.content,max(1,instr(lower(t.content),lower(:literal))-25),length(:literal)+64) AS snippet
+        substr(t.content,max(1,instr(lower(t.content),lower(:literal))-25),length(:literal)+64) AS snippet,NULL AS excerptId
         FROM pdf_text AS t JOIN pages AS p ON p.id=t.pageId AND p.documentId=t.documentId
         WHERE t.documentId=:doc AND t.tokens MATCH :match AND instr(lower(t.content),lower(:literal))>0
         ORDER BY p.pageIndex, t.sourcePdfPageIndex DESC""")
@@ -291,7 +324,8 @@ abstract class LibraryDao : CatalogDao() {
 
     open suspend fun search(doc: String, query: String): List<SearchHit> {
         val text = query.trim().take(128)
-        return if (text.isEmpty()) emptyList() else hits(doc, tokens(text).split(" ").take(12).joinToString(" "), text)
+        return if (text.isEmpty()) emptyList() else hits(doc, tokens(text).split(" ").take(12).joinToString(" "), text) +
+            noteMatches(doc,text).map { SearchHit(checkNotNull(it.pageId),checkNotNull(it.sourceIndex),it.snippet,it.excerptId) }
     }
 
     @Transaction open suspend fun create(doc: DocumentEntity,first: PageEntity) {
@@ -307,7 +341,7 @@ abstract class LibraryDao : CatalogDao() {
 }
 
 @Database(entities = [FolderEntity::class,DocumentEntity::class,PageEntity::class,PdfText::class,
-    TagEntity::class,DocumentTagCrossRef::class,ExcerptLinkEntity::class,RestoreMarker::class], version = 5,exportSchema = true)
+    TagEntity::class,DocumentTagCrossRef::class,ExcerptLinkEntity::class,RestoreMarker::class], version = 6,exportSchema = true)
 abstract class Library : RoomDatabase() {
     abstract fun dao(): LibraryDao
 }
@@ -332,5 +366,16 @@ val LIBRARY_4_5 = object : Migration(4,5) {
     }
 }
 
+val LIBRARY_5_6 = object : Migration(5,6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE pages ADD COLUMN marginLeft REAL NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE pages ADD COLUMN marginRight REAL NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE pages ADD COLUMN marginTop REAL NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE pages ADD COLUMN marginBottom REAL NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE pages ADD COLUMN marginTemplate TEXT NOT NULL DEFAULT 'BLANK'")
+        db.execSQL("ALTER TABLE excerpt_links ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+    }
+}
+
 fun RoomDatabase.Builder<Library>.withLibraryMigrations() =
-    addMigrations(LIBRARY_1_2,LIBRARY_2_3,LIBRARY_3_4,LIBRARY_4_5)
+    addMigrations(LIBRARY_1_2,LIBRARY_2_3,LIBRARY_3_4,LIBRARY_4_5,LIBRARY_5_6)

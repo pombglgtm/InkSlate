@@ -56,31 +56,7 @@ import kotlinx.coroutines.*
         model.clearNavigationError()
         panel = "pages"
     }
-    val origin = model.pages.getOrNull(model.index)?.sourcePdfPageIndex
-    val space = model.desk
-    if (origin != null && space != null) {
-        var links by remember(doc.id,origin) { mutableStateOf(false) }
-        Box {
-            Action(Icons.Default.Link,"本页摘录去向",caption="去向") { finishInput(); links=true }
-            if (links) {
-                val targets by produceState<List<Pair<ExcerptLinkEntity,DocumentEntity>>?>(null,doc.id,origin) {
-                    value = model.catalog.backlinks(doc.id,origin).mapNotNull { link ->
-                        model.catalog.document(link.targetDocId)?.takeUnless { it.isTrashed }?.let { link to it }
-                    }
-                }
-                DropdownMenu(true,{ links=false }) {
-                    if (targets.isNullOrEmpty()) DropdownMenuItem(
-                        { Text(if (targets == null) "正在读取" else "本页暂无摘录") },{ links=false })
-                    targets.orEmpty().forEachIndexed { i,(link,target) ->
-                        DropdownMenuItem({ Text("${i+1} · ${target.title}") },{
-                            links=false
-                            space.home.action { space.openCard(link,target) }
-                        })
-                    }
-                }
-            }
-        }
-    }
+    if (model.pdf != null && model.desk != null) ExcerptButton(model,finishInput)
     Action(Icons.Default.Search, "文档搜索", enabled = !model.busy) {
         finishInput()
         model.clearNavigationError()
@@ -110,7 +86,7 @@ import kotlinx.coroutines.*
                             FilterChip(current == "outline", { panel = "outline" }, { Text("PDF 目录") })
                         }
                         FilterChip(current == "search", { panel = "search" },
-                            { Text(if (pdf == null) "搜索文本框" else "搜索原文与文本框") })
+                            { Text(if (pdf == null) "搜索文本框" else "搜索原文、文本框与摘录备注") })
                     }
                     if (current == "pages") Pages(model, close)
                     else SearchAndOutline(model,pdf,current)
@@ -124,6 +100,10 @@ import kotlinx.coroutines.*
     var deleting by remember { mutableStateOf<Int?>(null) }
     val document = model.document ?: return
     val rows = document.pages
+    var marginId by rememberSaveable(model.paneId) { mutableStateOf<String?>(null) }
+    marginId?.let { id ->
+        rows.find { it.id == id }?.let { MarginDialog(model,it,{ marginId=null },close) }
+    }
     val notes = document.annotations
     var filter by rememberSaveable(model.paneId) { mutableStateOf(PageFilter.ALL) }
     LaunchedEffect(notes) { notes.start() }
@@ -175,6 +155,10 @@ import kotlinx.coroutines.*
                         DropdownMenu(menu, { menu = false; insertion = null }) {
                             val at = insertion
                             if (at == null) {
+                                DropdownMenuItem({ Text("页面留白") },{
+                                    menu = false
+                                    marginId = page.id
+                                },enabled=!model.busy)
                                 DropdownMenuItem({ Text("在此页前插入") }, { insertion = i })
                                 DropdownMenuItem({ Text("在此页后插入") }, { insertion = i+1 })
                                 DropdownMenuItem({ Text("上移") }, { model.movePage(i, i-1); close() }, enabled = i > 0)
@@ -274,12 +258,16 @@ private fun flatten(nodes: List<PdfOutlineNode>, depth: Int = 0): List<Pair<Int,
         if (hint.isEmpty()) Text("查找中…")
     } else if (matches.isEmpty()) Text(if (pdf == null) "没有匹配的文本框" else "已索引页面中未找到文字，扫描件可能没有文本层")
     else LazyColumn {
-        items(matches, key = { "${it.pageId}/${it.sourcePdfPageIndex}" }) { hit ->
+        items(matches, key = { "${it.pageId}/${it.sourcePdfPageIndex}/${it.excerptId}" }) { hit ->
             val i = ordinals[hit.pageId] ?: return@items
             val page = if (model.infinite) "无限画布" else "第 ${i+1} 页"
             ListItem(supportingContent = { Text(hit.snippet, maxLines = 4, overflow = TextOverflow.Ellipsis) },
                 modifier = Modifier.clickable { model.jump(hit) }) {
-                Text(if (hit.textIndex == null) "$page · PDF 原文" else "$page · 文本框")
+                Text(when {
+                    hit.excerptId != null -> "摘录备注 · $page"
+                    hit.textIndex == null -> "$page · PDF 原文"
+                    else -> "$page · 文本框"
+                })
             }
         }
     }
@@ -294,6 +282,10 @@ private enum class MenuPage(val label: String) {
     var menu by rememberSaveable(model.paneId,doc.id) { mutableStateOf<MenuPage?>(null) }
     var choosingPaper by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
     var removing by remember(doc.id) { mutableStateOf<Int?>(null) }
+    var margins by rememberSaveable(model.paneId,doc.id) { mutableStateOf<String?>(null) }
+    margins?.let { id ->
+        model.pages.find { it.id == id }?.let { MarginDialog(model,it,{ margins=null },{ margins=null }) }
+    }
     val index = model.index
     val total = model.pages.size
     val paper = model.pages.getOrNull(index)
@@ -349,6 +341,24 @@ private enum class MenuPage(val label: String) {
                                 DropdownMenuItem({Text("删页")},{ close(); removing=index },enabled=!model.busy && total>1)
                                 DropdownMenuItem({Text(if (model.continuous) "切换横向翻页" else "切换纵向连续滚动")},
                                     { close(); model.toggleLayout() },enabled=!model.busy)
+                            }
+                            if (!model.infinite) DropdownMenuItem({ Text("页面留白") },{
+                                close()
+                                margins = paper?.id
+                            },enabled=!model.busy && paper != null,leadingIcon={ Icon(Icons.Default.AspectRatio,null) })
+                            if (model.pdf != null) {
+                                val shown = model.settings.showExcerptFrames
+                                DropdownMenuItem({ Text("显示原文摘录框") },{
+                                    model.settings.changeExcerptFrames(!shown)
+                                    close()
+                                },trailingIcon={ Switch(shown,null) })
+                            }
+                            model.desk?.let { space ->
+                                DropdownMenuItem({ Text(space.orientation.action) },{ close(); space.switchOrientation() },
+                                    enabled=!model.busy && !space.locked,leadingIcon={
+                                        Icon(if (space.orientation==SplitOrientation.VERTICAL)
+                                            Icons.Default.VerticalSplit else Icons.Default.HorizontalSplit,null)
+                                    })
                             }
                             DropdownMenuItem({Text("纸张模板")},{ menu=MenuPage.TEMPLATE },enabled=canChangePaper,
                                 trailingIcon={Icon(Icons.Default.ChevronRight,null)})

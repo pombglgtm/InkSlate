@@ -6,6 +6,7 @@ import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer
 import androidx.graphics.surface.SurfaceControlCompat
 import com.inkslate.canvas.*
 import com.inkslate.pdf.*
+import com.inkslate.storage.ExcerptDestination
 import androidx.core.graphics.withClip
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executor
@@ -17,10 +18,29 @@ internal data class Sheet(val pane: DocumentPaneSession?,val transform: Viewport
     val infinite: Boolean = false, val images: SceneImages? = null, val selectedBox: BoxElement? = null,
     val hiddenId: String? = null,val crop: CropMode? = null,
     val pose: SelectionFrame? = null,val hiddenIds: Set<String> = emptySet(),val density: Float = 1f,
-    val backgroundAssetName: String? = null,val backgroundMode: BackgroundMode = BackgroundMode.FILL)
+    val backgroundAssetName: String? = null,val backgroundMode: BackgroundMode = BackgroundMode.FILL,
+    val margins: PageMargins = PageMargins(),val baseWidth: Float = width,val baseHeight: Float = height,
+    val excerpts: List<ExcerptDestination> = emptyList()) {
+    val pdfRect get() = margins.rect(baseWidth,baseHeight)
+    // One shared, half-open device-pixel edge for PDF tiles and split ink contrast.
+    // Rounding the scaled size separately can expose a line of bare paper.
+    fun pdfClip(view: ViewportTransform = margins.contentTransform(transform)): Bounds {
+        val origin = view.offset
+        val right = (origin.x + baseWidth.toDouble()*view.scale).toFloat()
+        val bottom = (origin.y + baseHeight.toDouble()*view.scale).toFloat()
+        return Bounds(origin.x.roundToInt().toFloat(),origin.y.roundToInt().toFloat(),
+            right.roundToInt().toFloat(),bottom.roundToInt().toFloat())
+    }
+    fun excerptAt(point: Vec2) = excerpts.asSequence().map { it.link }
+        .filter { point in pdfRect.excerptArea(it.rect()) }
+        .minByOrNull { it.rect().run { width*height } }
+}
 internal data class Frame(val sheets: List<Sheet>,val dark: Boolean,val revision: Int,
-                          val night: PdfNight = PdfNight.SMART) {
+                          val night: PdfNight = PdfNight.SMART,val showExcerpts: Boolean = true) {
     fun darkInk(sheet: Sheet) = dark && (sheet.pdf == null || night == PdfNight.SMART)
+    fun dimClip(sheet: Sheet) = if (dark && night == PdfNight.DIM && sheet.pdf != null &&
+        sheet.margins.expanded) sheet.pdfClip() else null
+    fun darkInkAt(sheet: Sheet,screen: Vec2) = darkInk(sheet) || dimClip(sheet)?.let { screen !in it } == true
 }
 
 internal inline fun guardRender(failed: (Throwable) -> Unit, draw: () -> Unit) {
@@ -57,15 +77,11 @@ internal class InkRenderer(
     }
     private fun drawPdf(canvas: Canvas, sheet: Sheet, frame: Frame, width: Int, height: Int) {
         val pdf = sheet.pdf ?: return
-        val tr = sheet.transform
-        val origin = tr.offset
-        // The background and the outermost tiles share the same rounded edge.
-        // Rounding the scaled size separately can expose a line of bare paper.
-        val right = (origin.x + sheet.width.toDouble()*tr.scale).toFloat()
-        val bottom = (origin.y + sheet.height.toDouble()*tr.scale).toFloat()
+        val tr = sheet.margins.contentTransform(sheet.transform)
+        val clip = sheet.pdfClip(tr)
         val depth = canvas.save()
         try {
-            if (!canvas.clipRect(origin.x.roundToInt(),origin.y.roundToInt(),right.roundToInt(),bottom.roundToInt())) return
+            if (!canvas.clipRect(clip.l,clip.t,clip.r,clip.b)) return
             paint.reset()
             when {
                 !frame.dark -> canvas.drawColor(Color.WHITE)
@@ -79,7 +95,7 @@ internal class InkRenderer(
                 }
             }
             val page = sheet.keys.firstOrNull()?.page ?: return
-            val view = PdfViewport(page,sheet.width,sheet.height,tr)
+            val view = PdfViewport(page,sheet.baseWidth,sheet.baseHeight,tr)
             val layers = pdf.layers(sheet.keys,view,width,height)
             paint.isAntiAlias = false
             paint.isFilterBitmap = true
@@ -134,13 +150,14 @@ internal class InkRenderer(
         guardRender({ failed("front", it) }) {
             val preview = param.preview as? Preview.Trace ?: return
             val plan = front.plan(param) ?: return
-            page(canvas, bufferWidth, bufferHeight, param.transform, param.width, param.height,param.infinite) {
+            page(canvas, bufferWidth, bufferHeight, param.transform, param.width, param.height,param.infinite,
+                param.dark,param.dimClip) { dark ->
                 val box = plan.dirty
                 if (box.l >= box.r || box.t >= box.b) return
                 canvas.withClip(box.l,box.t,box.r,box.b) {
                     drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR)
                     for (part in plan.parts)
-                        drawInk(this,preview.style,shape(preview.style.pen,part),param.dark)
+                        drawInk(this,preview.style,shape(preview.style.pen,part),dark)
                 }
             }
         }
@@ -201,6 +218,39 @@ internal class InkRenderer(
         }
     }
 
+    private fun frameMarks(canvas: Canvas,sheet: Sheet,dark: Boolean,showExcerpts: Boolean) {
+        if (!sheet.margins.expanded && sheet.excerpts.isEmpty()) return
+        val area = sheet.pdfRect
+        val unit = sheet.density/sheet.transform.scale
+        if (sheet.margins.expanded) {
+            paint.reset()
+            paint.style = Paint.Style.STROKE
+            paint.color = if (dark) 0x527c9db3 else 0x48638194
+            paint.strokeWidth = unit.coerceAtLeast(.2f)
+            canvas.drawRect(area.l,area.t,area.r,area.b,paint)
+        }
+        if (!showExcerpts || sheet.excerpts.isEmpty()) return
+        val depth = canvas.save()
+        try {
+            if (!canvas.clipRect(area.l,area.t,area.r,area.b)) return
+            paint.reset()
+            paint.isAntiAlias = true
+            val dash = DashPathEffect(floatArrayOf(4f*unit,3f*unit),0f)
+            for (entry in sheet.excerpts) {
+                val box = area.excerptArea(entry.link.rect())
+                paint.pathEffect = null
+                paint.color = if (dark) 0x2637dcca else 0x1f13af96
+                paint.style = Paint.Style.FILL
+                canvas.drawRect(box.l,box.t,box.r,box.b,paint)
+                paint.color = if (dark) 0xe087eadd.toInt() else 0xda067c73.toInt()
+                paint.style = Paint.Style.STROKE
+                paint.pathEffect = dash
+                paint.strokeWidth = 1.25f*unit
+                canvas.drawRect(box.l,box.t,box.r,box.b,paint)
+            }
+        } finally { canvas.restoreToCount(depth) }
+    }
+
     override fun onDrawMultiBufferedLayer(canvas: Canvas,bufferWidth: Int,bufferHeight: Int,params: Collection<Segment>) {
         guardRender({ failed("scene", it) }) {
             recorded.addLast(submission)
@@ -227,16 +277,33 @@ internal class InkRenderer(
         canvas.drawColor(if (snapshot.dark) 0xff10151b.toInt() else 0xffe4eaed.toInt())
         for (sheet in snapshot.sheets) {
             val tr = sheet.transform
+            if (sheet.margins.expanded) {
+                page(canvas,bufferWidth,bufferHeight,tr,sheet.width,sheet.height,false) {
+                    val visible = Bounds.of(listOf(tr.world(Vec2(0f,0f)),tr.world(Vec2(bufferWidth.toFloat(),bufferHeight.toFloat()))))
+                    paper(canvas,sheet.copy(template=sheet.margins.pattern,backgroundAssetName=null),visible,snapshot.dark)
+                }
+            }
             if (sheet.pdf != null) drawPdf(canvas,sheet,snapshot,bufferWidth,bufferHeight)
-            page(canvas, bufferWidth, bufferHeight, tr, sheet.width, sheet.height,sheet.infinite) {
+            page(canvas, bufferWidth, bufferHeight, tr, sheet.width, sheet.height,sheet.infinite,
+                snapshot.darkInk(sheet),snapshot.dimClip(sheet)) { dark ->
                 val visible = Bounds.of(listOf(tr.world(Vec2(0f,0f)),tr.world(Vec2(bufferWidth.toFloat(),bufferHeight.toFloat()))))
-                if (sheet.pdf == null) paper(canvas,sheet,visible,snapshot.dark)
+                if (sheet.pdf == null) {
+                    if (!sheet.margins.expanded) paper(canvas,sheet,visible,snapshot.dark)
+                    else {
+                        val area = sheet.pdfRect
+                        canvas.withClip(area.l,area.t,area.r,area.b) {
+                            translate(area.l,area.t)
+                            paper(canvas,sheet.copy(width=sheet.baseWidth,height=sheet.baseHeight),
+                                visible.move(Vec2(-area.l,-area.t)),snapshot.dark)
+                        }
+                    }
+                }
+                frameMarks(canvas,sheet,dark,snapshot.showExcerpts)
                 if (sheet.pane == null) {
                     paint.textSize = 22f
                     paint.color = Color.GRAY
                     canvas.drawText(if (sheet.damaged) "此页损坏，已保护原件" else "正在读取…",32f,64f,paint)
                 } else {
-                    val dark = snapshot.darkInk(sheet)
                     for (s in sheet.pane.visible(visible)) {
                         if (s.id == sheet.hiddenId || s.id in sheet.hiddenIds) continue
                         element(canvas,s,dark,sheet.images,sheet.crop != null && s.id == sheet.selectedBox?.id)
@@ -361,27 +428,38 @@ internal open class PagePainter {
     }
 
     protected inline fun page(canvas: Canvas, bufferWidth: Int, bufferHeight: Int,
-        tr: ViewportTransform, width: Float, height: Float, infinite: Boolean, draw: () -> Unit) {
+        tr: ViewportTransform, width: Float, height: Float, infinite: Boolean,
+        dark: Boolean = false, dimClip: Bounds? = null, draw: (Boolean) -> Unit) {
         if (bufferWidth <= 0 || bufferHeight <= 0 || width !in 1f..100000f || height !in 1f..100000f) return
         // Reject offscreen pages before passing large translations to Skia.
         if (!infinite && (tr.offset.x >= bufferWidth || tr.offset.y >= bufferHeight ||
             tr.offset.x + width * tr.scale <= 0f || tr.offset.y + height * tr.scale <= 0f)) return
-        val depth = canvas.save()
-        try {
-            canvas.translate(tr.offset.x,tr.offset.y)
-            canvas.scale(tr.scale,tr.scale)
-            if (infinite || canvas.clipRect(0f,0f,width,height)) draw()
-        } finally {
-            canvas.restoreToCount(depth)
+        // DIM keeps the PDF light, but the surrounding paper is dark. Clip in device
+        // space before any page or object transform. Each pixel is painted just once
+        // even when a translucent marker straddles the edge or a selection rotates.
+        repeat(if (dimClip == null) 1 else 2) { pass ->
+            val depth = canvas.save()
+            try {
+                if (dimClip != null) {
+                    val visible = with(dimClip) {
+                        if (pass == 0) canvas.clipRect(l,t,r,b) else canvas.clipOutRect(l,t,r,b)
+                    }
+                    if (!visible) return@repeat
+                }
+                canvas.translate(tr.offset.x,tr.offset.y)
+                canvas.scale(tr.scale,tr.scale)
+                if (infinite || canvas.clipRect(0f,0f,width,height)) draw(dark || pass == 1)
+            } finally { canvas.restoreToCount(depth) }
         }
     }
 
     fun drawPreview(canvas: Canvas,width: Int,height: Int,packet: Segment,trail: Path? = null) {
-        page(canvas,width,height,packet.transform,packet.width,packet.height,packet.infinite) {
+        page(canvas,width,height,packet.transform,packet.width,packet.height,packet.infinite,
+            packet.dark,packet.dimClip) { dark ->
             when (val preview = packet.preview) {
-                is Preview.Strip -> preview.element?.let { element(canvas,it,packet.dark,packet.images,false) }
+                is Preview.Strip -> preview.element?.let { element(canvas,it,dark,packet.images,false) }
                 is Preview.Object -> {
-                    content(canvas,preview.element,packet.dark,packet.images,preview.crop != null)
+                    content(canvas,preview.element,dark,packet.images,preview.crop != null)
                     if (preview.editing) controls(canvas,preview.element,packet.transform.scale,preview.crop,preview.outline)
                 }
                 is Preview.Drag -> if (preview.pose == null) selection(canvas,preview.bounds,packet.transform.scale)
@@ -390,7 +468,7 @@ internal open class PagePainter {
                     val saved = canvas.save()
                     try {
                         canvas.rotate(preview.pose.degrees-preview.original.degrees,pivot.x,pivot.y)
-                        for (item in preview.elements) element(canvas,item,packet.dark,packet.images,false)
+                        for (item in preview.elements) element(canvas,item,dark,packet.images,false)
                         (preview.elements.singleOrNull() as? BoxElement)?.let {
                             controls(canvas,it,packet.transform.scale,null)
                         }
@@ -404,7 +482,7 @@ internal open class PagePainter {
                     paint.strokeCap = Paint.Cap.ROUND
                     paint.strokeJoin = Paint.Join.ROUND
                     paint.strokeWidth = preview.style.pen.width
-                    paint.color = inkColor(preview.style.pen.color,packet.dark)
+                    paint.color = inkColor(preview.style.pen.color,dark)
                     paint.alpha = (Color.alpha(paint.color)*preview.style.alpha).roundToInt()
                     canvas.drawPath(checkNotNull(trail),paint)
                 }

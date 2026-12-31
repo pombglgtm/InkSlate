@@ -22,7 +22,7 @@ internal fun Preset.path(part: Brush.Part): InkPath {
 internal data class Segment(
     val gesture: Long, val transform: ViewportTransform, val width: Float, val height: Float,
     val preview: Preview, val dark: Boolean, val infinite: Boolean = false, val images: SceneImages? = null,
-    val density: Float = 1f
+    val density: Float = 1f, val dimClip: Bounds? = null
 )
 
 internal data class FrontPlan(

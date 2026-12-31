@@ -18,12 +18,13 @@ internal const val PAGED_NOTEBOOK = "PAGED_NOTEBOOK"
 internal const val INFINITE_CANVAS = "INFINITE_CANVAS"
 
 internal fun PageEntity.planned() =
-    PlannedPage(id, sourcePdfPageIndex, width, height, PageTemplate.valueOf(template), backgroundAssetName, backgroundMode)
+    PlannedPage(id, sourcePdfPageIndex, width, height, PageTemplate.valueOf(template), backgroundAssetName, backgroundMode, margins)
 
 internal fun List<PageEntity>.plan() = DocumentPagePlan(map(PageEntity::planned))
 
 internal fun PlannedPage.entity(doc: String, index: Int) =
     PageEntity(pageId, doc, index, width, height, template.name, sourcePdfPageIndex, backgroundAssetName, backgroundMode)
+        .withMargins(margins)
 
 internal class PdfSession(private val dao: LibraryDao, val source: File, private val doc: String,
     memory: PdfMemory, private val files: PageFiles) : Closeable {
@@ -119,7 +120,7 @@ internal suspend fun InkApplication.importDocument(
 internal suspend fun InkApplication.readScene(doc: String, page: PlannedPage): PageScene {
     val read = store.read(doc, page.pageId)
     check(read.status != LoadStatus.DAMAGED) { "页面损坏，已停止导出" }
-    return read.scene ?: PageScene(page.pageId, page.width, page.height)
+    return read.scene ?: PageScene(page.pageId, page.totalW, page.totalH)
 }
 
 internal fun InkApplication.createdDocument(uri: Uri, kind: Output) = createdDocument(uri,kind.suffix)
@@ -141,7 +142,8 @@ internal fun InkApplication.createdDocument(uri: Uri, suffix: String) = CreatedD
 internal suspend fun generateExport(
     stage: File, kind: Output, source: File?, plan: DocumentPagePlan,
     scene: suspend (PlannedPage) -> PageScene,
-    assets: ImageAssets? = null, infinite: Boolean = false, keepTape: Boolean = false, progress: (String) -> Unit
+    assets: ImageAssets? = null, infinite: Boolean = false, keepTape: Boolean = false,
+    originalOnly: Boolean = false, progress: (String) -> Unit
 ) {
     val board = if (infinite) {
         require(source == null)
@@ -152,7 +154,7 @@ internal suspend fun generateExport(
     val current: suspend (PlannedPage) -> PageScene = { board ?: scene(it) }
     val onPage = { n: Int -> progress("正在导出 $n / ${sheets.pages.size}") }
     val image = { name: String -> checkNotNull(assets) { "缺少图片资源" }.read(name) }
-    if (kind == Output.VECTOR) VectorExport.write(source, sheets, stage, current, image, keepTape, onPage)
+    if (kind == Output.VECTOR) VectorExport.write(source, sheets, stage, current, image, keepTape, originalOnly, onPage)
     else PngExport.write(source, sheets, stage, current, image, keepTape, onPage)
     progress("正在写入文件")
 }

@@ -79,4 +79,7 @@ internal class RestoreSwitch(private val root: File,private val db: Library) {
     }
 }
 
-suspend fun recoverLibrary(root: File,db: Library) = RestoreSwitch(root,db).recover()
+suspend fun recoverLibrary(root: File,db: Library) {
+    PageSwitch(root,db).recover()
+    RestoreSwitch(root,db).recover()
+}

@@ -1,6 +1,7 @@
 package com.inkslate.pdf
 
 import com.inkslate.canvas.BackgroundMode
+import com.inkslate.canvas.PageMargins
 import com.inkslate.canvas.PageTemplate
 import com.inkslate.canvas.Vec2
 
@@ -17,12 +18,18 @@ data class PlannedPage(
     val height: Float,
     val template: PageTemplate = PageTemplate.BLANK,
     val backgroundAssetName: String? = null,
-    val backgroundMode: BackgroundMode = BackgroundMode.FILL
+    val backgroundMode: BackgroundMode = BackgroundMode.FILL,
+    val margins: PageMargins = PageMargins()
 ) {
+    val pdfRect get() = margins.rect(width,height)
+    val totalW get() = margins.totalW(width)
+    val totalH get() = margins.totalH(height)
+    internal fun marginPaper() = PlannedPage(pageId,null,totalW,totalH,margins.pattern)
+
     init {
         require(pageId.isNotBlank() && (sourcePdfPageIndex == null || sourcePdfPageIndex >= 0))
         require(sourcePdfPageIndex == null || backgroundAssetName == null)
-        require(width in 1f..100000f && height in 1f..100000f)
+        margins.checkSize(width,height)
     }
 }
 
@@ -60,6 +67,14 @@ data class PdfBox(val left: Float, val bottom: Float, val right: Float, val top:
     }
     val width get() = if (rotation % 180 == 0) right - left else top - bottom
     val height get() = if (rotation % 180 == 0) top - bottom else right - left
+
+    /** Margins are visual, but the page dictionaries use unrotated user space. */
+    fun expanded(m: PageMargins) = when (rotation) {
+        0 -> PdfBox(left-m.left,bottom-m.bottom,right+m.right,top+m.top,rotation)
+        90 -> PdfBox(left-m.top,bottom-m.left,right+m.bottom,top+m.right,rotation)
+        180 -> PdfBox(left-m.right,bottom-m.top,right+m.left,top+m.bottom,rotation)
+        else -> PdfBox(left-m.bottom,bottom-m.right,right+m.top,top+m.left,rotation)
+    }
 
     fun pdf(p: Vec2) = when (rotation) {
         0 -> Vec2(left + p.x, top - p.y)

@@ -9,6 +9,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 
@@ -25,7 +27,7 @@ import androidx.compose.ui.viewinterop.AndroidView
         camera.resize(camera.factor+delta)
         model.refresh()
     }
-    Column(modifier.background(MaterialTheme.colorScheme.surfaceContainerLow)) {
+    Layout(modifier=modifier.background(MaterialTheme.colorScheme.surfaceContainerLow),content={
         HorizontalDivider(color=MaterialTheme.colorScheme.primary)
         Row(Modifier.fillMaxWidth().height(44.dp).horizontalScroll(rememberScrollState()),
             horizontalArrangement=Arrangement.Center,verticalAlignment=Alignment.CenterVertically) {
@@ -42,7 +44,25 @@ import androidx.compose.ui.viewinterop.AndroidView
                 style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
         }
         AndroidView(factory={ InkView(it).apply { bind(model,lifecycle,dock=true) } },
-            modifier=Modifier.fillMaxWidth().weight(1f),
-            update={ it.update(revision,dark,model.settings.showHover,model.settings.pdfQuality,model.settings.pdfNight) })
+            modifier=Modifier.fillMaxSize(),
+            update={ it.update(revision,dark,model.settings.showHover,model.settings.pdfQuality,model.settings.pdfNight,model.settings.showExcerptFrames) })
+    }) { children,bounds ->
+        val width = bounds.maxWidth
+        val height = bounds.maxHeight
+        val line = children[0].measure(Constraints.fixed(width,minOf(height,1.dp.roundToPx())))
+        val room = height-line.height
+        // A quarter-height comparison pane can be shorter than the controls.
+        // Lay them beside the same AndroidView instead of squeezing it to zero.
+        val beside = room < 100.dp.roundToPx()
+        val toolsWidth = if (beside) minOf(width/2,390.dp.roundToPx()) else width
+        val tools = children[1].measure(Constraints.fixed(toolsWidth,minOf(room,44.dp.roundToPx())))
+        val left = if (beside) toolsWidth else 0
+        val top = if (beside) 0 else tools.height
+        val ink = children[2].measure(Constraints.fixed(width-left,room-top))
+        layout(width,height) {
+            line.place(0,0)
+            tools.place(0,line.height + if (beside) (room-tools.height)/2 else 0)
+            ink.place(left,line.height+top)
+        }
     }
 }

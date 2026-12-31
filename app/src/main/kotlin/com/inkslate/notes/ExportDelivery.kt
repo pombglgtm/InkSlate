@@ -37,7 +37,8 @@ internal data class PageSubset(private val order: String, private val positions:
 }
 
 internal data class ExportRequest(val kind: Output, val documentId: String, val pageId: String,
-                                  val keepTape: Boolean = false, val subset: PageSubset? = null) : Serializable {
+                                  val keepTape: Boolean = false, val subset: PageSubset? = null,
+                                  val originalOnly: Boolean = false) : Serializable {
     fun rows(document: OpenDocument): List<PageEntity> {
         check(document.book.id == documentId) { "文档已切换" }
         if (subset != null) {

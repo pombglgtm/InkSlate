@@ -32,7 +32,9 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
     export: (ExportRequest) -> Unit) {
     Box(Modifier.fillMaxSize()) {
         EditorContent(model,doc,lifecycle,export)
+        if (model.rich?.excerptPanel == true && !model.immersive) ExcerptPanel(model)
         model.rich?.draft?.let { TextPanel(model,it) }
+        ExcerptDialogs(model)
     }
 }
 
@@ -69,7 +71,9 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                         val desk = model.desk
                         if (desk != null) {
                             TabBar(desk,if (narrow) Modifier.widthIn(max=122.dp) else Modifier.weight(2f))
-                            Action(Icons.Default.VerticalSplit,"左右分屏",desk.paired,caption="双开") {
+                            val vertical = desk.orientation == SplitOrientation.VERTICAL
+                            Action(if (vertical) Icons.Default.HorizontalSplit else Icons.Default.VerticalSplit,
+                                if (vertical) "上下分屏" else "左右分屏",desk.paired,caption="双开") {
                                 lifecycle.finishInput()
                                 if (desk.paired) desk.toggle() else desk.choosing = true
                             }
@@ -122,16 +126,17 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
         if (dock == Dock.TOP) toolbox()
         Row(Modifier.fillMaxWidth().weight(1f)) {
             if (dock == Dock.LEFT) toolbox()
-            PaneRow(model,Modifier.weight(1f).fillMaxHeight()) { view ->
+            PaneSplit(model,Modifier.weight(1f).fillMaxHeight()) { view ->
                 Column(Modifier.fillMaxSize()) {
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         key(view.paneId) {
                             val owner = if (view === model) lifecycle else view.life
                             AndroidView(factory={InkView(it).apply { bind(view,owner) }},modifier=Modifier.fillMaxSize(),
                                 update={it.update(view.revision,view.dark,view.settings.showHover,
-                                    view.settings.pdfQuality,view.settings.pdfNight)})
+                                    view.settings.pdfQuality,view.settings.pdfNight,view.settings.showExcerptFrames)})
                         }
                         if (view === model) {
+                            model.rich?.excerptBar?.let { ExcerptToolbar(model,it) }
                             if (full) Surface(Modifier.align(Alignment.TopEnd).padding(14.dp),shape=CircleShape,
                                 color=MaterialTheme.colorScheme.surface.copy(alpha=.82f)) {
                                 Action(Icons.Default.FullscreenExit,"退出沉浸") { fullscreen(false) }
@@ -143,7 +148,10 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                                 model.rich?.crop == CropMode.FREEHAND -> "在图片上圈出保留区域，抬笔完成"
                                 else -> null
                             }
-                            if (hint == null) ZoomReset(model,lifecycle,Modifier.align(Alignment.TopEnd))
+                            if (hint == null && model.rich?.excerptBar == null) {
+                                val stacked = model.desk?.let { it.paired && it.orientation==SplitOrientation.VERTICAL } == true
+                                ZoomReset(model,lifecycle,Modifier.align(if (stacked) Alignment.TopStart else Alignment.TopEnd))
+                            }
                             if (!full && hint != null) Surface(Modifier.align(Alignment.TopCenter).padding(8.dp),
                                 shape=MaterialTheme.shapes.large,tonalElevation=4.dp) {
                                 Row(verticalAlignment=Alignment.CenterVertically) {
@@ -183,7 +191,8 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                         }
                     }
                     if (view === model && !full && model.rich?.zoom?.enabled == true)
-                        ZoomDock(model,lifecycle,Modifier.fillMaxWidth().weight(.58f))
+                        ZoomDock(model,lifecycle,Modifier.fillMaxWidth().weight(
+                            if (model.desk?.paired == true && model.desk?.orientation == SplitOrientation.VERTICAL) .9f else .58f))
                 }
             }
             if (dock == Dock.RIGHT) toolbox()

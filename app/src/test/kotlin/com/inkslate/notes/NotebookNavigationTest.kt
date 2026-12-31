@@ -979,10 +979,15 @@ class NotebookNavigationTest {
             h.advance()
             for ((i,early) in listOf(true,false).withIndex()) {
                 val mode=if (early) PdfNight.DIM else PdfNight.SMART
+                // This case needs an allocated old frame. Collect unreferenced
+                // fixtures only near the real guard, before the single resize.
+                val available=snapshotTestHeadroom(h.view.width,h.view.height)
                 h.resize(710+i,960,0)
                 val output=h.current
                 val old=output.tickets.last()
-                val bitmap=checkNotNull(h.view.veil.snapshot)
+                val bitmap=checkNotNull(h.view.veil.snapshot) {
+                    "Missing old frame: step=$i available=$available sheets=${output.painter.frame.sheets.size}"
+                }
                 assertNotEquals(mode,output.painter.frame.night)
                 val rev=model.revision
                 model.settings.changePdfNight(mode)

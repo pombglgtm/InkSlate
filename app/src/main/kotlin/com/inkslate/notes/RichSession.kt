@@ -6,6 +6,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.inkslate.canvas.*
 import com.inkslate.storage.ImageAssets
+import com.inkslate.storage.ExcerptLinkEntity
 import java.io.Closeable
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -21,6 +22,8 @@ internal class TextDraft(val pageId: String,val element: TextElement,val origina
     val fill = mutableStateOf(element.fill)
     val border = mutableStateOf(element.border)
 }
+internal data class ExcerptBar(val link: ExcerptLinkEntity,val screenBounds: Bounds,
+                               val tapY: Float = screenBounds.center.y)
 internal enum class CropMode { RECTANGLE, FREEHAND }
 internal enum class BoardView { HOME, CONTENT }
 
@@ -30,6 +33,11 @@ internal class RichSession(val assets: ImageAssets,val images: SceneImages) : Cl
     val laser = LaserTrails()
     var clipboard by mutableStateOf<PaneSelection?>(null)
     var capturing by mutableStateOf(false)
+    var excerptBar by mutableStateOf<ExcerptBar?>(null)
+    var detachedNote by mutableStateOf<String?>(null)
+    var noteDraft by mutableStateOf<ExcerptNoteDraft?>(null)
+    var removingExcerpt by mutableStateOf<ExcerptLinkEntity?>(null)
+    var excerptPanel by mutableStateOf(false)
     var highlight: Pair<String,Bounds>? = null
     var placingText by mutableStateOf(false)
     var draft by mutableStateOf<TextDraft?>(null)
@@ -49,6 +57,8 @@ internal class RichSession(val assets: ImageAssets,val images: SceneImages) : Cl
     private fun clearPage(visiblePage: String?) {
         pagePicker = false
         capturing = false
+        excerptBar = null
+        detachedNote = null
         highlight = null
         // Continuous scroll focus is published after the save barrier. A tap on
         // a visible neighbour can already have opened that page's text editor.

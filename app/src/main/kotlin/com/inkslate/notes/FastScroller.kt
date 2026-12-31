@@ -12,7 +12,7 @@ import kotlin.math.roundToInt
 
 /** Painted in the cursor layer, with no independent touch target over the canvas.
  * Only InkView can start a drag, after pen, palm and editing hit tests. */
-internal class FastScroller(private val host: View) {
+internal class FastScroller(private val host: View,private val stacked: () -> Boolean = { false }) {
     private val dp = host.resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 13f*dp
@@ -27,8 +27,12 @@ internal class FastScroller(private val host: View) {
     val dragging get() = count>0
 
     /** Keep clear of the top-end zoom reset, and inside this pane even in split view. */
-    private val start get() = 94f*dp
-    private val end get() = host.height-42f*dp
+    // Stacked views put reset at top-start. Keep at least a 44dp touch
+    // target while leaving real travel inside a short, wide comparison pane.
+    private val compact get() = host.height<164*dp && host.width>=280*dp && stacked()
+    private val grip get() = (if (compact) 22f else 31f)*dp
+    private val start get() = (if (compact) 25f else 94f)*dp
+    private val end get() = host.height-(if (compact) 25f else 42f)*dp
     private val cx get() = host.width-18f*dp
     private val alpha get() = if (dragging) 1f else
         ((fadeAt+200L-SystemClock.uptimeMillis())/200f).coerceIn(0f,1f)
@@ -53,16 +57,16 @@ internal class FastScroller(private val host: View) {
 
     private fun available(index: Int,total: Int,avoid: Bounds?): Boolean {
         if (total<4 || index !in 0 until total || !dragging && fadeAt==0L ||
-            end<=start || host.width<96*dp || alpha==0f) return false
+            end<=start || (compact && end-start<20*dp) || host.width<96*dp || alpha==0f) return false
         val y = center(index,total)
         // InkView gives the zoom frame's resize grips a 16 dp hit radius.
-        return dragging || avoid==null || !avoid.expand(16*dp).intersects(Bounds(cx-26*dp,y-31*dp,cx+18*dp,y+31*dp))
+        return dragging || avoid==null || !avoid.expand(16*dp).intersects(Bounds(cx-26*dp,y-grip,cx+18*dp,y+grip))
     }
 
     fun take(point: Vec2,index: Int,total: Int,avoid: Bounds?): Boolean {
         if (!available(index,total,avoid)) return false
         val y = center(index,total)
-        if (point.x !in (cx-26*dp)..host.width.toFloat() || point.y !in y-31*dp..y+31*dp) return false
+        if (point.x !in (cx-26*dp)..host.width.toFloat() || point.y !in y-grip..y+grip) return false
         grab = point.y-y
         position = index.toFloat()/(total-1)
         count = total
@@ -105,7 +109,8 @@ internal class FastScroller(private val host: View) {
         } else y
         color(if (dragging) 0xff075f70.toInt() else 0xff21384b.toInt(),if (dragging) 250 else 215)
         canvas.drawRoundRect(left,labelY-15*dp,right,labelY+15*dp,15*dp,15*dp,paint)
-        canvas.drawRoundRect(cx-9*dp,y-25*dp,cx+9*dp,y+25*dp,9*dp,9*dp,paint)
+        val radius = grip-6*dp
+        canvas.drawRoundRect(cx-9*dp,y-radius,cx+9*dp,y+radius,9*dp,9*dp,paint)
         color(0xffffffff.toInt(),255)
         canvas.drawText(label,(left+right)*.5f,labelY-(paint.ascent()+paint.descent())*.5f,paint)
         for (i in -1..1) {

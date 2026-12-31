@@ -43,6 +43,10 @@ internal class EditorLifecycle {
         main?.pageChanged(id)
         dock?.pageChanged(id)
     }
+    fun excerptsChanged() {
+        main?.excerptsChanged()
+        dock?.excerptsChanged()
+    }
     fun stopMotion() {
         main?.stopMotion()
         dock?.stopMotion()

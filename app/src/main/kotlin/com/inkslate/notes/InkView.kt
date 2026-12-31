@@ -99,7 +99,7 @@ internal class InkView(context: Context,
     private fun isFrameCurrent(): Boolean {
         val page = if (reset == model.reset) anchor else model.index
         return framePage == model.pages.getOrNull(page) && display.frame.dark == model.dark &&
-            display.frame.night == model.settings.pdfNight
+            display.frame.night == model.settings.pdfNight && display.frame.showExcerpts == model.settings.showExcerptFrames
     }
 
     private fun discardStaleCover() {
@@ -269,6 +269,11 @@ internal class InkView(context: Context,
         if (model.document?.paired == true && gesture == null && mirrored == null) redraw()
     }
 
+    internal fun excerptsChanged() {
+        if (veil.isVisible) veil.discardContent(model.dark,display.lastSubmission)
+        if (surfaceReady && reset == model.reset) redraw()
+    }
+
     internal fun replanPdf() {
         if (surfaceReady && model.pdf != null) redraw()
     }
@@ -307,7 +312,7 @@ internal class InkView(context: Context,
         }
         private val eraser = Paint(pen).apply { strokeWidth = 2f*density }
         private fun drawRange(canvas: Canvas,p: Vec2,radius: Float,sheet: Sheet) {
-            eraser.color = if (this@InkView.display.frame.darkInk(sheet)) 0xffffbf72.toInt() else 0xffad410a.toInt()
+            eraser.color = if (this@InkView.display.frame.darkInkAt(sheet,p)) 0xffffbf72.toInt() else 0xffad410a.toInt()
             canvas.drawCircle(p.x,p.y,radius*sheet.transform.scale,eraser)
         }
         override fun onDraw(canvas: Canvas) {
@@ -334,7 +339,9 @@ internal class InkView(context: Context,
             }
         }
     }
-    private val scroller = FastScroller(cursor)
+    private val scroller = FastScroller(cursor) {
+        model.desk?.let { it.paired && it.orientation==SplitOrientation.VERTICAL } == true
+    }
 
     private fun canScrub() = !lower && surfaceReady && display.ready && !model.infinite && model.continuous &&
         model.pages.size>=4 && !model.immersive && !model.busy && !lifecycle.writing &&
@@ -431,6 +438,7 @@ internal class InkView(context: Context,
 
     override fun onSizeChanged(w: Int,h: Int,oldw: Int,oldh: Int) {
         super.onSizeChanged(w,h,oldw,oldh)
+        if (::model.isInitialized && !lower) model.rich?.excerptBar = null
         if (!::model.isInitialized) return
         stopMotion()
         // This parent may resize before its MATCH_PARENT SurfaceView dispatches surfaceChanged.
@@ -446,7 +454,9 @@ internal class InkView(context: Context,
     }
 
     fun update(revision: Int, dark: Boolean, hoverEnabled: Boolean = model.settings.showHover,
-               quality: PdfQuality = model.settings.pdfQuality,night: PdfNight = model.settings.pdfNight) {
+               quality: PdfQuality = model.settings.pdfQuality,night: PdfNight = model.settings.pdfNight,
+               showExcerpts: Boolean = model.settings.showExcerptFrames) {
+        if (!showExcerpts) model.rich?.excerptBar = null
         discardStaleCover()
         if (model.busy || reset != model.reset) stopMotion()
         if (!canScrub()) {
@@ -483,16 +493,16 @@ internal class InkView(context: Context,
             guard.cancel(SystemClock.uptimeMillis())
             abort()
         }
-        if (changed || display.frame.night != night || display.needsScene(revision, dark)) redraw()
+        if (changed || display.frame.night != night || display.frame.showExcerpts != showExcerpts || display.needsScene(revision, dark)) redraw()
     }
 
     private fun layoutForBook(): PageLayout {
         if (pageSource !== model.pages) {
             pageSource = model.pages
-            strip = PageStrip(model.pages.map { Vec2(it.width, it.height) })
+            strip = PageStrip(model.pages.map { Vec2(it.totalW, it.totalH) })
         }
         val page = model.pages[anchor]
-        return PageLayout(Vec2(width.toFloat(),height.toFloat()),Vec2(page.width,page.height),
+        return PageLayout(Vec2(width.toFloat(),height.toFloat()),Vec2(page.totalW,page.totalH),
             gap,model.continuous,model.pages.lastIndex,strip)
     }
     private fun fit() {
@@ -524,6 +534,7 @@ internal class InkView(context: Context,
     }
 
     private fun animateTo(destination: ViewportTransform) {
+        model.rich?.excerptBar = null
         stopMotion()
         val initial = tr
         val expected = reset
@@ -543,7 +554,7 @@ internal class InkView(context: Context,
         val state = model.rich ?: return
         val pane = model.sessionAt(anchor) ?: return
         state.highlight?.takeIf { surfaceReady && it.first == pane.pageId }?.let { (_,rect) ->
-            val area = Bounds(rect.l*pane.scene.width,rect.t*pane.scene.height,rect.r*pane.scene.width,rect.b*pane.scene.height)
+            val area = model.pages[anchor].pdfRect.excerptArea(rect)
             val scale = minOf(layout.window.x*.8f/area.width,layout.window.y*.75f/area.height)
                 .coerceIn(layout.fitScale,ViewportTransform.MAX)
             animateTo(layout.centered(anchor,ViewportTransform(scale,layout.window*.5f-area.center*scale)))
@@ -624,7 +635,7 @@ internal class InkView(context: Context,
         val visiblePages = (anchor-radius..anchor+radius).mapNotNull { i ->
             val page = model.pages.getOrNull(i) ?: return@mapNotNull null
             val local = if (model.infinite || lower) tr else layout.relative(anchor,i,tr)
-            if (model.infinite || local.offset.y < height && local.offset.y + page.height * local.scale > 0)
+            if (model.infinite || local.offset.y < height && local.offset.y + page.totalH * local.scale > 0)
                 i to local else null
         }.sortedBy { abs(it.first - anchor) }
         val tiles = model.pdf?.tiles
@@ -633,12 +644,14 @@ internal class InkView(context: Context,
             // revision. Never let that stale value retire the new plan for both views.
             tiles.setQuality(model.settings.pdfQuality)
             val regions = visiblePages.mapNotNull { (i, local) ->
-                val page = model.pages[i]
-                page.sourcePdfPageIndex?.let { PdfViewport(it, page.width, page.height, local) }
+                model.pages[i].planned().viewport(local,width,height)
             }
             plannedPdf = tiles
             tiles.request(regions,width,height,pdfWindow,split=reader!=null || model.document?.paired==true) { offset ->
-                model.pages.getOrNull(anchor + offset)?.planned()
+                // A camera looking exclusively at the margin needs no PDFium work.
+                val index = anchor + offset
+                if (regions.isEmpty() && model.pages[anchor].sourcePdfPageIndex != null ||
+                    visiblePages.any { it.first == index }) null else model.pages.getOrNull(index)?.planned()
             }
         } else null
         val keys = request?.visible.orEmpty()
@@ -668,11 +681,13 @@ internal class InkView(context: Context,
             val hiddenIds = if (showSelection) emptySet() else (overlay.preview as? Preview.Rotate)?.ids.orEmpty()
             val crop = if (i == anchor) model.rich?.crop else null
             val pose = if (showSelection && crop == null) pane?.selectionFrame() else null
-            sheets.add(Sheet(pane,local,page.width,page.height,PageTemplate.valueOf(page.template),
+            sheets.add(Sheet(pane,local,page.totalW,page.totalH,PageTemplate.valueOf(page.template),
                 if (showSelection) pane?.selectionBounds() else null,model.isDamaged(i),
                 pdf,keys.filter { it.page == page.sourcePdfPageIndex },model.infinite,images,
                 if (showSelection) pane?.selectedBox() else null,hiddenId,crop,pose,hiddenIds,density,
-                page.backgroundAssetName,page.backgroundMode))
+                page.backgroundAssetName,page.backgroundMode,page.margins,page.width,page.height,
+                if (!model.settings.showExcerptFrames) emptyList() else
+                    page.sourcePdfPageIndex?.let { model.document?.excerpts?.get(it) }.orEmpty()))
         }
         if (surfaceReady && images != null && !scaling && !(lower && peer?.scaling == true) && !overlay.movingNow) {
             plannedImages = images
@@ -680,7 +695,7 @@ internal class InkView(context: Context,
         }
         discardStaleCover()
         framePage = model.pages[anchor]
-        display.update(Frame(sheets,model.dark,model.revision,model.settings.pdfNight), commit)
+        display.update(Frame(sheets,model.dark,model.revision,model.settings.pdfNight,model.settings.showExcerptFrames), commit)
         overlay.updateColors(display.frame)
         cursor.invalidate()
         if (tiles != null && request != null)
@@ -943,7 +958,8 @@ internal class InkView(context: Context,
         val temporary = if (held) model.sideTools(pane.tools,false) else pane.tools
         val tool = if (e.getToolType(i) == TOOL_TYPE_ERASER) Tool.ERASER else temporary.tool
         if (!lower && model.rich?.capturing == true) {
-            if (model.pages[anchor].sourcePdfPageIndex == null) model.message = "请在 PDF 原页上框选"
+            if (model.pages[anchor].sourcePdfPageIndex == null || sheet.transform.world(screen) !in sheet.pdfRect)
+                model.message = "请在 PDF 原页上框选"
             else captureStart = sheet to screen
             return
         }
@@ -976,11 +992,11 @@ internal class InkView(context: Context,
             val tr = sheet.transform
             fun normalized(v: Vec2): Vec2 {
                 val world = tr.world(v)
-                return Vec2((world.x/sheet.width).coerceIn(0f,1f),(world.y/sheet.height).coerceIn(0f,1f))
+                return sheet.pdfRect.excerptPoint(world)
             }
             val point = Vec2(e.getX(i),e.getY(i))
             val rect = Bounds.of(listOf(normalized(origin),normalized(point)))
-            excerpt.preview = Bounds.of(rect.corners.map { tr.screen(Vec2(it.x*sheet.width,it.y*sheet.height)) })
+            excerpt.preview = Bounds.of(sheet.pdfRect.excerptArea(rect).corners.map(tr::screen))
             if (end) {
                 val area = requireNotNull(excerpt.preview)
                 captureStart = null
@@ -1061,7 +1077,7 @@ internal class InkView(context: Context,
 
     private fun paintPreview(sheet: Sheet,preview: Preview,ink: Boolean) {
         val packet = Segment(display.gestureId,sheet.transform,sheet.width,sheet.height,
-            preview,display.frame.darkInk(sheet),sheet.infinite,sheet.images,density)
+            preview,display.frame.darkInk(sheet),sheet.infinite,sheet.images,density,display.frame.dimClip(sheet))
         if (ink) display.front(packet)
         else overlay.show(checkNotNull(sheet.pane),packet)
         if (preview is Preview.Trace && preview.eraserTip != null) cursor.invalidate()
@@ -1147,7 +1163,8 @@ internal class InkView(context: Context,
             pane.tools.tool!=Tool.INK || pane.selected.isNotEmpty() || state.draft!=null ||
             state.placingText || state.capturing || state.crop!=null || !surfaceReady || !display.ready) return
         val reach = 5f*density/sheet.transform.scale
-        val near = pane.visible(Bounds(world.x,world.y,world.x,world.y).expand(reach))
+        val excerptHit = if (model.settings.showExcerptFrames) sheet.excerptAt(world) else null
+        val near = if (excerptHit == null) pane.visible(Bounds(world.x,world.y,world.x,world.y).expand(reach)) else emptyList()
         for (item in near) when (item) {
             is BoxElement -> if (item.hit(world,reach)) return
             is StrokeElement -> {
@@ -1164,6 +1181,11 @@ internal class InkView(context: Context,
         if (previous==null || previous.page!=pane.pageId ||
             e.eventTime-previous.time !in 1L..ViewConfiguration.getDoubleTapTimeout().toLong() ||
             (screen-previous.point).length()>doubleSlop) {
+            if (excerptHit != null) {
+                state.excerptBar = ExcerptBar(excerptHit,Bounds.of(
+                    sheet.pdfRect.excerptArea(excerptHit.rect()).corners.map(sheet.transform::screen)),screen.y)
+            }
+            // Keep the first tap for the normal double-tap zoom recognizer.
             fingerTap = Tap(pane.pageId,screen,e.eventTime)
             return
         }
@@ -1206,6 +1228,7 @@ internal class InkView(context: Context,
         val i = e.actionIndex
         val down = action == ACTION_DOWN || action == ACTION_POINTER_DOWN
         if (down) {
+            if (::model.isInitialized) model.rich?.excerptBar = null
             brakedFling = action == ACTION_DOWN && e.getToolType(i) == TOOL_TYPE_FINGER && motion.flinging
             if (brakedFling) {
                 fingerTap = null

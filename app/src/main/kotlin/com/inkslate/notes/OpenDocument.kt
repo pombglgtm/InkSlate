@@ -9,6 +9,7 @@ import com.inkslate.storage.*
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /** A tab binds one camera to an open document. All membership changes and publication
  * happen on Main. A cancelled camera never owns a shared load or a pending write. */
@@ -16,7 +17,8 @@ internal class OpenDocument(
     private val app: InkApplication, initial: DocumentEntity, rows: List<PageEntity>
 ) {
     private val main = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ioJob = SupervisorJob()
+    private val io = CoroutineScope(ioJob + Dispatchers.IO)
     private val epoch = app.store.generation
     private val id = initial.id
     var book by mutableStateOf(initial)
@@ -43,7 +45,8 @@ internal class OpenDocument(
             pane.refresh()
         }
     }
-    val writer = PageWriter(io,{ doc,scene -> app.store.save(epoch,doc,scene) }) { issue ->
+    @Volatile private var fileRevision = app.store.revision(id)
+    val writer = PageWriter(io,{ doc,scene -> app.store.save(epoch,doc,scene,fileRevision) }) { issue ->
         main.launch { owners.forEach { it.saveFailed(issue) } }
     }
     var editVersion = 0L
@@ -56,6 +59,58 @@ internal class OpenDocument(
         withContext(Dispatchers.IO) {
             app.store.annotatedPages(epoch,id,snapshot.mapTo(hashSetOf()) { it.id })
         }
+    }
+
+    var excerpts by mutableStateOf(emptyMap<Int,List<ExcerptDestination>>())
+        private set
+    val excerptCount get() = excerpts.values.sumOf { it.size }
+
+    init {
+        if (initial.type == PDF_DOCUMENT) main.launch {
+            app.library.dao().excerpts(id).distinctUntilChanged().collect(::publishExcerpts)
+        }
+    }
+
+    fun publishExcerpts(entries: List<ExcerptDestination>) {
+        val next = entries.groupBy { it.link.sourcePageIndex }
+        val previous = excerpts
+        if (previous == next) return // Includes a late first query returning no links.
+        // Notes and destination titles bind directly to the panel. Only a visible
+        // change to the frame list may retire an in-flight resize snapshot.
+        val redraw = previous.keys != next.keys || next.any { (index,items) ->
+            val old = previous.getValue(index)
+            old.size != items.size || items.indices.any { !items[it].link.sameCard(old[it].link) }
+        }
+        excerpts = next
+        if (redraw) owners.forEach { if (it.settings.showExcerptFrames) it.excerptsChanged() }
+    }
+
+    fun noteDraft(link: ExcerptLinkEntity) = ExcerptNoteDraft(link,io) { app.store.updateNote(epoch,link,it) }
+
+    fun pendingSave(): Deferred<FlushResult> {
+        val ink = writer.flushForNavigation()
+        val notes = owners.mapNotNull { it.rich?.noteDraft?.flush() }
+        return if (notes.isEmpty()) ink else io.async {
+            val result = ink.await()
+            if (notes.awaitAll().all { it }) result else FlushResult.FAILED
+        }
+    }
+
+    /** A structural edit retires old histories, in-flight loads, spatial indexes and
+     * selections as one unit. A late callback cannot enqueue edits on their behalf. */
+    fun publishEdit(change: PageChange) {
+        check(change.documentId == id)
+        fileRevision = app.store.revision(id)
+        if (change.annotations.isEmpty()) return
+        val changed = change.annotations.keys
+        changed.forEach { page ->
+            loading.remove(page)?.result?.cancel()
+            damaged.remove(page)
+            annotations.update(page,change.annotations.getValue(page))
+        }
+        editVersion++
+        publish(change.rows)
+        owners.forEach { it.reloadEdited(changed) }
     }
 
     fun attach(pane: NotebookModel) {
@@ -72,7 +127,7 @@ internal class OpenDocument(
         images.close()
         pdf?.close()
         pdf = null
-        writer.flush().invokeOnCompletion { io.cancel() }
+        writer.flush().invokeOnCompletion { ioJob.complete() }
     }
 
     /** Charge memory once per visible document, then partition that budget by camera. */
@@ -133,8 +188,8 @@ internal class OpenDocument(
     private inner class PageLoad(row: PageEntity) {
         val result = main.async(Dispatchers.IO) {
             val read = app.store.read(id,row.id)
-            val scene = read.scene ?: PageScene(row.id,row.width,row.height)
-            require(scene.width == row.width && scene.height == row.height)
+            val scene = read.scene ?: PageScene(row.id,row.totalW,row.totalH)
+            require(scene.width == row.totalW && scene.height == row.totalH)
             val session = DocumentPaneSession(id,scene) {
                 if (loading[row.id] === this@PageLoad) edited(it)
             }

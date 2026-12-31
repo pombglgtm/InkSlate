@@ -13,7 +13,7 @@ internal fun pngSize(pages: List<PlannedPage>, budget: Long): PngSize {
     require(pages.isNotEmpty())
     // Reserve a reusable tile and room for compression buffers before allocating the image.
     val pixels = (min(64 * MB, budget) - 5 * MB) / 4
-    val ratios = pages.map { it.height.toDouble() / it.width }
+    val ratios = pages.map { it.totalH.toDouble() / it.totalW }
     val sum = ratios.sum()
     val width = minOf(if (pages.size == 1) 3072 else 2048,
         sqrt(pixels.coerceAtLeast(0) / sum).toInt(),
@@ -25,27 +25,56 @@ internal fun pngSize(pages: List<PlannedPage>, budget: Long): PngSize {
     return PngSize(width, height.toInt(), heights)
 }
 
+/** Round shared edges once, so the PDF renderer sees only the inset page's own pixels. */
+private fun PlannedPage.pixels(w: Int,h: Int): Rect {
+    val rect = pdfRect
+    val left = (rect.l / totalW * w).roundToInt().coerceIn(0,w-1)
+    val top = (rect.t / totalH * h).roundToInt().coerceIn(0,h-1)
+    return Rect(left,top,(rect.r / totalW * w).roundToInt().coerceIn(left+1,w),
+        (rect.b / totalH * h).roundToInt().coerceIn(top+1,h))
+}
+
+private fun drawPaper(canvas: Canvas,page: PlannedPage,loadImage: (String) -> Bitmap?) {
+    canvas.drawColor(0xfffffefa.toInt())
+    val asset = page.backgroundAssetName
+    if (asset != null) {
+        val paper = checkNotNull(loadImage(asset)) { "缺少纸张底图" }
+        PaperDrawing().draw(canvas,page.width,page.height,paper,page.backgroundMode)
+    } else {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xffdce4e7.toInt(); strokeWidth = 1f }
+        page.pattern({ x,y,a,b,red ->
+            if (red) paint.color = 0xffbd7980.toInt()
+            canvas.drawLine(x,y,a,b,paint)
+        }, { x,y -> canvas.drawCircle(x,y,1.7f,paint) })
+    }
+}
+
 private suspend fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: PageScene, width: Int, height: Int,
                                     loadImage: (String) -> Bitmap?) {
     page.checkScene(scene)
     canvas.save()
     canvas.clipRect(0, 0, width, height)
-    canvas.scale(width / page.width, height / page.height)
+    canvas.scale(width / page.totalW, height / page.totalH)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    if (page.sourcePdfPageIndex == null) {
-        canvas.drawColor(0xfffffefa.toInt())
-        val asset = page.backgroundAssetName
-        if (asset != null) {
-            val paper = checkNotNull(loadImage(asset)) { "缺少纸张底图" }
-            PaperDrawing().draw(canvas,page.width,page.height,paper,page.backgroundMode)
-        } else {
-            paint.color = 0xffdce4e7.toInt()
-            paint.strokeWidth = 1f
-            page.pattern({ x, y, a, b, red ->
-                if (red) paint.color = 0xffbd7980.toInt()
-                canvas.drawLine(x, y, a, b, paint)
-            }, { x, y -> canvas.drawCircle(x, y, 1.7f, paint) })
+    val rect = page.pdfRect
+    if (page.margins.expanded) {
+        canvas.save()
+        canvas.clipOutRect(rect.l,rect.t,rect.r,rect.b)
+        drawPaper(canvas,page.marginPaper(),loadImage)
+        val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xffc4cdd2.toInt()
+            strokeWidth = .8f
+            style = Paint.Style.STROKE
         }
+        canvas.drawRect(rect.l,rect.t,rect.r,rect.b,edge)
+        canvas.restore()
+    }
+    if (page.sourcePdfPageIndex == null) {
+        canvas.save()
+        canvas.clipRect(rect.l,rect.t,rect.r,rect.b)
+        canvas.translate(rect.l,rect.t)
+        drawPaper(canvas,page,loadImage)
+        canvas.restore()
     }
     for (s in scene.renderList()) {
         currentCoroutineContext().ensureActive()
@@ -87,18 +116,24 @@ private suspend fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: Pa
 
 suspend fun thumbnail(page: PlannedPage, scene: PageScene, pdf: PdfTiles?, source: File? = null,
                       loadImage: (String) -> Bitmap? = { null }): Bitmap {
-    val scale = 256f / max(page.width, page.height)
-    val w = max(1, (page.width * scale).roundToInt())
-    val h = max(1, (page.height * scale).roundToInt())
+    val scale = 256f / max(page.totalW, page.totalH)
+    val w = max(1, (page.totalW * scale).roundToInt())
+    val h = max(1, (page.totalH * scale).roundToInt())
     val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(result)
     page.sourcePdfPageIndex?.let { index ->
-        if (pdf != null) canvas.drawBitmap(pdf.thumbnail(index,w,h),0f,0f,null)
+        val rect = page.pixels(w,h)
+        val x = rect.width()
+        val y = rect.height()
+        val pageImage = if (pdf != null) pdf.thumbnail(index,x,y)
         // A shelf thumbnail is a one-shot render. Close the page and descriptor
         // before releasing the background slot. Never open an editor or start indexing.
         else openRenderer(requireNotNull(source)).use { reader ->
-            reader.openPage(index).use { it.renderRegion(result,w,h) }
+            val image = if (!page.margins.expanded) result else Bitmap.createBitmap(x,y,Bitmap.Config.ARGB_8888)
+            reader.openPage(index).use { it.renderRegion(image,x,y) }
+            image
         }
+        if (pageImage !== result) canvas.drawBitmap(pageImage,null,rect,null)
     }
     drawAnnotations(canvas, page, scene, w, h, loadImage)
     return result
@@ -125,11 +160,12 @@ object PngExport {
                         val buffer = tile ?: Bitmap.createBitmap(TILE, TILE, Bitmap.Config.ARGB_8888)
                             .also { tile = it }
                         requireNotNull(pdf).openPage(index).use { original ->
-                            for (y in 0 until height step TILE) for (x in 0 until size.width step TILE) {
+                            val rect = page.pixels(size.width,height)
+                            for (y in 0 until rect.height() step TILE) for (x in 0 until rect.width() step TILE) {
                                 currentCoroutineContext().ensureActive()
-                                original.renderRegion(buffer, size.width, height, x, y)
-                                val area = Rect(0, 0, min(TILE, size.width - x), min(TILE, height - y))
-                                val dest = Rect(area).apply { offset(x, y) }
+                                original.renderRegion(buffer, rect.width(), rect.height(), x, y)
+                                val area = Rect(0, 0, min(TILE, rect.width() - x), min(TILE, rect.height() - y))
+                                val dest = Rect(area).apply { offset(rect.left+x,rect.top+y) }
                                 canvas.drawBitmap(buffer, area, dest, null)
                             }
                         }

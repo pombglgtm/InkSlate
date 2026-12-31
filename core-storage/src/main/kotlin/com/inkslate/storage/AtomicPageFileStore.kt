@@ -15,7 +15,7 @@ class DamagedPageException internal constructor(val pageId: String) :
 data class PageRead(val scene: PageScene?, val status: LoadStatus)
 
 class AtomicPageFileStore internal constructor(
-    private val root: File,
+    internal val root: File,
     private val atomicMove: (Path,Path) -> Unit
 ) {
     constructor(root: File) : this(root,{ from,to ->

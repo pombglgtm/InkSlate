@@ -24,6 +24,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -92,6 +94,9 @@ internal val LocalBackup = staticCompositionLocalOf<BackupActions?> { null }
                 Column {
                     if (request == null && current?.book != null) {
                         val book = checkNotNull(current.book)
+                        OutlinedButton(space::switchOrientation,Modifier.fillMaxWidth(),enabled=!space.locked) {
+                            Text(space.orientation.action)
+                        }
                         Button({
                             dismiss()
                             home.action { space.show(book,split=true) }
@@ -138,14 +143,15 @@ internal val LocalBackup = staticCompositionLocalOf<BackupActions?> { null }
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
-@Composable internal fun PaneRow(model: NotebookModel,modifier: Modifier,content: @Composable (NotebookModel) -> Unit) {
+@Composable internal fun PaneSplit(model: NotebookModel,modifier: Modifier,content: @Composable (NotebookModel) -> Unit) {
     val space = model.desk
     val views = space?.visible ?: listOf(model)
     var size by remember { mutableStateOf(IntSize.Zero) }
     val host = LocalView.current
     val bar = with(LocalDensity.current) { 16.dp.roundToPx() }
-    val span = (size.width-bar).coerceAtLeast(1)
-    val drag = remember(views,model,size,bar,model.immersive,space?.ratio) { DividerDrag() }
+    val vertical = space?.orientation == SplitOrientation.VERTICAL
+    val span = ((if (vertical) size.height else size.width)-bar).coerceAtLeast(1)
+    val drag = remember(views,model,size,bar,vertical,model.immersive,space?.ratio) { DividerDrag(vertical) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(host,lifecycle,drag) {
         val observer = host.viewTreeObserver
@@ -160,31 +166,49 @@ internal val LocalBackup = staticCompositionLocalOf<BackupActions?> { null }
         }
     }
     Box(modifier.onSizeChanged { if (size != it) drag.cancel(); size = it }) {
-        Row(Modifier.fillMaxSize()) {
+        // One composition tree for both axes. Moving the divider or rotating the split
+        // only measures the same paneId-bound InkViews and their surface lifecycles.
+        Layout(modifier=Modifier.fillMaxSize(),content={
             for ((index,view) in views.withIndex()) key(view.paneId) {
                 if (index == 1 && space != null) {
-                    Box(Modifier.width(16.dp).fillMaxHeight().background(MaterialTheme.colorScheme.surfaceContainer)
+                    Box(Modifier.background(MaterialTheme.colorScheme.surfaceContainer)
                         .pointerInteropFilter { event ->
-                            if (space.visible != views || space.current !== model) drag.cancel()
+                            if (space.visible != views || space.current !== model ||
+                                (space.orientation == SplitOrientation.VERTICAL) != vertical) drag.cancel()
                             else drag.handle(event,space,span)
                             true
                         },contentAlignment=Alignment.Center) {
-                        Box(Modifier.width(4.dp).height(54.dp).background(MaterialTheme.colorScheme.outline,RoundedCornerShape(4.dp)))
+                        val handle = if (vertical) Modifier.size(54.dp,4.dp) else Modifier.size(4.dp,54.dp)
+                        Box(handle.background(MaterialTheme.colorScheme.outline,RoundedCornerShape(4.dp)))
                     }
                 }
-                val weight = if (space == null || views.size == 1) 1f else if (index == 0) space.ratio else 1f-space.ratio
                 val color = if (views.size > 1 && view === model) MaterialTheme.colorScheme.primary else Color.Transparent
-                Box(Modifier.weight(weight).fillMaxHeight().border(2.dp,color).padding(if (views.size > 1) 2.dp else 0.dp)) {
-                    content(view)
+                Box(Modifier.border(2.dp,color).padding(if (views.size > 1) 2.dp else 0.dp)) { content(view) }
+            }
+        }) { children,bounds ->
+            val width = bounds.maxWidth
+            val height = bounds.maxHeight
+            val length = if (vertical) height else width
+            val grip = if (children.size==3) minOf(bar,length) else 0
+            val first = if (children.size==3) ((length-grip)*(space?.ratio ?: .5f)).roundToInt() else length
+            val measured = children.mapIndexed { i,child ->
+                val extent = when (i) { 0 -> first; 1 -> grip; else -> length-grip-first }
+                child.measure(if (vertical) Constraints.fixed(width,extent) else Constraints.fixed(extent,height))
+            }
+            layout(width,height) {
+                var start = 0
+                for (part in measured) {
+                    if (vertical) part.place(0,start) else part.place(start,0)
+                    start += if (vertical) part.height else part.width
                 }
             }
         }
-        if (views.size == 2) DividerGuide(drag,span,bar)
+        if (views.size == 2) DividerGuide(drag,span,bar,vertical)
     }
 }
 
 // A cancelled Compose drag can also invoke onDragStopped. Only a real, single-pointer UP commits.
-private class DividerDrag {
+private class DividerDrag(private val vertical: Boolean) {
     private var down = 0f
     private var initial = 0f
     private var started = false
@@ -194,18 +218,20 @@ private class DividerDrag {
     fun cancel() { guide = null }
 
     fun handle(event: MotionEvent,space: Workspace,span: Int) {
-        if (event.pointerCount != 1 || event.flags and MotionEvent.FLAG_CANCELED != 0 || !event.x.isFinite()) return cancel()
+        if (event.pointerCount != 1 || event.flags and MotionEvent.FLAG_CANCELED != 0) return cancel()
+        val axis = if (vertical) event.y else event.x
+        if (!axis.isFinite()) return cancel()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 started = false
                 initial = space.ratio
-                down = event.x
+                down = axis
                 guide = initial
             }
             MotionEvent.ACTION_MOVE,MotionEvent.ACTION_UP -> {
                 if (guide == null) return
                 if (space.ratio != initial) return cancel()
-                val ratio = (initial+(event.x-down)/span).coerceIn(.25f,.75f)
+                val ratio = (initial+(axis-down)/span).coerceIn(.25f,.75f)
                 if (!started && ratio != initial) {
                     started = true
                     space.visible.forEach { it.life.finishInput() }
@@ -220,13 +246,16 @@ private class DividerDrag {
     }
 }
 
-@Composable private fun BoxScope.DividerGuide(drag: DividerDrag,span: Int,bar: Int) {
+@Composable private fun BoxScope.DividerGuide(drag: DividerDrag,span: Int,bar: Int,vertical: Boolean) {
     val ratio = drag.guide ?: return
     val percent = (ratio*100).roundToInt()
-    val x = (span*ratio).roundToInt()+bar/2
-    Box(Modifier.matchParentSize().offset { IntOffset(x-(span+bar)/2,0) },contentAlignment=Alignment.Center) {
-        Box(Modifier.fillMaxHeight().width(3.dp).background(MaterialTheme.colorScheme.primary))
-        Text("$percent% / ${100-percent}%",Modifier.align(Alignment.TopCenter).padding(top=12.dp)
+    val shift = (span*ratio).roundToInt()+bar/2-(span+bar)/2
+    Box(Modifier.matchParentSize().offset { if (vertical) IntOffset(0,shift) else IntOffset(shift,0) },
+        contentAlignment=Alignment.Center) {
+        val line = if (vertical) Modifier.fillMaxWidth().height(3.dp) else Modifier.fillMaxHeight().width(3.dp)
+        Box(line.background(MaterialTheme.colorScheme.primary))
+        val label = if (vertical) Alignment.CenterStart else Alignment.TopCenter
+        Text("$percent% / ${100-percent}%",Modifier.align(label).padding(12.dp)
             .background(MaterialTheme.colorScheme.primary,RoundedCornerShape(12.dp)).padding(10.dp,6.dp),
             color=MaterialTheme.colorScheme.onPrimary,style=MaterialTheme.typography.labelLarge)
     }

@@ -62,7 +62,7 @@ internal enum class EditorShortcut(val title: String,vararg val keys: KeyChord) 
 }
 
 internal fun NotebookModel.shortcut(event: KeyEvent,textFocus: Boolean): Boolean {
-    if (textFocus || rich?.draft != null || rich?.pagePicker == true || rich?.exportPicker == true || busy || desk?.locked == true) return false
+    if (textFocus || rich?.draft != null || rich?.noteDraft != null || rich?.pagePicker == true || rich?.exportPicker == true || busy || desk?.locked == true) return false
     val pane = active ?: return false
     val command = EditorShortcut.match(event) ?: return false
     if (command == EditorShortcut.SPLIT && desk == null) return false

@@ -24,7 +24,7 @@ fun PageScene.forExport(keepTape: Boolean): PageScene {
 }
 
 internal fun PlannedPage.checkScene(scene: PageScene) {
-    require(pageId == scene.pageId && width == scene.width && height == scene.height)
+    require(pageId == scene.pageId && totalW == scene.width && totalH == scene.height)
 }
 
 internal inline fun PlannedPage.pattern(
@@ -71,11 +71,36 @@ object VectorExport {
         }
     }
 
+    private fun PDPageContentStream.rectangle(box: PdfBox) =
+        addRect(box.left,box.bottom,box.right-box.left,box.top-box.bottom)
+
+    /** Keep original streams byte-for-byte. APPEND(resetContext=true) wraps the old
+     * streams (including this source clip) in q/Q. Never reveal content outside the
+     * original CropBox merely by widening the page dictionaries. */
+    private fun expand(output: PDDocument,page: PDPage,original: PdfBox,box: PdfBox) {
+        val media = page.mediaBox
+        page.mediaBox = PDRectangle().apply {
+            lowerLeftX = media.lowerLeftX + (box.left-original.left)
+            lowerLeftY = media.lowerLeftY + (box.bottom-original.bottom)
+            upperRightX = media.upperRightX + (box.right-original.right)
+            upperRightY = media.upperRightY + (box.top-original.top)
+        }
+        page.cropBox = PDRectangle().apply {
+            lowerLeftX=box.left; lowerLeftY=box.bottom
+            upperRightX=box.right; upperRightY=box.top
+        }
+        PDPageContentStream(output,page,AppendMode.PREPEND,true,false).use {
+            it.rectangle(original)
+            it.clip()
+        }
+    }
+
     suspend fun write(
         source: File?, plan: DocumentPagePlan, target: File,
         scene: suspend (PlannedPage) -> PageScene,
         loadImage: (String) -> Bitmap = { error("缺少图片资源") },
         keepTape: Boolean = false,
+        originalOnly: Boolean = false,
         progress: (Int) -> Unit = {}
     ) {
         require(source == null || source.canonicalFile != target.canonicalFile)
@@ -91,15 +116,32 @@ object VectorExport {
                     val page = p.sourcePdfPageIndex?.let { retain(requireNotNull(input).getPage(it)) }
                         ?: PDPage(PDRectangle(p.width, p.height))
                     output.addPage(page)
-                    val box = page.box()
-                    require(box.width == p.width && box.height == p.height)
+                    val original = page.box()
+                    require(original.width == p.width && original.height == p.height)
+                    // Even in crop-only mode annotation positions belong to the expanded
+                    // coordinate system. Leave both original dictionaries untouched then.
+                    val cropOnly = originalOnly && p.sourcePdfPageIndex != null
+                    val box = original.expanded(p.margins)
+                    if (p.margins.expanded && !cropOnly) {
+                        if (p.sourcePdfPageIndex == null) {
+                            page.mediaBox = PDRectangle(box.left,box.bottom,p.totalW,p.totalH)
+                            page.cropBox = page.mediaBox
+                        } else expand(output,page,original,box)
+                    }
                     val current = scene(p).forExport(keepTape)
                     p.checkScene(current)
                     val elements = current.renderList()
-                    if (elements.isNotEmpty() || p.sourcePdfPageIndex == null) {
+                    if (elements.isNotEmpty() || p.sourcePdfPageIndex == null || p.margins.expanded && !cropOnly) {
                         PDPageContentStream(output, page, AppendMode.APPEND, true, true).use { stream ->
                             val layer = VectorLayer(stream, box)
-                            if (p.sourcePdfPageIndex == null) layer.paper(p,p.backgroundAssetName?.let(::image))
+                            if (p.margins.expanded) {
+                                if (cropOnly) {
+                                    stream.rectangle(original)
+                                    stream.clip()
+                                } else layer.margins(p,original)
+                            }
+                            if (p.sourcePdfPageIndex == null)
+                                VectorLayer(stream,original).paper(p,p.backgroundAssetName?.let(::image))
                             val rich = RichVector(output,stream,box)
                             for (s in elements) {
                                 currentCoroutineContext().ensureActive()
@@ -182,6 +224,22 @@ private class VectorLayer(private val stream: PDPageContentStream, private val b
         setNonStrokingColor(r, g, b)
     }
 
+    fun margins(page: PlannedPage,original: PdfBox) = with(stream) {
+        saveGraphicsState()
+        addRect(box.left,box.bottom,box.right-box.left,box.top-box.bottom)
+        addRect(original.left,original.bottom,original.right-original.left,original.top-original.bottom)
+        clipEvenOdd()
+        color(0xfffffefa.toInt())
+        addRect(box.left,box.bottom,box.right-box.left,box.top-box.bottom)
+        fill()
+        pattern(page.marginPaper())
+        color(0xffc4cdd2.toInt())
+        setLineWidth(.8f)
+        addRect(original.left,original.bottom,original.right-original.left,original.top-original.bottom)
+        stroke()
+        restoreGraphicsState()
+    }
+
     fun paper(page: PlannedPage,image: PDImageXObject?) = with(stream) {
         color(0xfffffefa.toInt())
         addRect(0f, 0f, page.width, page.height)
@@ -195,6 +253,10 @@ private class VectorLayer(private val stream: PDPageContentStream, private val b
             restoreGraphicsState()
             return@with
         }
+        pattern(page)
+    }
+
+    private fun pattern(page: PlannedPage) = with(stream) {
         setLineWidth(1f)
         color(0xffdce4e7.toInt())
         page.pattern({ x, y, a, b, red ->

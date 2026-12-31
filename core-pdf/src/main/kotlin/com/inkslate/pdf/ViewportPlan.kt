@@ -6,6 +6,12 @@ import kotlin.math.*
 
 enum class PdfQuality(val density: Float) { STANDARD(1f), HIGH(1.5f), ULTRA(2f) }
 
+/** Additional paper never enters the raster dimensions or the pyramid keys. */
+fun PlannedPage.viewport(view: ViewportTransform,screenW: Int,screenH: Int): PdfViewport? {
+    val index = sourcePdfPageIndex ?: return null
+    return PdfViewport(index,width,height,margins.contentTransform(view)).takeIf { it.area(screenW,screenH)>0 }
+}
+
 data class PdfViewport(val page: Int, val width: Float, val height: Float, val transform: ViewportTransform) {
     init {
         require(page >= 0 && width in 1f..100000f && height in 1f..100000f)
