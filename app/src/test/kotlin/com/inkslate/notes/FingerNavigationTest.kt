@@ -133,6 +133,82 @@ class FingerNavigationTest {
         }
     }
 
+    @Test fun brakingAFlingNeitherChecksATaskNorCountsAsTheFirstTapOfZoom() {
+        open().use { h ->
+            var clicks = 0
+            h.view.setOnClickListener { clicks++ }
+            val task = TextElement("task",Bounds(40f,450f,280f,550f),-1,0,"- [ ] Todo")
+            pane.add(task)
+            model.refresh()
+            h.view.update(model.revision,model.dark)
+            h.flick(1000)
+            h.frame()
+            val stopped = pane.viewport
+            val checkbox = stopped.screen(Vec2(task.x+10f,task.y+13f))
+            assertEquals(0,task.taskAt(stopped.world(checkbox)))
+            val late = frames.queue.single()
+            h.tap(1120,checkbox)
+            assertTrue(frames.queue.isEmpty())
+            late.run()
+            assertEquals(stopped,pane.viewport)
+            assertEquals(task,pane.scene.elements.single())
+            assertEquals(0,clicks)
+            h.tap(1250,checkbox)
+            assertTrue((pane.scene.elements.single() as TextElement).markdownText.contains("[x]"))
+            assertEquals(1,clicks)
+
+            val blank = Vec2(510f,360f)
+            h.flick(1500,dy=-15f)
+            h.frame()
+            assertEquals(1,frames.queue.size)
+            h.tap(1620,blank)
+            h.tap(1750,blank)
+            assertTrue("the braking tap cannot prime zoom",frames.queue.isEmpty())
+            h.tap(1880,blank)
+            repeat(16) { h.frame() }
+            assertEquals(2.2f,pane.viewport.scale/stopped.scale,.001f)
+            assertEquals(3,clicks)
+            // An interpolation is interruptible without swallowing an ordinary tap.
+            h.tap(2300,blank)
+            h.tap(2430,blank)
+            assertEquals(1,frames.queue.size)
+            h.tap(2550,blank)
+            assertTrue(frames.queue.isEmpty())
+            assertEquals(6,clicks)
+        }
+    }
+
+    @Test fun brakingDoesNotConsumeHistoryGesturesScrubbingOrANewDrag() {
+        open().use { h ->
+            fun coast(t: Long) {
+                h.flick(t,dy=-12f)
+                h.frame()
+                assertEquals(1,frames.queue.size)
+            }
+            h.stroke(1000)
+            val ink = pane.scene.elements.single()
+            coast(1500)
+            h.multiTap(1620,2)
+            assertTrue(pane.scene.elements.isEmpty())
+            coast(2000)
+            h.multiTap(2120,3)
+            assertEquals(ink,pane.scene.elements.single())
+            coast(2500)
+            h.event(2620,ACTION_DOWN,false,h.thumb(0))
+            h.event(2650,ACTION_MOVE,false,h.thumb(40))
+            assertEquals("41 / 120",h.caption())
+            h.event(2670,ACTION_CANCEL,false,h.thumb(40))
+            assertEquals(0,model.completedJumps)
+            coast(3000)
+            val before = pane.viewport
+            h.event(3120,ACTION_DOWN,false,420f to 450f)
+            h.event(3160,ACTION_MOVE,false,420f to 530f)
+            h.event(3360,ACTION_UP,false,420f to 530f)
+            assertEquals(before.offset.y+80f,pane.viewport.offset.y,.001f)
+            assertTrue(frames.queue.isEmpty())
+        }
+    }
+
     @Test fun fingerDoubleTapZoomsAtItsPivotThenRestoresFitWithoutInk() {
         open().use { h ->
             val initial = pane.viewport

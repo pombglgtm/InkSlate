@@ -49,6 +49,44 @@ class StreamingTilesTest {
         }
     }
 
+    @Test fun previewAndNeighbourReentryDoNotRestartAnUnchangedDetailBatch() = runTest {
+        val plan = PdfMemory(192,Long.MAX_VALUE).plan(listOf(
+            PdfViewport(0,595f,842f,ViewportTransform(3f))),300,200,PdfQuality.HIGH)
+        val page = plan.single { it.preview }
+        val edge = page.copy(page=1)
+        val next = page.copy(page=2)
+        val other = page.copy(page=3)
+        val detail = plan.filterNot { it.preview }
+        val starts = mutableListOf<List<PdfTileKey>>()
+        val completions = mutableListOf<List<PdfTileKey>>()
+        TileRequests<String>(StandardTestDispatcher(testScheduler),{ _,keys,notify ->
+            starts += keys
+            delay(when (keys) { detail -> 40L; listOf(page) -> 0L; else -> 10L })
+            completions += keys
+            notify()
+        },{}, { _,e -> throw e }).use { requests ->
+            fun submit(keys: List<PdfTileKey>,read: PdfTileKey = next) {
+                requests.submit("doc",keys,listOf(read))
+                runCurrent()
+            }
+            submit(plan)
+            // An edge preview disappears and returns while the same P2 is running.
+            submit(plan+edge)
+            submit(plan)
+            submit(plan+edge)
+            advanceTimeBy(41)
+            assertEquals(listOf(listOf(page),listOf(edge),detail),completions)
+            assertEquals(listOf(next),starts.last())
+            // P3 also changes twice before its first load can finish.
+            submit(plan+edge,other)
+            submit(plan+edge)
+            advanceUntilIdle()
+            assertEquals(listOf(listOf(page),detail,listOf(edge),listOf(edge),
+                listOf(next),listOf(other),listOf(next)),starts)
+            assertEquals(listOf(listOf(page),listOf(edge),detail,listOf(next)),completions)
+        }
+    }
+
     @Test fun anEdgePageJoiningAndLeavingCannotStarveTheStillVisiblePreview() = runTest {
         val memory = PdfMemory(256,Long.MAX_VALUE)
         val seen = mutableListOf<Pair<Int,Long>>()

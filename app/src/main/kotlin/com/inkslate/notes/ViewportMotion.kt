@@ -33,6 +33,7 @@ internal class ViewportMotion(context: Context, private val frames: MotionFrames
     private var pending: Runnable? = null
     private var lastSample = 0L
     val tracking get() = tracker != null
+    val flinging get() = pending != null && !scroller.isFinished
 
     fun track(event: MotionEvent) {
         if (event.actionMasked==MotionEvent.ACTION_DOWN) {

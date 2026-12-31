@@ -136,6 +136,7 @@ internal class InkView(context: Context,
     private val motion = ViewportMotion(context,frames ?: WindowFrames(this))
     private class Tap(val page: String,val point: Vec2,val time: Long)
     private var fingerTap: Tap? = null
+    private var brakedFling = false
     private var tr = ViewportTransform()
     private var anchor = 0
     private var reset = -1
@@ -1128,6 +1129,11 @@ internal class InkView(context: Context,
         val i = e.actionIndex
         val down = action == ACTION_DOWN || action == ACTION_POINTER_DOWN
         if (down) {
+            brakedFling = action == ACTION_DOWN && e.getToolType(i) == TOOL_TYPE_FINGER && motion.flinging
+            if (brakedFling) {
+                fingerTap = null
+                textTap = null
+            }
             motion.stop()
             if (::lifecycle.isInitialized) peer?.stopMotion()
             if (isPen(e,i)) {
@@ -1267,7 +1273,7 @@ internal class InkView(context: Context,
                 val count = taps.tapCount(e.eventTime)
                 if (count!=1) fingerTap = null
                 when (count) {
-                    1 -> {
+                    1 -> if (!brakedFling) {
                         fingerClick(e)
                         performClick()
                     }

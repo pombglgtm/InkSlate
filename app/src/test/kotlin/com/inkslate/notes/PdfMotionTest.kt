@@ -10,6 +10,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -116,6 +118,84 @@ class PdfMotionTest {
         }
         println("SEAMS half-pixel samples=${(rows.size-1)*800*540} holes=0 overlaps=0")
         dir.resolve("seams.csv").writeText(rows.joinToString("\n"))
+    }
+
+    @Test fun returningAcrossOnePixelDuringDetailRepairsOnlyTheSkippedTileBeforeReadAhead() = runTest {
+        // Constrain the ring so the missing right-hand tile is outside even P3 in B.
+        PdfTiles(book(),PdfMemory(34,Long.MAX_VALUE)).use { pdf ->
+            val backend = pdf.software()
+            val page = PdfViewport(0,paper.x,paper.y,ViewportTransform(6f))
+            val level = pdf.plan(listOf(page),120,240).first { !it.preview }
+            // Place a grid intersection just inside the bottom-right corner.
+            val x = 119.5f-4*512*paper.x*page.transform.scale/level.fullWidth
+            val y = 239.5f-4*512*paper.y*page.transform.scale/level.fullHeight
+            fun plan(dx: Float) = pdf.request(listOf(page.copy(
+                transform=ViewportTransform(6f,Vec2(x+dx,y)))),120,240) { offset ->
+                if (offset==1) PlannedPage("next",1,paper.x,paper.y) else null
+            }
+            val a = plan(0f)
+            val preview = a.visible.single { it.preview }
+            val goal = a.visible.filterNot { it.preview }
+            assertEquals(4,goal.size)
+            val (one,two,three) = goal
+            val started = List(2) { CompletableDeferred<Unit>() }
+            val resume = List(2) { CountDownLatch(1) }
+            val renders = CopyOnWriteArrayList<Bitmap>()
+            backend.beforeRender = { _,image,_ ->
+                renders += image
+                // The preview runs first. Hold T1 for A -> B, then T3 after T2 was skipped.
+                val i = renders.size-2
+                if (i in started.indices) {
+                    started[i].complete(Unit)
+                    check(resume[i].await(10,TimeUnit.SECONDS))
+                }
+            }
+            val done = CompletableDeferred<Unit>()
+            val batches = mutableListOf<List<PdfTileKey>>()
+            var paintedTwo = false
+            var paintedBeforeP3 = false
+            TileRequests<PdfTiles>(StandardTestDispatcher(testScheduler),{ source,keys,notify ->
+                batches += keys
+                val background = keys.last().page==1
+                if (background) paintedBeforeP3 = paintedTwo
+                source.load(keys,notify)
+                if (background) done.complete(Unit)
+            },{ if (it.peek(two)!=null) paintedTwo = true },{ _,e -> throw e },PdfTiles::isCurrent).use { requests ->
+                fun submit(p: PdfWindowPlan) = requests.submit(pdf,p.visible,p.overscan+p.prefetch,p.generation)
+                try {
+                    submit(a)
+                    started[0].await()
+                    assertSame(renders.first(),pdf.peek(preview))
+                    val b = plan(1f)
+                    assertEquals(listOf(one,three),b.visible.filterNot { it.preview })
+                    assertFalse(two in b.overscan)
+                    submit(b)
+                    resume[0].countDown()
+                    started[1].await()
+                    assertSame(renders[1],pdf.peek(one))
+                    val back = plan(0f)
+                    assertEquals(a.visible,back.visible)
+                    assertNull(pdf.peek(two))
+                    assertTrue(back.overscan.isNotEmpty())
+                    assertEquals(1,back.prefetch.single().page)
+                    submit(back)
+                    resume[1].countDown()
+                    done.await()
+
+                    val order = goal.map { renders.indexOf(pdf.peek(it)) }
+                    val ring = back.overscan.count { pdf.drawable(it)!=null }
+                    val neighbour = pdf.drawable(back.prefetch.single())?.second
+                    println("ABA detailIndices=$order paintedBeforeP3=$paintedBeforeP3 ring=$ring/${back.overscan.size} "+
+                        "neighbour=${neighbour!=null} renders=${renders.size} batches=${batches.map { it.size }}")
+                    assertEquals(listOf(1,4,2,3),order) // T1, T3, T4, then only T2
+                    assertTrue(paintedBeforeP3)
+                    assertEquals(listOf(listOf(preview),goal,goal,back.overscan+back.prefetch),batches)
+                    assertEquals(back.overscan.size,ring)
+                    assertSame(renders.last(),neighbour)
+                    assertEquals(a.visible.size+ring+1,renders.size)
+                } finally { resume.forEach { it.countDown() } }
+            }
+        }
     }
 
     @Test fun centreInFlightIsKeptAcrossThirtyPansAndOverscanCannotEvictTheLiveSet() = runBlocking {

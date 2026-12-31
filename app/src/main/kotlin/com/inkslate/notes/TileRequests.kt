@@ -27,6 +27,7 @@ internal class TileRequests<S : Any>(
         var background: Job? = null
         var pages = emptySet<PdfTileKey>()
         var details = emptyList<PdfTileKey>()
+        private var detailVersion = 0L
         var neighbours = emptyList<PdfTileKey>()
         var drawing = emptyList<PdfTileKey>()
 
@@ -71,7 +72,8 @@ internal class TileRequests<S : Any>(
             val (previews, tiles) = keys.partition { it.preview }
             val next = previews.toSet()
             val pageChange = next != pages
-            val changed = pageChange || tiles != details
+            val detailChange = tiles != details
+            val changed = pageChange || detailChange
             if (!changed && prefetch == neighbours) return
             if (pageChange) {
                 // Adding/removing a sliver of a neighbour must not restart the page
@@ -86,6 +88,7 @@ internal class TileRequests<S : Any>(
                 worker?.start()
             }
             background?.cancel()
+            if (detailChange) detailVersion++
             details = tiles
             neighbours = prefetch
             if (changed) {
@@ -99,9 +102,12 @@ internal class TileRequests<S : Any>(
                             val first = visible
                             first.joinAll()
                             if (first !== visible) continue
+                            // A pan away and back can skip a tile during this draw
+                            // even though the final list equals the starting list.
+                            val version = detailVersion
                             drawing = details
                             draw(drawing)
-                            if (drawing == details) break
+                            if (version == detailVersion) break
                         }
                     }
                     streaming?.start()
