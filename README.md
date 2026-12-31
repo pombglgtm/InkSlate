@@ -70,7 +70,7 @@ InkSlate 抛弃了卡顿的软件全页重绘与 WebView 方案，落笔即走 A
 ## 2. 超清 PDF 瓦片金字塔与夜间护眼
 
 <p align="center">
-  <img src="docs/images/pdf-pyramid-night.jpg" alt="InkSlate 超清 PDF 瓦片金字塔与夜间保色相智能反色" width="100%" />
+  <img src="docs/images/pdf-pyramid-night.png" alt="InkSlate 超清 PDF 瓦片金字塔与夜间保色相智能反色" width="100%" />
 </p>
 
 专为百页教材、论文、考研真题与密字课件打造的 PDF 渲染与学习管线，**高倍缩放与连续滑动全程保持锐利**：
@@ -100,7 +100,7 @@ InkSlate 抛弃了卡顿的软件全页重绘与 WebView 方案，落笔即走 A
 ## 3. 应用内双开分屏与双向摘录回跳
 
 <p align="center">
-  <img src="docs/images/split-study-workflow.jpg" alt="InkSlate 应用内双开分屏与 PDF 框选摘录双向回跳" width="100%" />
+  <img src="docs/images/split-study-workflow.png" alt="InkSlate 应用内双开分屏与 PDF 框选摘录双向回跳" width="100%" />
 </p>
 
 专为大屏平板打造的学霸级双开与图文混排工作区：
@@ -135,7 +135,7 @@ InkSlate 抛弃了卡顿的软件全页重绘与 WebView 方案，落笔即走 A
 ## 5. 全离线数据主权与原子防丢架构
 
 <p align="center">
-  <img src="docs/images/offline-architecture.jpg" alt="InkSlate 全离线数据主权与按页原子防丢存储架构" width="100%" />
+  <img src="docs/images/offline-architecture.png" alt="InkSlate 全离线数据主权与按页原子防丢存储架构" width="100%" />
 </p>
 
 - **彻底的离线隐私保护**：`AndroidManifest.xml` **不声明 `INTERNET` 权限**，依赖树与 DEX 严格校验**零 GMS、零 Firebase、零第三方追踪 SDK**，无需注册登录，所有笔记与 PDF 永远只属于你的设备。
