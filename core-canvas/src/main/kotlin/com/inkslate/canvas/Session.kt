@@ -3,7 +3,7 @@ package com.inkslate.canvas
 import java.util.UUID
 import kotlin.math.*
 
-enum class Tool { INK, ERASER, LASSO }
+enum class Tool { INK, ERASER, LASSO, TAPE }
 data class Preset(val brush: BrushType = BrushType.FOUNTAIN_PEN, val color: Int = 0xff18243a.toInt(),
                   val width: Float = 4f, val markerOpacity: Float = .38f)
 data class PenBox(
@@ -125,6 +125,14 @@ class DocumentPaneSession(
             }
         }
     }
+    /** Only a real crossing may consume the gesture. The sweep intersects individual
+     * segments and shape contours, never the bounding box or unrelated objects. */
+    @Synchronized fun eraseScribble(points: List<StrokePoint>, unit: Float, nibWidth: Float): Boolean {
+        val scrub = ScribbleDetector.recognizedPath(points,unit) ?: return false
+        val before = scene
+        erase(scrub.map { it.pos },min(nibWidth*.5f,2f*unit),EraseMode.STROKE,highlighterOnly=false)
+        return before !== scene
+    }
     @Synchronized fun lasso(polygon: List<Vec2>) {
         selected = index.queryPolygon(polygon).filterTo(mutableSetOf()) { id ->
             val item = byId.getValue(id)
@@ -163,12 +171,19 @@ class DocumentPaneSession(
         is TextElement -> copy(zIndex=layer)
         is ImageElement -> copy(zIndex=layer)
         is ExcerptCardElement -> copy(zIndex=layer)
+        is TapeElement -> copy(zIndex=layer)
     }
     @Synchronized fun selectOnly(id: String) { selected = if (id in byId) setOf(id) else emptySet() }
     @Synchronized fun selectedBox() = selected.singleOrNull()?.let { byId[it] as? BoxElement }
     @Synchronized fun element(id: String) = byId[id]
     @Synchronized fun updateElement(next: SceneElement) {
         if (byId[next.id]?.javaClass == next.javaClass) replace(setOf(next.id)) { listOf(next) }
+    }
+    @Synchronized fun toggleAllTapes() {
+        val tapes = scene.tapes
+        if (tapes.isEmpty()) return
+        val reveal = tapes.any { !it.revealed }
+        replace(tapes.mapTo(mutableSetOf()) { it.id }) { listOf((it as TapeElement).copy(revealed=reveal)) }
     }
     @Synchronized fun copySelection(): PaneSelection? {
         val center = selectionBounds()?.center ?: return null
@@ -178,7 +193,7 @@ class DocumentPaneSession(
         if (documentId != clip.owner) return false
         val delta = target-clip.center
         if (clip.elements.any { !it.bounds.canMove(clip.center,delta,1f,0f) }) return false
-        insertCopies(clip.elements.map { it.moved(clip.center,delta,1f,0f,null,true) })
+        insertCopies(clip.elements.map { it.moved(clip.center,delta,1f,0f,null,true) ?: return false })
         return true
     }
 
@@ -224,10 +239,14 @@ class DocumentPaneSession(
         if (!bounds.canMove(center,delta,scale,radians)) return
         val next = pose.moved(delta,scale,radians)
         if (radians != 0f && next.corners.any { !it.writable() }) return
-        fun changed(e: SceneElement) = e.moved(center,delta,scale,radians,color,duplicate)
-        if (duplicate) insertCopies(scene.elements.filter { it.id in selected }.sortedWith(sceneOrder).map(::changed))
+        // A very small local frame can round to zero at the world limit. Reject the
+        // entire command before mutating either the index or a mixed selection.
+        val changed = selected.associateWith {
+            byId.getValue(it).moved(center,delta,scale,radians,color,duplicate) ?: return
+        }
+        if (duplicate) insertCopies(scene.elements.filter { it.id in selected }.sortedWith(sceneOrder).map { changed.getValue(it.id) })
         else {
-            replace(selected) { listOf(changed(it)) }
+            replace(selected) { listOf(changed.getValue(it.id)) }
             oriented = next
         }
     }

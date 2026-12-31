@@ -28,7 +28,8 @@ internal class GestureOverlay(
     private var stillCurrent: (() -> Boolean)? = null
     private val expire = Runnable { clear() }
     val preview get() = packet?.preview
-    val moving get() = preview is Preview.Object || preview is Preview.Drag || preview is Preview.Rotate
+    val moving get() = preview is Preview.Object || preview is Preview.Drag || preview is Preview.Rotate ||
+        preview is Preview.Strip
     val movingNow get() = moving && !waiting
     val waiting get() = after != null
     fun hides(target: DocumentPaneSession?) = hidden && pane === target
@@ -57,7 +58,7 @@ internal class GestureOverlay(
                 invalidate(floor(start.x).toInt(),floor(start.y).toInt(),ceil(end.x).toInt(),ceil(end.y).toInt())
                 return
             }
-            is Preview.Object, is Preview.Rotate -> Unit
+            is Preview.Object, is Preview.Rotate, is Preview.Strip -> Unit
         }
         packet = next
         invalidate()

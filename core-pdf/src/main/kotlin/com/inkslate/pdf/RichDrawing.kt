@@ -151,7 +151,42 @@ internal val TextElement.cardInset get() =
 internal val TextElement.borderWidth get() = minOf((fontSize*.06f).coerceIn(1f,2f),width/2,height/2)
 internal val TextElement.borderBox get() = frame.expand(-borderWidth/2)
 
+// Cap the number of stripes even on long strips stretched across an infinite board.
+internal val TapeElement.pitch get() = maxOf(.1f,height*.55f,(width+height)/384f)
+internal val TapeElement.stripeColor get() = Color.rgb(
+    (Color.red(colorArgb)*3+255)/4,(Color.green(colorArgb)*3+255)/4,(Color.blue(colorArgb)*3+255)/4)
+
+internal inline fun TapeElement.stripes(line: (Vec2,Vec2) -> Unit) {
+    val step = pitch
+    for (i in 0..ceil((width+height)/step).toInt()) {
+        val left = x-height+i*step
+        line(Vec2(left,frame.b),Vec2(left+height,y))
+    }
+}
+
 object RichDrawing {
+    fun tape(canvas: Canvas,item: TapeElement) = with(item) {
+        val saved = canvas.save()
+        try {
+            canvas.rotate(rotationDeg,frame.center.x,frame.center.y)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = colorArgb }
+            if (revealed) paint.alpha = 35
+            canvas.drawRect(x,y,frame.r,frame.b,paint)
+            if (revealed) {
+                paint.style = Paint.Style.STROKE
+                paint.alpha = 235
+                paint.strokeWidth = minOf(width,height)*.075f
+                val dash = maxOf(paint.strokeWidth*3f,(width+height)/512f,.1f)
+                paint.pathEffect = DashPathEffect(floatArrayOf(dash,dash*.65f),0f)
+                canvas.drawRect(x,y,frame.r,frame.b,paint)
+            } else if (style == TapeStyle.STRIPED && canvas.clipRect(x,y,frame.r,frame.b)) {
+                paint.color = stripeColor
+                paint.strokeWidth = pitch*.23f
+                stripes { a,b -> canvas.drawLine(a.x,a.y,b.x,b.y,paint) }
+            }
+        } finally { canvas.restoreToCount(saved) }
+    }
+
     fun shape(canvas: Canvas,shape: ShapeElement,color: Int = shape.colorArgb) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color

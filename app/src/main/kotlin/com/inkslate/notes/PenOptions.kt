@@ -7,6 +7,7 @@ import com.inkslate.canvas.DocumentPaneSession
 import com.inkslate.canvas.StrokeElement
 import com.inkslate.canvas.ShapeElement
 import com.inkslate.canvas.TextElement
+import com.inkslate.canvas.TapeElement
 import com.inkslate.canvas.Tool
 import kotlin.math.roundToInt
 
@@ -49,6 +50,7 @@ internal fun DocumentPaneSession.selectedInkColor() = scene.elements.firstNotNul
         is StrokeElement -> it.colorArgb
         is ShapeElement -> it.colorArgb
         is TextElement -> it.colorArgb
+        is TapeElement -> it.colorArgb
         else -> null
     }
 } ?: tools.preset.color

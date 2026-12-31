@@ -43,6 +43,24 @@ internal class RichVector(
         restoreGraphicsState()
     }
 
+    /** Opaque vector overlay. Preserve the original PDF text and content streams. */
+    fun tape(item: TapeElement) = with(stream) {
+        val outline = item.handles()
+        line(outline)
+        closePath()
+        fill()
+        if (item.style == TapeStyle.STRIPED) {
+            line(outline)
+            closePath()
+            clip()
+            val c = item.stripeColor
+            setStrokingColor((c shr 16 and 255)/255f,(c shr 8 and 255)/255f,(c and 255)/255f)
+            setLineWidth(item.pitch*.23f)
+            item.stripes { a,b -> line(listOf(item.toWorld(a),item.toWorld(b))) }
+            stroke()
+        }
+    }
+
     fun band(label: TextElement) = with(stream) {
         line(label.frame.corners.map(label::toWorld))
         closePath()

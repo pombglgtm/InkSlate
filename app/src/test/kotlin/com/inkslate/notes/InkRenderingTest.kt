@@ -30,7 +30,8 @@ class InkRenderingTest {
 
     private fun ink(): InkGesture {
         pane.tools = PenBox(preset = Preset(BrushType.HIGHLIGHTER, 0xffeeb538.toInt(), 10f))
-        return InkGesture(pane, Tool.INK, Vec2(50f, 60f), 1f, 12f).apply {
+        return InkGesture(pane, Tool.INK, Vec2(50f, 60f), 1f, 12f,
+            writing=WritingOptions(highlighterStraighten=false)).apply {
             append(StrokePoint(50f, 60f, .6f, 0f, 0f, 20L))
             append(StrokePoint(64f, 76f, .7f, 0f, 0f, 40L))
         }

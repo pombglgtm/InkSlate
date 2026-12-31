@@ -843,6 +843,67 @@ class WorkspaceTest {
         }
     }
 
+    @Test fun splitWritingSharesPresetsButOnlyTheOwningDocumentCanCommitRevealOrErase() {
+        val (a,b) = split()
+        val p = checkNotNull(a.active)
+        val q = checkNotNull(b.active)
+        val mint = TapePreset()
+        val next = TapePreset(46f,0xff75a9ec.toInt(),TapeStyle.STRIPED)
+        a.setTools(p.tools.copy(tool=Tool.TAPE))
+        b.setTools(q.tools.copy(tool=Tool.TAPE))
+        InkViewHarness(a,lifecycle=a.life).use { left ->
+            InkViewHarness(b,lifecycle=b.life).use { right ->
+                left.event(1000,ACTION_DOWN,true,100f to 200f)
+                b.settings.changeTape(next)
+                b.settings.changeStabilizer(2)
+                a.settings.changeStraighten(false)
+                assertEquals(a.settings.writing,b.settings.writing)
+                assertEquals(next,a.settings.writing.tape)
+                left.event(1040,ACTION_MOVE,true,410f to 200f)
+                left.event(1070,ACTION_UP,true,450f to 200f)
+                val tape = p.scene.tapes.single()
+                assertEquals(mint.color,tape.colorArgb)
+                assertEquals(mint.width,tape.height,.001f)
+                assertTrue(q.scene.elements.isEmpty())
+                right.event(1300,ACTION_DOWN,true,100f to 200f)
+                right.event(1340,ACTION_MOVE,true,420f to 200f)
+                right.event(1380,ACTION_UP,true,450f to 200f)
+                val other = q.scene.tapes.single()
+                assertEquals(next.width,other.height,.001f)
+                assertEquals(next.color,other.colorArgb)
+                assertEquals(next.style,other.style)
+                assertTrue(left.current.previews.isEmpty() && right.current.previews.isEmpty())
+                left.event(1600,ACTION_DOWN,true,220f to 200f)
+                left.event(1620,ACTION_UP,true,220f to 200f)
+                assertTrue(p.scene.tapes.single().revealed)
+                assertEquals(other,q.scene.tapes.single())
+                b.setTools(q.tools.copy(tool=Tool.INK))
+                val center = q.viewport.world(Vec2(250f,280f))
+                val target = ShapeElement("line",Bounds(center.x-3,center.y-20,center.x+3,center.y+20),Color.BLACK,2)
+                b.edit { add(target) }
+                fun scrub(t: Long) {
+                    right.event(t,ACTION_DOWN,true,160f to 280f)
+                    for (n in 1..4) right.event(t+n*50,ACTION_MOVE,true,(if (n%2==1) 340f else 160f) to 280f)
+                }
+                scrub(2000)
+                space.focus(a) // focus loss without UP may finalize ink but must never erase
+                assertSame(target,q.element(target.id))
+                assertTrue(q.scene.elements.last() is StrokeElement)
+                b.edit { undo() }
+                scrub(2500)
+                right.event(2710,ACTION_UP,true,160f to 280f)
+                assertEquals(listOf(other),q.scene.elements)
+                assertEquals(listOf(tape.copy(revealed=true)),p.scene.elements)
+                assertEquals(Tool.TAPE,p.tools.tool)
+                b.edit { undo() }
+                assertEquals(listOf(other,target),q.scene.elements)
+                space.stop(5000)
+                for (page in listOf(p,q))
+                    assertEquals(page.scene,runBlocking { app.store.read(page.documentId,page.pageId) }.scene)
+            }
+        }
+    }
+
     @Test fun bothViewsReceiveFirstPenAndCrossPanePalmDoesNotAbortStrokeOrStealFocus() {
         val (a,b) = split()
         InkViewHarness(a,lifecycle=a.life).use { left ->

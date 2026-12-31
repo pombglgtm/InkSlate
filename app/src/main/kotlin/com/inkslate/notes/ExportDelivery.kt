@@ -9,7 +9,8 @@ internal enum class Output(val label: String, val suffix: String) {
     VECTOR("批注 PDF · 保留原文", ".pdf"), PAGE("当前页 PNG", ".png"), STRIP("全部页面长图 PNG", "-长图.png")
 }
 
-internal data class ExportRequest(val kind: Output, val documentId: String, val pageId: String) : Serializable {
+internal data class ExportRequest(val kind: Output, val documentId: String, val pageId: String,
+                                  val keepTape: Boolean = false) : Serializable {
     suspend fun validate(busy: Boolean, currentId: String?, save: suspend () -> Boolean) {
         check(!busy) { "另一项操作正在进行" }
         check(documentId == currentId) { "文档已切换" }

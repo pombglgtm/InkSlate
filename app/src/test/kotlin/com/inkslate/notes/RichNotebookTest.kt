@@ -98,6 +98,41 @@ class RichNotebookTest {
         assertTrue(search("中文").isEmpty())
     }
 
+    @Test fun hiddenTapeIsRemovedBeforeInfiniteExportBoundsForBothFormats() {
+        create(true)
+        val tape = TapeElement("far",Bounds(-81000f,-40000f,-80700f,-39960f),0xff75a9ec.toInt(),1,revealed=true)
+        val page = model.active!!.scene
+        val only = page.copy(elements=listOf(tape))
+        val origin = page.copy(elements=listOf(ShapeElement("shape",Bounds(10f,10f,250f,140f),Color.BLACK,0)))
+        val mixed = origin.copy(elements=origin.elements+tape)
+        val dir = File("../build/reports/v1.1-wave-b/samples/board").apply { mkdirs() }
+        for (kind in listOf(Output.VECTOR,Output.PAGE)) {
+            fun export(name: String,scene: PageScene,keep: Boolean=false): File {
+                val file = dir.resolve(name+kind.suffix)
+                runBlocking { generateExport(file,kind,null,model.pages.plan(),{ scene },infinite=true,keepTape=keep) {} }
+                return file
+            }
+            val error = runCatching { export("only-hidden",only) }.exceptionOrNull()
+            assertTrue(error?.message?.contains("画布为空")==true)
+            assertFalse(dir.resolve("only-hidden"+kind.suffix).exists())
+            val kept = export("only-mask",only,true)
+            val expected = export("origin",origin)
+            val actual = export("far-hidden",mixed)
+            if (kind == Output.PAGE) {
+                assertArrayEquals(expected.readBytes(),actual.readBytes())
+                val bitmap = BitmapFactory.decodeFile(kept.path)
+                assertEquals(tape.colorArgb,bitmap.getPixel(bitmap.width/2,bitmap.height/2))
+            } else PDDocument.load(expected).use { a -> PDDocument.load(actual).use { b ->
+                val x = a.getPage(0)
+                val y = b.getPage(0)
+                assertEquals(x.mediaBox.width,y.mediaBox.width,0f)
+                assertEquals(x.mediaBox.height,y.mediaBox.height,0f)
+                assertArrayEquals(x.contents.use { it.readBytes() },y.contents.use { it.readBytes() })
+                PDDocument.load(kept).use { assertTrue(it.getPage(0).contents.use { s -> s.readBytes().isNotEmpty() }) }
+            } }
+        }
+    }
+
     @Test fun infiniteIsSingleAndEmptyContentNeverReachesPngOrPdf() {
         create(true)
         assertEquals(INFINITE_CANVAS,model.book!!.type)

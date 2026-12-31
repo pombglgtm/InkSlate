@@ -57,6 +57,7 @@ fun BoxElement.resized(index: Int, target: Vec2): BoxElement {
         is TextElement -> copy(frame=box)
         is ImageElement -> copy(frame=box)
         is ExcerptCardElement -> copy(frame=box)
+        is TapeElement -> if (TapeElement.validFrame(box,rotation)) copy(frame=box) else this
         else -> this
     }
 }
@@ -73,7 +74,7 @@ internal fun SceneElement.intersects(poly: List<Vec2>): Boolean {
 }
 
 internal fun SceneElement.moved(center: Vec2, delta: Vec2, scale: Float, radians: Float,
-                                color: Int?, duplicate: Boolean): SceneElement {
+                                color: Int?, duplicate: Boolean): SceneElement? {
     val translating = scale == 1f && radians == 0f
     // A large selection can put its pivot far from a tiny object.
     // Do not round-trip coordinates through that pivot to change only a style.
@@ -83,6 +84,7 @@ internal fun SceneElement.moved(center: Vec2, delta: Vec2, scale: Float, radians
             is StrokeElement -> copy(colorArgb=color)
             is ShapeElement -> copy(colorArgb=color)
             is TextElement -> copy(colorArgb=color)
+            is TapeElement -> copy(colorArgb=color or 0xff000000.toInt())
             is ImageElement, is ExcerptCardElement -> this
         }
     }
@@ -109,6 +111,8 @@ internal fun SceneElement.moved(center: Vec2, delta: Vec2, scale: Float, radians
         is TextElement -> copy(id=newId,frame=box,colorArgb=color ?: colorArgb,rotation=turn,
             fontSize=(fontSize*scale).coerceIn(.1f,2048f))
         is ImageElement -> copy(id=newId,frame=box,rotation=turn)
+        is TapeElement -> if (TapeElement.validFrame(box,turn)) copy(id=newId,frame=box,
+            rotation=turn,colorArgb=(color ?: colorArgb) or 0xff000000.toInt()) else null
         is ExcerptCardElement -> copy(id=newId,frame=box,rotation=turn,
             excerptId=if (duplicate) UUID.randomUUID().toString() else excerptId)
     }

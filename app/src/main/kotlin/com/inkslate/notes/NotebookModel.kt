@@ -288,7 +288,8 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
             val board = infinite
             val generate: suspend (File) -> Unit = { stage ->
                 generateExport(stage, request.kind, source, rows.plan(),
-                    { p -> latest[p.pageId] ?: host.readScene(request.documentId, p) },assets,board) { progress = it }
+                    { p -> latest[p.pageId] ?: host.readScene(request.documentId, p) },
+                    assets,board,request.keepTape) { progress = it }
             }
             generate
         }) { failure ->

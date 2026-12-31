@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.MotionEvent.*
 import android.view.SurfaceView
 import android.view.View
@@ -130,6 +131,84 @@ class FingerNavigationTest {
             assertEquals(1,model.settings.lastPage(doc.id,model.pages))
             h.event(1750,ACTION_CANCEL,false,400f to 500f)
             assertTrue(pane.scene.elements.isEmpty())
+        }
+    }
+
+    @Test fun brakingNeverRevealsATapeThenFingerAndPenTapsWinOverZoomInkAndTasks() {
+        open().use { h ->
+            val task = TextElement("task",Bounds(40f,450f,280f,550f),-1,0,"- [ ] Todo")
+            val tape = TapeElement("t",Bounds(38f,442f,198f,483f),-1,1)
+            pane.add(task)
+            pane.add(tape)
+            model.refresh()
+            h.view.update(model.revision,model.dark)
+            h.flick(1000)
+            h.frame()
+            val stopped = pane.viewport
+            val at = stopped.screen(Vec2(task.x+10f,task.y+13f))
+            assertEquals(0,task.taskAt(stopped.world(at)))
+            val late = frames.queue.single()
+            h.tap(1120,at)
+            assertTrue(frames.queue.isEmpty())
+            late.run()
+            fun checkTape(open: Boolean) {
+                assertEquals(listOf(task,tape.copy(revealed=open)),pane.scene.elements)
+                assertTrue(h.current.previews.isEmpty())
+                assertTrue(frames.queue.isEmpty())
+                assertEquals(stopped,pane.viewport)
+                assertNull(model.rich!!.draft)
+            }
+            checkTape(false)
+            h.tap(1250,at)
+            checkTape(true)
+            h.tap(1380,at)
+            checkTape(false)
+            h.tap(1510,at,pen=true)
+            checkTape(true)
+            h.tap(1650,at,pen=true)
+            checkTape(false)
+            model.setTools(pane.tools.copy(stylusOnly=false))
+            h.tap(2500,at)
+            checkTape(true)
+            h.tap(2660,at)
+            checkTape(false)
+            // A long enough drag from inside a mask must retain its suppressed DOWN sample.
+            h.event(3100,ACTION_DOWN,true,at.x to at.y)
+            assertTrue(h.current.previews.isEmpty())
+            h.event(3110,ACTION_MOVE,true,at.x+120 to at.y+15)
+            val real = (h.current.previews.single().preview as Preview.Trace).batch.points
+            assertEquals(stopped.world(at),real.first().pos)
+            h.event(3120,ACTION_UP,true,at.x+150 to at.y+12)
+            assertEquals(stopped.world(at),(pane.scene.elements.last() as StrokeElement).points.first().pos)
+            assertEquals(tape,pane.element(tape.id))
+        }
+    }
+
+    @Test fun tapInsideSelectedMaskStillRevealsButHandlesAndLassoMovesAlwaysOwnTheirDrag() {
+        open(1).use { h ->
+            val tape = TapeElement("swatch",Bounds(80f,160f,350f,220f),0xff51bbae.toInt(),0)
+            pane.add(tape)
+            model.selectElement(pane,tape.id)
+            h.view.update(model.revision,false)
+            val tr = pane.viewport
+            val center = tr.screen(tape.frame.center)
+            h.tap(1000,center,true)
+            val open = tape.copy(revealed=true)
+            assertEquals(open,pane.selectedBox())
+            h.tap(1600,tr.screen(tape.handles()[2]),true)
+            assertEquals(open,pane.selectedBox())
+            h.event(2400,ACTION_DOWN,false,center.x to center.y)
+            h.event(2420,ACTION_MOVE,false,center.x+92 to center.y)
+            assertTrue(h.view.overlay.preview is Preview.Drag)
+            h.event(2440,ACTION_UP,false,center.x+92 to center.y)
+            val moved = pane.scene.tapes.single()
+            assertEquals(92f/tr.scale,moved.x-open.x,.01f)
+            assertTrue(moved.revealed)
+            assertTrue(h.current.previews.isEmpty())
+            model.edit { undo() }
+            assertEquals(open,pane.scene.tapes.single())
+            model.edit { undo() }
+            assertEquals(tape,pane.scene.tapes.single())
         }
     }
 
@@ -517,6 +596,36 @@ class FingerNavigationTest {
         for (i in count-1 downTo 1)
             event(t+70-10*i,ACTION_POINTER_UP or (i shl ACTION_POINTER_INDEX_SHIFT),false,*points.copyOfRange(0,i+1))
         event(t+80,ACTION_UP,false,points[0])
+    }
+
+    @Test fun scrubRemovesTwoTargetsAsOneUndoForFingerTapsAndKeyboard() {
+        open(1).use { h ->
+            val tr = pane.viewport
+            fun at(x: Float,y: Float) = tr.world(Vec2(x,y))
+            for (x in listOf(280f,350f)) {
+                val frame = Bounds.of(listOf(at(x-10,220f),at(x+10,310f)))
+                pane.add(ShapeElement("s$x",frame,-1,pane.nextLayer()))
+            }
+            val original = pane.scene
+            model.refresh()
+            h.view.update(model.revision,false)
+            h.event(1000,ACTION_DOWN,true,240f to 270f)
+            for (i in 1..4) h.event(1000L+55*i,ACTION_MOVE,true,(if (i%2==0) 240f else 440f) to 270f)
+            h.event(1240,ACTION_UP,true,240f to 270f)
+            assertTrue(pane.scene.elements.isEmpty())
+            h.multiTap(2000,2)
+            assertEquals(original,pane.scene)
+            h.multiTap(2200,3)
+            assertTrue(pane.scene.elements.isEmpty())
+            fun ctrl(code: Int) {
+                assertTrue(model.shortcut(KeyEvent(2400L,2400L,KeyEvent.ACTION_DOWN,code,0,KeyEvent.META_CTRL_ON),false))
+            }
+            ctrl(KeyEvent.KEYCODE_Z)
+            assertEquals(original,pane.scene)
+            ctrl(KeyEvent.KEYCODE_Y)
+            assertTrue(pane.scene.elements.isEmpty())
+            assertTrue(frames.queue.isEmpty())
+        }
     }
 
     @Test fun penDotsEraserFingerInkAndTapHistoryRemainIndependentOfDoubleTapAndPinch() {

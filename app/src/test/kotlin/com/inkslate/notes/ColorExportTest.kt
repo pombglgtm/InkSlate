@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import com.inkslate.canvas.*
 import com.inkslate.pdf.*
+import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
@@ -65,7 +66,8 @@ class ColorExportTest {
             val y = 24f+48*i
             val pen = Preset(BrushType.HIGHLIGHTER,Color.BLACK,12f,alpha)
             pane.tools = PenBox(preset=pen)
-            val input = InkGesture(pane,Tool.INK,Vec2(48f,y),1f,1f)
+            // Exercise the freehand front-buffer path, including repeated passes over the same pixels.
+            val input = InkGesture(pane,Tool.INK,Vec2(48f,y),1f,1f,writing=WritingOptions(highlighterStraighten=false))
             for ((n,x) in listOf(48f,200f,320f,320f,200f,48f).withIndex())
                 input.append(StrokePoint(x,y,1f,0f,0f,500L+n))
             val preview = input.preview(null) as Preview.Trace
@@ -118,6 +120,122 @@ class ColorExportTest {
         val pngImage = BitmapFactory.decodeFile(png.absolutePath)
         for ((i,alpha) in opacities.withIndex())
             near((255*(1-alpha)).roundToInt(),Color.red(pngImage.getPixel(1536,(24+48*i)*8)))
+    }
+
+    @Test fun straightMarkersUseTheSameSingleOpacityFromMovingOverlayToVeilAndExport() = runBlocking {
+        val dir = File("../build/reports/v1.1-wave-b/samples/ink").apply { mkdirs() }
+        val alpha = listOf(.15f,.38f,.65f)
+        val color = inks[1]
+        fun bitmap() = Bitmap.createBitmap(384,144,Bitmap.Config.ARGB_8888)
+        fun expected(a: Float) = (255f+(Color.red(color)-255f)*a).roundToInt()
+        val app = RuntimeEnvironment.getApplication()
+        val overlay = GestureOverlay(app,{}, { fail() }).apply { layout(0,0,384,144) }
+        for ((i,a) in alpha.withIndex()) {
+            val y = 24f+i*48f
+            pane.tools = PenBox(preset=Preset(BrushType.HIGHLIGHTER,color,18f,a))
+            val input = InkGesture(pane,Tool.INK,Vec2(48f,y),1f,1f)
+            input.append(StrokePoint(48f,y,.2f,0f,0f,0L))
+            for ((n,x) in listOf(275f,320f,245f,288f,320f).withIndex()) {
+                input.append(StrokePoint(x,y+if (n%2==0) 9f else -8f,.7f,0f,0f,10L+n))
+                val strip = input.preview(null) as Preview.Strip
+                assertFalse(input.frontInk)
+                for (dark in listOf(false,true)) {
+                    overlay.show(pane,Segment(i.toLong(),ViewportTransform(),384f,144f,strip,dark))
+                    val front = bitmap()
+                    overlay.draw(Canvas(front))
+                    assertEquals((255*a).roundToInt(),Color.alpha(front.getPixel(192,y.toInt())))
+                    assertEquals(0,Color.alpha(front.getPixel(192,y.toInt()+10)))
+                    if (x<300) assertEquals(0,Color.alpha(front.getPixel(304,y.toInt())))
+                }
+            }
+            assertTrue(input.finish())
+            overlay.clear()
+        }
+        val bytes = PageCodec.encode(pane.scene)
+        dir.resolve("straight.bin").writeBytes(bytes)
+        val scene = PageCodec.decode(bytes)
+        val markers = scene.elements.filterIsInstance<StrokeElement>()
+        assertEquals(alpha,markers.map { it.alpha })
+        assertTrue(markers.all { it.points.size==2 && it.points[0].y==it.points[1].y &&
+            it.brushType==BrushType.HIGHLIGHTER && it.underlay && it.colorArgb==color && it.baseWidth==18f })
+        val sheet = Sheet(pane,ViewportTransform(),384f,144f,PageTemplate.BLANK,null,false)
+        for (dark in listOf(false,true)) {
+            val frame = Frame(listOf(sheet),dark,1)
+            val display = bitmap()
+            InkRenderer().drawScene(Canvas(display),384,144,frame)
+            val veil = ResizeVeil(app)
+            veil.cover(frame,384,144,1L,1L)
+            assertTrue(display.sameAs(requireNotNull(veil.snapshot)))
+            veil.clear()
+            dir.resolve("straight-dark-$dark.png").outputStream().use {
+                assertTrue(display.compress(Bitmap.CompressFormat.PNG,100,it))
+            }
+            for ((i,a) in alpha.withIndex()) {
+                val red = Color.red(display.getPixel(192,24+48*i))
+                if (dark) assertTrue(red>34) else assertTrue(red in expected(a)-1..expected(a)+1)
+            }
+        }
+        val plan = DocumentPagePlan(listOf(PlannedPage("page",null,384f,144f)))
+        val pdf = dir.resolve("straight.pdf")
+        VectorExport.write(null,plan,pdf,{ scene })
+        PDDocument.load(pdf).use { doc ->
+            val resources = doc.getPage(0).resources
+            assertFalse(resources.xObjectNames.iterator().hasNext())
+            val states = resources.extGStateNames.map { resources.getExtGState(it) }
+            assertEquals(alpha,states.map { it.strokingAlphaConstant }.sorted())
+            assertEquals(alpha,states.map { it.nonStrokingAlphaConstant }.sorted())
+            assertTrue(states.all { it.cosObject.getDictionaryObject(COSName.BM)==COSName.MULTIPLY })
+        }
+        val png = dir.resolve("straight.png")
+        PngExport.write(null,plan,png,{ scene })
+        val image = BitmapFactory.decodeFile(png.path)
+        for ((i,a) in alpha.withIndex()) {
+            val red = Color.red(image.getPixel(1536,(24+48*i)*8))
+            println("auto-straight alpha=$a PDF Multiply PNG red=$red expected=${expected(a)}")
+            assertTrue(red in expected(a)-1..expected(a)+1)
+        }
+    }
+
+    @Test fun coveredAndRevealedMaskMatchOverlayAndVeilInBothThemes() {
+        val dir = File("../build/reports/v1.1-wave-b/samples/ink").apply { mkdirs() }
+        val app = RuntimeEnvironment.getApplication()
+        val overlay = GestureOverlay(app,{}, { fail() }).apply { layout(0,0,384,144) }
+        val sheet = Sheet(pane,ViewportTransform(),384f,144f,PageTemplate.BLANK,null,false)
+        val ink = StrokeElement("answer",BrushType.BALLPOINT,Color.BLACK,14f,1f,
+            listOf(StrokePoint(24f,72f,.5f,0f,0f,0),StrokePoint(360f,72f,.5f,0f,0f,10)),0)
+        val strip = TapeElement("quiz",Bounds(72f,49f,312f,95f),0xff51bbae.toInt(),1)
+        pane.add(ink)
+        pane.add(strip)
+        fun bitmap() = Bitmap.createBitmap(384,144,Bitmap.Config.ARGB_8888)
+        for (dark in listOf(false,true)) for (open in listOf(false,true)) {
+            val tape = strip.copy(revealed=open)
+            pane.updateElement(tape)
+            val frame = Frame(listOf(sheet),dark,1)
+            val preview = bitmap()
+            overlay.show(pane,Segment(10,ViewportTransform(),384f,144f,Preview.Strip(tape),dark))
+            overlay.draw(Canvas(preview))
+            assertEquals(if (open) 35 else 255,Color.alpha(preview.getPixel(192,72)))
+            if (open) {
+                val edge = (90..290).map { x -> Color.alpha(preview.getPixel(x,49)) }
+                assertTrue(edge.any { it>=230 } && edge.any { it==35 })
+            }
+            overlay.clear()
+            val image = bitmap()
+            InkRenderer().drawScene(Canvas(image),384,144,frame)
+            val veil = ResizeVeil(app)
+            veil.cover(frame,384,144,1,1)
+            assertTrue(image.sameAs(requireNotNull(veil.snapshot)))
+            veil.clear()
+            val center = image.getPixel(192,72)
+            if (!open) assertEquals(strip.colorArgb,center)
+            else {
+                assertNotEquals(strip.colorArgb,center)
+                assertNotEquals(image.getPixel(192,60),center)
+            }
+            dir.resolve("tape-dark-$dark-revealed-$open.png").outputStream().use {
+                assertTrue(image.compress(Bitmap.CompressFormat.PNG,100,it))
+            }
+        }
     }
 
     private fun stroke(brush: BrushType, index: Int) {

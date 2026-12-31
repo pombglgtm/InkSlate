@@ -37,6 +37,48 @@ class ShelfRestoreTest {
     private fun ink(image: Bitmap) = image.getPixel(image.width/2,image.height/2)
     @After fun close() = app.library.close()
 
+    @Test fun tapeStatesReachTheShelfAndSurviveBothZipRestoresWithoutChangingLegacyInk() = runBlocking {
+        val dir = File("../build/reports/v1.1-wave-b/samples/backup").apply { mkdirs() }
+        val answer = scene(Color.BLACK)
+        val tape = TapeElement("mask",Bounds(82f,362f,514f,438f),0xff51bbae.toInt(),2)
+        val reveal = tape.copy(id="open",frame=tape.frame.move(Vec2(0f,145f)),
+            style=TapeStyle.STRIPED,rotation=.17f,revealed=true)
+        val covered = answer.copy(elements=answer.elements+listOf(tape,reveal))
+        val opened = covered.copy(elements=answer.elements+listOf(tape.copy(revealed=true),reveal))
+        dao.create(base,first)
+        app.store.save(base.id,covered)
+        val cover = image(base.id)
+        assertEquals(tape.colorArgb,ink(cover))
+        fun sample(name: String,bitmap: Bitmap) = dir.resolve(name+".png").outputStream().use {
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG,100,it))
+        }
+        sample("covered",cover)
+        val full = dir.resolve("library.zip")
+        val one = dir.resolve("single.zip")
+        archive.export(full)
+        archive.export(one,base.id)
+        val archived = PageCodec.encode(covered)
+        dir.resolve("page.bin").writeBytes(archived)
+        app.store.save(base.id,opened)
+        val exposed = image(base.id)
+        assertTrue(Color.green(ink(exposed)) in 19..32)
+        sample("revealed",exposed)
+        assertEquals(BackupType.SINGLE_DOCUMENT,restore(one))
+        val imported = (dao.documentIds().toSet()-base.id).single()
+        val key = dao.firstPage(imported)!!.id
+        assertEquals(covered.copy(pageId=key),app.store.read(imported,key).scene)
+        assertTrue(cover.sameAs(image(imported)))
+        assertEquals(opened,app.store.read(base.id,first.id).scene)
+        assertEquals(BackupType.FULL_LIBRARY,restore(full))
+        assertEquals(setOf(base.id),dao.documentIds().toSet())
+        val after = checkNotNull(app.store.read(base.id,first.id).scene)
+        assertEquals(covered,after)
+        assertArrayEquals(archived,PageCodec.encode(after))
+        assertTrue(cover.sameAs(image(base.id)))
+        assertFalse(cover.isRecycled || exposed.isRecycled)
+        sample("restored",image(base.id))
+    }
+
     @Test fun actualRestoreRetiresSameIdAndOnlyInvalidatesTheImportedSingleBook() = runBlocking {
         val input = Bitmap.createBitmap(120,80,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.CYAN) }
         val bytes = ByteArrayOutputStream().use { input.compress(Bitmap.CompressFormat.PNG,100,it); it.toByteArray() }

@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.os.Looper
+import android.os.SystemClock
 import android.view.MotionEvent.*
 import android.view.SurfaceView
 import android.view.ViewConfiguration
@@ -247,6 +248,7 @@ class ZoomInkViewTest {
 
     private fun checkMirroredPaint(upper: InkViewHarness,dock: InkViewHarness,dimPdf: Boolean) {
         model.dark = true
+        model.settings.changeStraighten(false) // Explicitly verify freehand front-buffer paint.
         for ((i,brush) in listOf(BrushType.HIGHLIGHTER,BrushType.BALLPOINT,BrushType.DASHED).withIndex()) {
             model.setTools(PenBox(preset=Preset(brush,Color.BLACK,8f)))
             listOf(upper,dock).forEach { it.view.update(model.revision,true) }
@@ -274,6 +276,233 @@ class ZoomInkViewTest {
             assertEquals(i+1,pane.scene.elements.size)
             assertEquals(Color.BLACK,(pane.scene.elements.last() as StrokeElement).colorArgb)
         }
+    }
+
+    @Test fun tapeIsWindowBufferedInBothViewsAndTapCancellationNeverLeavesInk() = views(PAGED_NOTEBOOK) { upper,dock ->
+        val views = listOf(upper,dock)
+        model.setTools(PenBox(tool=Tool.TAPE))
+        val preset = TapePreset(18f,0xffa094dc.toInt(),TapeStyle.STRIPED)
+        model.settings.changeTape(preset)
+        views.forEach { it.view.update(model.revision,false) }
+        val tickets = views.map { it.current.tickets.last() }
+        dock.event(1000,ACTION_DOWN,true,160f to 135f)
+        dock.event(1030,ACTION_MOVE,true,440f to 170f)
+        dock.event(1050,ACTION_MOVE,true,740f to 142f)
+        val preview = dock.view.overlay.preview as Preview.Strip
+        assertSame(preview,upper.view.overlay.preview)
+        assertTrue(pane.scene.elements.isEmpty())
+        assertFalse(pane.history.canUndo)
+        dock.event(1070,ACTION_UP,true,740f to 142f)
+        val tape = pane.scene.tapes.single()
+        assertEquals(preview.element,tape)
+        assertEquals(preset.style,tape.style)
+        assertEquals(preset.width,tape.height,.001f)
+        assertEquals(0f,tape.rotation,0f)
+        assertTrue(views.all { it.view.overlay.waiting && it.current.previews.isEmpty() })
+        views.forEachIndexed { i,v -> v.current.painter.presented(tickets[i]) }
+        upper.advance()
+        assertTrue(views.all { it.view.overlay.waiting })
+        upper.current.present()
+        upper.advance()
+        assertNull(upper.view.overlay.preview)
+        assertTrue(dock.view.overlay.waiting)
+        dock.current.present()
+        upper.advance()
+        assertNull(dock.view.overlay.preview)
+        dock.event(1250,ACTION_DOWN,true,450f to 135f)
+        dock.event(1270,ACTION_UP,true,450f to 135f)
+        val open = tape.copy(revealed=true)
+        assertEquals(listOf(open),pane.scene.elements)
+        model.setTools(PenBox())
+        views.forEach { it.view.update(model.revision,false) }
+        for (end in listOf(ACTION_CANCEL,ACTION_UP,-1)) {
+            dock.event(1800,ACTION_DOWN,true,450f to 135f)
+            if (end==-1) upper.lifecycle.finishInput()
+            else dock.view.sendPointer(1820,end,true,450f to 135f,flags=FLAG_CANCELED)
+            assertEquals(listOf(open),pane.scene.elements)
+        }
+        dock.event(2000,ACTION_DOWN,true,450f to 135f)
+        dock.event(2010,ACTION_MOVE,true,451f to 135f)
+        dock.event(2020,ACTION_UP,true,451f to 135f)
+        assertEquals(listOf(tape),pane.scene.elements)
+        assertTrue(views.all { it.current.previews.isEmpty() })
+        for (eraser in listOf(true,false)) for (action in listOf(ACTION_DOWN,ACTION_UP))
+            dock.view.sendPointer(2600,action,true,450f to 135f,eraser=eraser,
+                buttons=if (eraser) 0 else BUTTON_STYLUS_PRIMARY)
+        assertEquals(listOf(tape),pane.scene.elements)
+        model.setTools(PenBox(tool=Tool.TAPE))
+        dock.event(3100,ACTION_DOWN,true,100f to 40f)
+        dock.event(3110,ACTION_MOVE,true,700f to 40f)
+        assertTrue(views.all { it.view.overlay.preview is Preview.Strip })
+        dock.event(3120,ACTION_CANCEL,true,700f to 40f)
+        assertTrue(views.all { it.view.overlay.preview==null && it.current.previews.isEmpty() })
+        assertEquals(listOf(tape),pane.scene.elements)
+        assertEquals(FlushResult.SAVED,model.flushBlocking(5000))
+        assertEquals(pane.scene,runBlocking { app.store.read(pane.documentId,pane.pageId).scene })
+    }
+
+    @Test fun fastTapBeforePresentationRemovesTheObsoleteMaskFromBothWindows() = views(PAGED_NOTEBOOK) { upper,dock ->
+        model.setTools(PenBox(tool=Tool.TAPE))
+        val both = listOf(upper,dock)
+        both.forEach { it.view.update(model.revision,false) }
+        dock.event(1000,ACTION_DOWN,true,250f to 135f)
+        dock.event(1020,ACTION_MOVE,true,600f to 135f)
+        dock.event(1040,ACTION_UP,true,640f to 135f)
+        assertTrue(both.all { it.view.overlay.waiting })
+        val old = both.map { it.current.tickets.last() }
+        dock.event(1100,ACTION_DOWN,true,450f to 135f)
+        dock.event(1120,ACTION_UP,true,450f to 135f)
+        assertTrue(pane.scene.tapes.single().revealed)
+        assertTrue(both.all { it.view.overlay.preview==null })
+        dock.event(1200,ACTION_DOWN,true,250f to 210f)
+        dock.event(1220,ACTION_MOVE,true,590f to 210f)
+        both.forEachIndexed { i,h -> h.current.painter.presented(old[i]) }
+        dock.advance()
+        assertTrue(both.all { it.view.overlay.movingNow && it.current.previews.isEmpty() })
+        dock.event(1240,ACTION_CANCEL,true,590f to 210f)
+        assertTrue(pane.scene.tapes.single().revealed)
+    }
+
+    @Test fun temporaryBrushOwnsStraighteningAndScribbleEvenWhenTheSelectedToolIsTape() =
+        views(PAGED_NOTEBOOK) { upper,dock ->
+            val marker = Preset(BrushType.HIGHLIGHTER,0xff93d733.toInt(),15f,.65f)
+            model.settings.changeSide(SideAction.PREVIOUS)
+            model.settings.changeStabilizer(2)
+            model.setTools(PenBox(preset=marker))
+            model.setTools(PenBox(tool=Tool.TAPE))
+            val both = listOf(upper,dock)
+            fun sweep(t: Long) {
+                both.forEach { it.view.update(model.revision,false) }
+                fun send(ms: Int,action: Int,x: Float) =
+                    dock.view.sendPointer(t+ms,action,true,x to 135f,buttons=BUTTON_STYLUS_PRIMARY)
+                send(0,ACTION_DOWN,310f)
+                for (n in 1..4) send(50*n,ACTION_MOVE,if (n%2==0) 310f else 590f)
+                send(230,ACTION_UP,365f)
+            }
+            assertEquals(marker,model.previousBrush)
+            sweep(1000)
+            val line = pane.scene.elements.single() as StrokeElement
+            assertEquals(BrushType.HIGHLIGHTER,line.brushType)
+            assertEquals(marker.markerOpacity,line.alpha,0f)
+            assertEquals(2,line.points.size)
+            assertEquals(Tool.TAPE,pane.tools.tool)
+            assertTrue(both.all { it.current.previews.isEmpty() && it.view.overlay.waiting })
+            both.forEach { it.current.present() }
+            dock.advance()
+            model.setTools(PenBox(preset=marker))
+            assertEquals(BrushType.FOUNTAIN_PEN,model.previousBrush.brush)
+            sweep(1600)
+            assertTrue(pane.scene.elements.isEmpty())
+            assertEquals(marker,pane.tools.preset)
+            assertTrue(both.all { it.current.previews.last().preview is Preview.Trace })
+            model.edit { undo() }
+            assertEquals(listOf(line),pane.scene.elements)
+        }
+
+    @Test fun rawDockScrubDiscardsBothFrontTracesButStopWithoutUpOnlySavesInk() = views(PAGED_NOTEBOOK) { upper,dock ->
+        model.settings.changeStabilizer(2)
+        val center = zoom.box!!.center
+        val target = ShapeElement("old",Bounds(center.x-4,center.y-28,center.x+4,center.y+28),Color.BLACK,0)
+        pane.add(target)
+        model.refresh()
+        val both = listOf(upper,dock)
+        both.forEach { it.view.update(model.revision,false) }
+        val initial = both.map { it.current.cancels }
+        fun scrub(t: Long) {
+            dock.event(t,ACTION_DOWN,true,330f to 135f)
+            for (i in 1..4) dock.event(t+65*i,ACTION_MOVE,true,
+                (if (i%2==1) 570f else 330f) to (135f+i))
+            assertEquals(listOf(target),pane.scene.elements)
+            assertTrue(both.all { it.current.previews.last().preview is Preview.Trace })
+        }
+        scrub(1000L)
+        dock.event(1280,ACTION_UP,true,330f to 139f)
+        val release = SystemClock.uptimeMillis()
+        assertTrue(pane.scene.elements.isEmpty())
+        both.forEachIndexed { i,v ->
+            assertEquals(initial[i]+1,v.current.cancels)
+            assertNull(v.view.overlay.preview)
+        }
+        fun flash(h: InkViewHarness): Int? {
+            var alpha: Int? = null
+            val canvas = object : Canvas() {
+                override fun drawCircle(cx: Float, cy: Float, radius: Float, paint: Paint) {
+                    if (paint.color and 0xffffff==0x08766e) alpha=paint.alpha
+                }
+            }
+            h.view.children.filter { it !is SurfaceView }.forEach { it.draw(canvas) }
+            return alpha
+        }
+        fun checkFade() = both.forEach {
+            // Drawing the first view can also advance the other window's VSync.
+            val elapsed = SystemClock.uptimeMillis()-release
+            assertEquals((165*(1f-elapsed/220f)).toInt(),flash(it))
+        }
+        checkFade()
+        dock.advance(110)
+        checkFade()
+        dock.advance(111)
+        assertTrue(both.all { flash(it)==null })
+        assertEquals(FlushResult.SAVED,model.flushBlocking(5000))
+        assertEquals(pane.scene,runBlocking { app.store.read(pane.documentId,pane.pageId).scene })
+        model.edit { undo() }
+        assertEquals(listOf(target),pane.scene.elements)
+        scrub(2000L)
+        upper.lifecycle.finishInput()
+        assertEquals(target,pane.scene.elements.first())
+        assertTrue(pane.scene.elements.last() is StrokeElement)
+        assertEquals(2,pane.scene.elements.size)
+    }
+
+    @Test fun straightAndHeldMarkersMirrorWithoutAppendingOrLosingHighlighterSemantics() = views(PAGED_NOTEBOOK) { upper,dock ->
+        assertTrue(model.settings.highlighterStraighten)
+        model.setTools(PenBox(preset=Preset(BrushType.HIGHLIGHTER,Color.YELLOW,15f,.65f)))
+        val views = listOf(upper,dock)
+        views.forEach { it.view.update(model.revision,false) }
+        for (automatic in listOf(true,false)) {
+            if (!automatic) model.settings.changeStraighten(false)
+            val start = if (automatic) 1000L else 2200L
+            dock.event(start,ACTION_DOWN,true,250f to 110f)
+            dock.event(start+20,ACTION_MOVE,true,370f to 170f)
+            dock.event(start+40,ACTION_MOVE,true,610f to 118f)
+            if (automatic) assertTrue(views.all { it.current.previews.isEmpty() })
+            else {
+                dock.advance(399)
+                assertTrue(views.all { it.current.previews.last().preview is Preview.Trace && it.view.overlay.preview==null })
+                dock.advance(1)
+            }
+            val live = dock.view.overlay.preview as Preview.Strip
+            assertSame(live,upper.view.overlay.preview)
+            val line = live.element as StrokeElement
+            assertEquals(2,line.points.size)
+            assertEquals(line.points.first().y,line.points.last().y,0f)
+            views.forEach { it.view.overlay.draw(Canvas()) }
+            dock.advance()
+            if (!automatic) assertTrue(views.all { it.current.cancels==1 })
+            val previous = views.map { it.current.tickets.last() }
+            dock.event(start+500,ACTION_UP,true,620f to 117f)
+            val stroke = pane.scene.elements.last() as StrokeElement
+            assertEquals(BrushType.HIGHLIGHTER,stroke.brushType)
+            assertTrue(stroke.underlay)
+            assertEquals(.65f,stroke.alpha,0f)
+            assertEquals(2,stroke.points.size)
+            assertTrue(views.all { it.view.overlay.waiting })
+            views.forEachIndexed { i,h -> h.current.painter.presented(previous[i]) }
+            dock.advance()
+            assertTrue(views.all { it.view.overlay.waiting })
+            views.forEachIndexed { i,h -> assertTrue(h.current.tickets.last()>previous[i]) }
+            upper.current.present()
+            dock.advance()
+            assertNull(upper.view.overlay.preview)
+            assertTrue(dock.view.overlay.waiting)
+            dock.current.present()
+            dock.advance()
+            assertTrue(views.all { it.view.overlay.preview==null })
+        }
+        assertEquals(2,pane.scene.elements.size)
+        pane.erase(listOf((pane.scene.elements.first() as StrokeElement).points.first().pos),
+            5f,EraseMode.STROKE,highlighterOnly=true)
+        assertTrue(pane.scene.elements.isEmpty())
     }
 
     @Test fun darkPaperMirrorUsesTheSameLiveColorOpacityCapsAndDashes() = views(PAGED_NOTEBOOK) { upper,dock ->
@@ -337,7 +566,13 @@ class ZoomInkViewTest {
             assertTrue(patches.all { it.isNotEmpty() })
             listOf(upper,dock).forEach { it.current.painter.frame.sheets.single().checkSampleDensity(quality) }
             assertEquals(1,patches.flatten().map { it.generation }.distinct().size)
-            runBlocking { pdf.load(latest.flatten()) {} }
+            // P1 releases its queue priority on the view dispatcher. Pump that
+            // dispatcher while the explicit two-window load waits for its turn.
+            runBlocking {
+                val loaded = async(Dispatchers.IO) { pdf.load(latest.flatten()) {} }
+                await { loaded.isCompleted }
+                loaded.await()
+            }
             assertTrue(latest.flatten().all { pdf.peek(it)!=null })
             assertTrue(old.none { pdf.drawable(it)!=null })
         }
@@ -602,6 +837,31 @@ class ZoomInkViewTest {
             send(release+120,ACTION_BUTTON_RELEASE)
             assertEquals(Tool.INK,pane.tools.tool)
             assertTrue(upper.view.outlines().isEmpty())
+        }
+
+    @Test fun tapedSelectionHandleWinsOverRevealAndSnapsInBothViews() =
+        views(PAGED_NOTEBOOK) { upper,dock ->
+            val c = zoom.box!!.center
+            val tape = TapeElement("held",Bounds(c.x-35,c.y-9,c.x+35,c.y+9),-1,1)
+            pane.add(tape)
+            model.selectElement(pane,tape.id)
+            val both = listOf(upper,dock)
+            both.forEach { it.view.update(model.revision,false) }
+            val tr = dock.current.painter.frame.sheets.single().transform
+            val center = tr.screen(c)
+            val radius = 9*tr.scale+TURN_GAP_DP*dock.view.resources.displayMetrics.density
+            val start = center+Vec2(0f,-radius)
+            val end = center+Vec2(0f,-radius).rotate(Math.toRadians(87.0).toFloat())
+            dock.event(1000,ACTION_DOWN,true,start.x to start.y)
+            dock.event(1030,ACTION_MOVE,true,end.x to end.y)
+            assertTrue(both.all { (it.view.overlay.preview as Preview.Rotate).pose.degrees==90f })
+            dock.event(1070,ACTION_UP,true,end.x to end.y)
+            val result = pane.scene.tapes.single()
+            assertEquals(90f,result.rotationDeg,.001f)
+            assertFalse(result.revealed)
+            assertTrue(both.all { it.view.overlay.waiting && it.current.previews.isEmpty() })
+            model.edit { undo() }
+            assertEquals(tape,pane.scene.tapes.single())
         }
 
     @Test fun mirroredTurnUsesEachWindowsOwnAcknowledgementAndFocusLossCancelsTheNextTurn() =

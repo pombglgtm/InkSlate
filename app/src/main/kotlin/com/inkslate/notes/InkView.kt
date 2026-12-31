@@ -49,10 +49,10 @@ internal class InkView(context: Context,
         paintPreview(sheet,preview,ink)
     }
 
-    private fun endMirror(commit: Boolean = false) {
+    private fun endMirror(commit: Boolean = false, discardTrace: Boolean = false) {
         if (mirrored == null) return
         mirrored = null
-        display.end(cancel=!commit)
+        display.end(cancel=!commit || discardTrace)
         val restore = overlay.moving
         if (commit) overlay.handoff(display.lastSubmission) else overlay.clear()
         cursor.invalidate()
@@ -274,6 +274,11 @@ internal class InkView(context: Context,
         peer?.cursor?.invalidate()
     }
     private val excerpt = ExcerptOverlay()
+    private val feedback = ScribbleFeedback()
+    private fun flashErase(page: String, point: Vec2) {
+        feedback.show(page,point)
+        cursor.invalidate()
+    }
     private var captureStart: Pair<Sheet,Vec2>? = null
     private var sidePressedAt: Long? = null
     private val boardPosition = BoardPosition(density)
@@ -293,6 +298,7 @@ internal class InkView(context: Context,
             if (!lower) zoom?.draw(canvas,density)
             if (canScrub()) scroller.draw(canvas,anchor,model.pages.size,zoom?.target)
             if (laser.draw(canvas,this@InkView.display.frame,density)) postInvalidateOnAnimation()
+            if (feedback.draw(canvas,this@InkView.display.frame,density)) postInvalidateOnAnimation()
             if (!lower && model.infinite && !model.immersive)
                 boardPosition.draw(canvas)
             val guide = this@InkView.overlay.preview as? Preview.Trace
@@ -334,6 +340,7 @@ internal class InkView(context: Context,
     }
     private var drawSheet: Sheet? = null
     private var gesture: InkGesture? = null
+    private var tapeTap: TapeElement? = null
     private var holdOrigin: Vec2? = null
     private var textTap: Pair<String,Long>? = null
     private val hold = Runnable {
@@ -449,6 +456,7 @@ internal class InkView(context: Context,
             overlay.clear()
             abort(restore=false)
             laser.clear()
+            feedback.clear()
             textTap = null
             fit()
             redraw()
@@ -667,11 +675,13 @@ internal class InkView(context: Context,
 
     private fun clearInput(commit: Boolean = false) {
         peer?.let {
-            if (commit && it.mirrored == null) it.syncViewport() else it.endMirror(commit)
+            if (commit && it.mirrored == null) it.syncViewport()
+            else it.endMirror(commit,discardTrace=gesture?.erasedByScribble == true)
         }
         removeCallbacks(hold)
         holdOrigin = null
         gesture = null
+        tapeTap = null
         drawSheet = null
         predictor = null
         cursor.invalidate()
@@ -700,6 +710,8 @@ internal class InkView(context: Context,
 
     private fun finish(inkOnly: Boolean) {
         val current = gesture ?: return
+        // A stop, lost focus or bad UP is not authority to toggle a mask or write a dot.
+        if (inkOnly && tapeTap != null) return abort()
         if (current.laser) {
             laser.finish(cancel=inkOnly)
             current.cancel()
@@ -714,7 +726,12 @@ internal class InkView(context: Context,
         if (current.tool == Tool.LASSO && current.pane.selected.isNotEmpty() && current.pane.tools.tool != Tool.LASSO)
             model.setTools(current.pane.tools.copy(tool=Tool.LASSO))
         // DocumentPaneSession invokes dirty synchronously, before the stop barrier can run.
-        display.end(cancel = false)
+        display.end(cancel = current.erasedByScribble)
+        if (current.erasedByScribble) {
+            val tip = checkNotNull(current.last).pos
+            flashErase(current.pane.pageId,tip)
+            if (zoom != null) peer?.flashErase(current.pane.pageId,tip)
+        }
         if (inkOnly) overlay.clear() else overlay.handoff(display.lastSubmission)
         model.refresh()
         clearInput(commit=true)
@@ -737,6 +754,7 @@ internal class InkView(context: Context,
         textTap = null
         if (!lower) zoom?.release(cancel=true)
         if (peer?.gesture?.laser != true) laser.clear()
+        feedback.clear()
         redrawLaser()
         finish(inkOnly=true)
         overlay.clear()
@@ -829,17 +847,41 @@ internal class InkView(context: Context,
         return true
     }
 
+    private fun boxAt(pane: DocumentPaneSession,world: Vec2,scale: Float): BoxElement? {
+        val slop = 5f*density/scale
+        return pane.visible(Bounds(world.x,world.y,world.x,world.y).expand(slop))
+            .asReversed().filterIsInstance<BoxElement>().firstOrNull { it.hit(world,slop) }
+    }
+
+    private fun toggleTape(pane: DocumentPaneSession,item: TapeElement) {
+        fingerTap = null
+        textTap = null
+        if (pane.element(item.id) !== item) return
+        pane.updateElement(item.copy(revealed=!item.revealed))
+        model.refresh()
+        // A tap can beat the other surface's first acknowledgment of the drawn tape.
+        peer?.let {
+            it.overlay.checkHandoff(model.rich?.crop)
+            it.syncViewport()
+        }
+    }
+
     private fun tap(sheet: Sheet,world: Vec2,time: Long): Boolean {
         if (!world.writable()) return false
         val pane = sheet.pane ?: return false
         val state = model.rich ?: return false
         if (state.crop != null || pane.tools.tool == Tool.ERASER) return false
-        val slop = 5f*density/sheet.transform.scale
-        val item = pane.visible(Bounds(world.x,world.y,world.x,world.y).expand(slop))
-            .asReversed().filterIsInstance<BoxElement>().firstOrNull { it.hit(world,slop) }
+        val item = boxAt(pane,world,sheet.transform.scale)
         if ((state.placingText || item != null) && !focusSheet(sheet,pane)) return false
         if (state.placingText) {
             model.beginText(pane,world,item as? TextElement)
+            return true
+        }
+        if (item is TapeElement) {
+            // Writing streams arbitrate at DOWN. A selected handle always owns its drag.
+            if (gesture != null) return false
+            toggleTape(pane,item)
+            redraw()
             return true
         }
         if (item is ExcerptCardElement && model.desk != null) {
@@ -894,11 +936,17 @@ internal class InkView(context: Context,
             model.message = "已到画布边界，请放大或回到原点"
             return
         }
-        val input = InkGesture(pane,tool,start,density,sheet.transform.scale,model.rich?.crop,temporary.preset)
+        val input = InkGesture(pane,tool,start,density,sheet.transform.scale,model.rich?.crop,
+            temporary.preset,model.settings.writing)
         drawSheet = sheet
         gesture = input
-        if (input.laser) laser.begin(pane.pageId,temporary.preset) else if (tool == Tool.INK) display.begin()
-        if (!input.laser && tool == Tool.INK && e.pointerCount == 1 && e.actionMasked == ACTION_DOWN) {
+        if (tool != Tool.ERASER && !input.onHandle && pane.scene.tapes.isNotEmpty() &&
+            input.cropMode == null && model.rich?.placingText != true) {
+            val mask = boxAt(pane,start,sheet.transform.scale) as? TapeElement
+            tapeTap = mask?.takeIf { !input.dragSelection || it.id in pane.selected }
+        }
+        if (input.laser) laser.begin(pane.pageId,temporary.preset) else if (input.frontInk) display.begin()
+        if (input.frontInk && e.pointerCount == 1 && e.actionMasked == ACTION_DOWN) {
             // Prediction is optional when a display is changing or not yet associated.
             predictor = try { MotionEventPredictor.newInstance(surface) }
             catch (_: UnsupportedOperationException) { null }
@@ -951,8 +999,21 @@ internal class InkView(context: Context,
                 postDelayed(hold,400L)
             }
         }
+        tapeTap?.let { tape ->
+            // Buffer the few samples in the tap slop. If writing wins, the very first
+            // live packet still starts at DOWN. If a tap wins, no dot ever reaches front.
+            if (input.shortTap()) {
+                if (end) {
+                    if (!brakedFling) toggleTape(input.pane,tape)
+                    abort()
+                }
+                return
+            }
+            tapeTap = null
+        }
         if (end) {
-            if (input.tool != Tool.ERASER && (input.editedId == null || sheet.selectedBox is TextElement || sheet.selectedBox is ExcerptCardElement) &&
+            if (brakedFling && !isPen(e,i) && input.shortTap()) return abort()
+            if (!input.laser && input.tool != Tool.ERASER && (input.editedId == null || sheet.selectedBox is TextElement || sheet.selectedBox is ExcerptCardElement) &&
                 input.shortTap() &&
                 tap(sheet,checkNotNull(input.last).pos,e.eventTime)) {
                 abort()

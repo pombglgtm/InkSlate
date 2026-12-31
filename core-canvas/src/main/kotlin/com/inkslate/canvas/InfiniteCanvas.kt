@@ -51,6 +51,16 @@ object InfiniteCanvas {
         val scale = min(1f,14400f/max(padded.width,padded.height))
         val origin = Vec2(padded.l,padded.t)
         return PageScene(scene.pageId,padded.width*scale,padded.height*scale,
-            scene.renderList().map { it.moved(origin,origin*(-1f),scale,0f,null,false) })
+            scene.renderList().map { item ->
+                if (item is TapeElement) {
+                    // A subpixel dimension can round away while fitting a very wide board.
+                    // Keep one representable step on the exported sheet only, never in the edit.
+                    val left = (item.x-origin.x)*scale
+                    val top = (item.y-origin.y)*scale
+                    val right = max(left.nextUp(),(item.frame.r-origin.x)*scale)
+                    val bottom = max(top.nextUp(),(item.frame.b-origin.y)*scale)
+                    item.copy(frame=Bounds(left,top,right,bottom))
+                } else checkNotNull(item.moved(origin,origin*(-1f),scale,0f,null,false))
+            })
     }
 }

@@ -28,6 +28,15 @@ internal enum class SideAction(val title: String) {
     ERASE("切换橡皮擦"), SELECT("切换套索"), PREVIOUS("切换上一笔刷")
 }
 
+internal data class TapePreset(val width: Float = 30f,val color: Int = 0xff51bbae.toInt(),
+                               val style: TapeStyle = TapeStyle.SOLID) {
+    companion object {
+        val widths = listOf(18f,30f,46f)
+        val colors = linkedMapOf(0xff51bbae.toInt() to "薄荷",0xff75a9ec.toInt() to "海盐",
+            0xffffbc70.toInt() to "杏黄",0xffa094dc.toInt() to "紫藤")
+    }
+}
+
 /** Per-window Compose state, shared on disk. Palm rejection is not a visual preference. */
 internal class InkSettings(private val prefs: SharedPreferences,
                            private val penChanged: (PenBox) -> Unit = {}) : Closeable {
@@ -40,6 +49,12 @@ internal class InkSettings(private val prefs: SharedPreferences,
         const val RADIUS = "eraserRadius"
         const val MARKERS = "highlighterOnly"
         const val HOLD = "holdToShape"
+        const val STRAIGHT = "highlighterStraighten"
+        const val STABILIZER = "stabilizer"
+        const val SCRIBBLE = "scribbleErase"
+        const val TAPE_WIDTH = "tape.width"
+        const val TAPE_COLOR = "tape.color"
+        const val TAPE_STYLE = "tape.style"
         const val DARK = "dark"
         const val DOCK = "dock"
         const val STYLUS = "stylusOnly"
@@ -163,6 +178,30 @@ internal class InkSettings(private val prefs: SharedPreferences,
         private set
     fun changeTapHistory(enabled: Boolean) { prefs.edit { putBoolean(TAP_HISTORY,enabled) } }
 
+    private fun readWriting() = with(prefs.all) {
+        val defaults = TapePreset()
+        val tape = TapePreset(
+            width=(get(TAPE_WIDTH) as? Float)?.takeIf { it in TapePreset.widths } ?: defaults.width,
+            color=(get(TAPE_COLOR) as? Int)?.takeIf { it in TapePreset.colors } ?: defaults.color,
+            style=TapeStyle.entries.firstOrNull { it.name == get(TAPE_STYLE) } ?: defaults.style)
+        WritingOptions(highlighterStraighten=get(STRAIGHT) as? Boolean ?: true,
+            stabilizer=(get(STABILIZER) as? Int)?.takeIf { it in 0..2 } ?: 1,
+            scribbleErase=get(SCRIBBLE) as? Boolean ?: true,tape=tape)
+    }
+    var writing by mutableStateOf(readWriting())
+        private set
+    val highlighterStraighten get() = writing.highlighterStraighten
+    fun changeStraighten(enabled: Boolean) { prefs.edit { putBoolean(STRAIGHT,enabled) } }
+    fun changeStabilizer(level: Int) { prefs.edit { putInt(STABILIZER,level.coerceIn(0,2)) } }
+    fun changeScribble(enabled: Boolean) { prefs.edit { putBoolean(SCRIBBLE,enabled) } }
+    fun changeTape(next: TapePreset) {
+        prefs.edit {
+            putFloat(TAPE_WIDTH,next.width)
+            putInt(TAPE_COLOR,next.color)
+            putString(TAPE_STYLE,next.style.name)
+        }
+    }
+
     private fun readHover() = prefs.all[HOVER] as? Boolean ?: false
     private fun readHold() = prefs.all[HOLD] as? Boolean ?: true
     private fun readQuality(): PdfQuality {
@@ -190,6 +229,8 @@ internal class InkSettings(private val prefs: SharedPreferences,
         if (key == HOVER || key == null) showHover = readHover()
         if (key == QUALITY || key == null) pdfQuality = readQuality()
         if (key == HOLD || key == null) holdToShape = readHold()
+        if (key == null || key == STRAIGHT || key == STABILIZER || key == SCRIBBLE || key.startsWith("tape."))
+            writing = readWriting()
     }
 
     init { prefs.registerOnSharedPreferenceChangeListener(listener) }
@@ -208,6 +249,21 @@ internal class InkSettings(private val prefs: SharedPreferences,
     fun changeHold(enabled: Boolean) {
         prefs.edit { putBoolean(HOLD,enabled) }
         holdToShape = enabled
+    }
+}
+
+@Composable internal fun StabilizerOptions(settings: InkSettings) {
+    Text("笔锋防抖",style=MaterialTheme.typography.titleMedium)
+    Row(Modifier.fillMaxWidth().selectableGroup()) {
+        listOf("关闭","轻度","强力").forEachIndexed { level,name ->
+            val selected = settings.writing.stabilizer == level
+            Row(Modifier.weight(1f).heightIn(min=48.dp).selectable(selected,role=Role.RadioButton) {
+                settings.changeStabilizer(level)
+            },horizontalArrangement=Arrangement.Center,verticalAlignment=Alignment.CenterVertically) {
+                RadioButton(selected,null)
+                Text(name,Modifier.padding(start=4.dp))
+            }
+        }
     }
 }
 
@@ -244,6 +300,17 @@ internal class InkSettings(private val prefs: SharedPreferences,
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("书写", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                StabilizerOptions(settings)
+                Row(Modifier.fillMaxWidth().toggleable(settings.writing.scribbleErase,role=Role.Switch,
+                    onValueChange=settings::changeScribble).padding(vertical=10.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end=12.dp)) {
+                        Text("涂抹即擦",style=MaterialTheme.typography.titleMedium)
+                        Text("用钢笔、圆珠笔或虚线笔快速来回划两趟，擦掉相交的笔迹和图形。可一次撤销。",
+                            style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(settings.writing.scribbleErase,null)
+                }
                 Row(Modifier.fillMaxWidth()
                     .toggleable(settings.showHover, role = Role.Switch, onValueChange = settings::changeHover)
                     .padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {

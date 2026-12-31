@@ -14,6 +14,15 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlin.math.ceil
 
+/** Export policy is request-local. Apply before computing infinite canvas bounds.
+ * The editor, shelf, clipboard and backup always see the unmodified scene. */
+fun PageScene.forExport(keepTape: Boolean): PageScene {
+    if (tapes.isEmpty()) return this
+    if (!keepTape) return copy(elements=elements.filterNot { it is TapeElement })
+    if (tapes.none { it.revealed }) return this
+    return copy(elements=elements.map { if (it is TapeElement && it.revealed) it.copy(revealed=false) else it })
+}
+
 internal fun PlannedPage.checkScene(scene: PageScene) {
     require(pageId == scene.pageId && width == scene.width && height == scene.height)
 }
@@ -66,6 +75,7 @@ object VectorExport {
         source: File?, plan: DocumentPagePlan, target: File,
         scene: suspend (PlannedPage) -> PageScene,
         loadImage: (String) -> Bitmap = { error("缺少图片资源") },
+        keepTape: Boolean = false,
         progress: (Int) -> Unit = {}
     ) {
         require(source == null || source.canonicalFile != target.canonicalFile)
@@ -83,7 +93,7 @@ object VectorExport {
                     output.addPage(page)
                     val box = page.box()
                     require(box.width == p.width && box.height == p.height)
-                    val current = scene(p)
+                    val current = scene(p).forExport(keepTape)
                     p.checkScene(current)
                     val elements = current.renderList()
                     if (elements.isNotEmpty() || p.sourcePdfPageIndex == null) {
@@ -96,6 +106,11 @@ object VectorExport {
                                 when (s) {
                                     is StrokeElement -> layer.stroke(s)
                                     is ShapeElement -> layer.shape(s)
+                                    is TapeElement -> {
+                                        layer.begin(s.colorArgb,1f)
+                                        rich.tape(s)
+                                        stream.restoreGraphicsState()
+                                    }
                                     is TextElement -> {
                                         s.fill.color()?.let {
                                             layer.begin(it,1f)

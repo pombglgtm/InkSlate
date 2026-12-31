@@ -5,6 +5,38 @@ import android.os.SystemClock
 import com.inkslate.canvas.*
 import kotlin.math.*
 
+/** A short, non-interactive ring at the point of release, in this window only. */
+internal class ScribbleFeedback {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private var release: Vec2? = null
+    private var page = ""
+    private var start = 0L
+
+    fun show(pageId: String, point: Vec2) {
+        page = pageId
+        release = point
+        start = SystemClock.uptimeMillis()
+    }
+
+    fun clear() { release = null }
+
+    fun draw(canvas: Canvas, frame: Frame, density: Float): Boolean {
+        val world = release ?: return false
+        val sheet = frame.sheets.find { it.pane?.pageId == page }
+        val age = (SystemClock.uptimeMillis()-start)/220f
+        if (age >= 1f || sheet == null) {
+            clear()
+            return false
+        }
+        val p = sheet.transform.screen(world)
+        paint.color = if (frame.darkInk(sheet)) 0xff7ae4db.toInt() else 0xff08766e.toInt()
+        paint.alpha = (165*(1f-age)).toInt()
+        paint.strokeWidth = density*2f
+        canvas.drawCircle(p.x,p.y,(6f+11f*age)*density,paint)
+        return true
+    }
+}
+
 /** Screen-only capture preview and return-to-source animation. */
 internal class ExcerptOverlay {
     var preview: Bounds? = null

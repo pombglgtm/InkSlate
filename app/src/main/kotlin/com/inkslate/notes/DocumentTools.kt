@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.compose.foundation.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -24,19 +26,20 @@ import androidx.compose.ui.window.DialogProperties
 import com.inkslate.canvas.PageTemplate
 import com.inkslate.canvas.contentBounds
 import com.inkslate.pdf.PdfOutlineNode
+import com.inkslate.pdf.forExport
 import com.inkslate.storage.*
 import kotlinx.coroutines.*
 
 /** Keep the result registered when the editor disappears or the activity is recreated. */
-@Composable internal fun rememberExportLauncher(model: NotebookModel): (Output) -> Unit {
+@Composable internal fun rememberExportLauncher(model: NotebookModel): (ExportRequest) -> Unit {
     val picker = rememberSaveable { ExportPicker() }
     val receive: (Uri?) -> Unit = { uri -> picker.receive(uri, model::export) }
     val savePdf = rememberLauncherForActivityResult(CreateDocument("application/pdf"), receive)
     val savePng = rememberLauncherForActivityResult(CreateDocument("image/png"), receive)
-    return launch@{ output ->
-        val doc = model.book ?: return@launch
-        val page = model.pages.getOrNull(model.index) ?: return@launch
-        if (!picker.begin(ExportRequest(output, doc.id, page.id))) return@launch
+    return launch@{ request ->
+        val doc = model.book?.takeIf { it.id == request.documentId } ?: return@launch
+        if (!picker.begin(request)) return@launch
+        val output = request.kind
         try {
             val launcher = if (output == Output.VECTOR) savePdf else savePng
             launcher.launch(doc.title + output.suffix)
@@ -264,7 +267,7 @@ private enum class MenuPage(val label: String) {
     MAIN("更多"), TEMPLATE("纸张模板"), EXPORT("导出"), SETTINGS("设置")
 }
 
-@Composable internal fun MoreTools(model: NotebookModel,doc: DocumentEntity,launch: (Output) -> Unit,
+@Composable internal fun MoreTools(model: NotebookModel,doc: DocumentEntity,launch: (ExportRequest) -> Unit,
                                    finishInput: () -> Unit) {
     var menu by rememberSaveable(doc.id) { mutableStateOf<MenuPage?>(null) }
     var choosingPaper by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
@@ -310,6 +313,11 @@ private enum class MenuPage(val label: String) {
                     HorizontalDivider()
                     when (page) {
                         MenuPage.MAIN -> {
+                            val tapes = model.active?.scene?.tapes.orEmpty()
+                            if (tapes.isNotEmpty()) DropdownMenuItem({
+                                Text(if (tapes.any { !it.revealed }) "全部掀开" else "全部盖回")
+                            },{ close(); model.edit { toggleAllTapes() } },enabled=!model.busy,
+                                leadingIcon={ Icon(Icons.Default.Layers,null) })
                             if (!model.infinite) {
                                 DropdownMenuItem({Text("加页")},{ close(); model.addPage() },enabled=!model.busy)
                                 DropdownMenuItem({Text("删页")},{ close(); removing=index },enabled=!model.busy && total>1)
@@ -349,15 +357,26 @@ private enum class MenuPage(val label: String) {
                                 })
                             }
                         }
-                        MenuPage.EXPORT -> Output.entries.filterNot { model.infinite && it == Output.STRIP }.forEach { output ->
-                            val label = if (!model.infinite) output.label else
-                                if (output == Output.VECTOR) "按内容导出 PDF" else "按内容导出 PNG"
-                            DropdownMenuItem({Text(label)},{
-                                close()
-                                if (model.infinite && model.active?.scene?.contentBounds() == null)
-                                    model.message = "画布为空，请先添加内容"
-                                else launch(output)
-                            },enabled=!model.busy)
+                        MenuPage.EXPORT -> {
+                            var keepTape by rememberSaveable(doc.id) { mutableStateOf(false) }
+                            Row(Modifier.fillMaxWidth().toggleable(keepTape,role=Role.Checkbox,
+                                onValueChange={ keepTape=it }).padding(16.dp),verticalAlignment=Alignment.CenterVertically) {
+                                Checkbox(keepTape,null)
+                                Text("保留复习遮挡胶带（导出挖空卷）",Modifier.padding(start=10.dp),
+                                    style=MaterialTheme.typography.bodyMedium)
+                            }
+                            if (keepTape) Text("导出时全部盖住。PDF 原文仍可提取，不能用于脱敏。",
+                                Modifier.padding(horizontal=16.dp),style=MaterialTheme.typography.bodySmall)
+                            Output.entries.filterNot { model.infinite && it == Output.STRIP }.forEach { output ->
+                                val label = if (!model.infinite) output.label else
+                                    if (output == Output.VECTOR) "按内容导出 PDF" else "按内容导出 PNG"
+                                DropdownMenuItem({Text(label)},{
+                                    close()
+                                    if (model.infinite && model.active?.scene?.forExport(keepTape)?.contentBounds() == null)
+                                        model.message = "画布为空，请先添加内容"
+                                    else if (paper != null) launch(ExportRequest(output,doc.id,paper.id,keepTape))
+                                },enabled=!model.busy && paper != null)
+                            }
                         }
                         MenuPage.SETTINGS -> Unit
                     }

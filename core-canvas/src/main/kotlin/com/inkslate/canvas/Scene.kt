@@ -162,6 +162,44 @@ fun ShapeGeometry.element(id: String, pen: Preset, alpha: Float, zIndex: Int) =
 fun BoxElement.toWorld(point: Vec2) = frame.center+(point-frame.center).rotate(rotation)
 fun BoxElement.toLocal(world: Vec2) = frame.center+(world-frame.center).rotate(-rotation)
 
+@Serializable enum class TapeStyle { SOLID, STRIPED }
+
+/** Stored in the same local frame / page radians as the other editable boxes.
+ * Revealing the answer never mutates the opaque pigment or the content below it. */
+@Serializable @SerialName("tape")
+data class TapeElement(
+    override val id: String, @SerialName("bounds") override val frame: Bounds,
+    override val colorArgb: Int, override val zIndex: Int, override val rotation: Float = 0f,
+    val style: TapeStyle = TapeStyle.SOLID, val revealed: Boolean = false
+) : BoxElement {
+    init {
+        require(colorArgb ushr 24 == 255)
+        require(validFrame(frame,rotation))
+    }
+    @Transient override val bounds = Bounds.of(handles())
+
+    companion object {
+        internal fun validFrame(box: Bounds,angle: Float) = angle.isFinite() &&
+            box.width in 0f..WORLD_LIMIT*3 && box.height in 0f..WORLD_LIMIT*3 &&
+            box.width > 0f && box.height > 0f &&
+            box.corners.all { (box.center+(it-box.center).rotate(angle)).writable() }
+
+        fun between(id: String,start: Vec2,tip: Vec2,width: Float,color: Int,
+                    layer: Int,style: TapeStyle): TapeElement? {
+            if (!start.writable() || !tip.writable() || !width.isFinite() || width <= 0f) return null
+            val end = stripEnd(start,tip)
+            val mid = (start+end)*.5f
+            // A right-to-left horizontal strip has its handle above, too.
+            val axis = if (end.x < start.x) start-end else end-start
+            val half = axis.length()*.5f
+            val angle = atan2(axis.y,axis.x)
+            val box = Bounds(mid.x-half,mid.y-width/2,mid.x+half,mid.y+width/2)
+            if (!validFrame(box,angle)) return null
+            return TapeElement(id,box,color or 0xff000000.toInt(),layer,angle,style)
+        }
+    }
+}
+
 fun BoxElement.hit(world: Vec2, slop: Float = 0f): Boolean = when (this) {
     is ImageElement -> inside(world,outline)
     is ShapeElement -> figure.paths().any { line ->
@@ -196,6 +234,7 @@ fun BoxElement.hit(world: Vec2, slop: Float = 0f): Boolean = when (this) {
         require(elements.all { it.id.isNotBlank() && ids.add(it.id) && (it !is BoxElement || it.rotation.isFinite()) })
     }
     @Transient val cards = elements.filterIsInstance<ExcerptCardElement>()
+    @Transient val tapes = elements.filterIsInstance<TapeElement>()
     @Transient val images = elements.filterIsInstance<ImageElement>() +
         cards.filter { it.assetName.isNotEmpty() }.map { it.asImage() }
 }

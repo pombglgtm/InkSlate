@@ -141,18 +141,18 @@ internal fun InkApplication.createdDocument(uri: Uri, suffix: String) = CreatedD
 internal suspend fun generateExport(
     stage: File, kind: Output, source: File?, plan: DocumentPagePlan,
     scene: suspend (PlannedPage) -> PageScene,
-    assets: ImageAssets? = null, infinite: Boolean = false, progress: (String) -> Unit
+    assets: ImageAssets? = null, infinite: Boolean = false, keepTape: Boolean = false, progress: (String) -> Unit
 ) {
     val board = if (infinite) {
         require(source == null)
-        checkNotNull(InfiniteCanvas.export(scene(plan.pages.single()))) { "画布为空，请先添加内容" }
+        checkNotNull(InfiniteCanvas.export(scene(plan.pages.single()).forExport(keepTape))) { "画布为空，请先添加内容" }
     } else null
     val sheets = if (board == null) plan else DocumentPagePlan(listOf(
         plan.pages.single().copy(width=board.width,height=board.height)))
     val current: suspend (PlannedPage) -> PageScene = { board ?: scene(it) }
     val onPage = { n: Int -> progress("正在导出 $n / ${sheets.pages.size}") }
     val image = { name: String -> checkNotNull(assets) { "缺少图片资源" }.read(name) }
-    if (kind == Output.VECTOR) VectorExport.write(source, sheets, stage, current, image, onPage)
-    else PngExport.write(source, sheets, stage, current, image, onPage)
+    if (kind == Output.VECTOR) VectorExport.write(source, sheets, stage, current, image, keepTape, onPage)
+    else PngExport.write(source, sheets, stage, current, image, keepTape, onPage)
     progress("正在写入文件")
 }

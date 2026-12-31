@@ -87,7 +87,7 @@ internal class ComposePanel(content: @Composable () -> Unit) : AutoCloseable {
         dir.resolve("$name.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG,100,it)) }
     }
 
-    fun popup(text: String): SemanticsConfiguration {
+    fun popup(text: String,capture: ((Bitmap) -> Unit)? = null): SemanticsConfiguration {
         val popups = android.view.inspector.WindowInspector.getGlobalWindowViews().asReversed()
         for (window in popups) {
             if (window !is ViewGroup || window === root) continue
@@ -95,8 +95,19 @@ internal class ComposePanel(content: @Composable () -> Unit) : AutoCloseable {
                 host.measureAndLayoutForTest()
                 host.updateSemanticsForTest()
                 nodes(host.semanticsOwner.rootSemanticsNode).map { it.config }.firstOrNull {
-                    it.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == text } == true
-                }?.let { return it }
+                    it.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == text } == true ||
+                        it.getOrNull(SemanticsProperties.ContentDescription)?.contains(text) == true
+                }?.let {
+                    if (capture != null) {
+                        // DropdownMenu stays transparent until its anchor in the activity is positioned.
+                        root.descendants.filterIsInstance<ViewRootForTest>().first().measureAndLayoutForTest()
+                        idle()
+                        val image = Bitmap.createBitmap(window.width,window.height,Bitmap.Config.ARGB_8888)
+                        window.draw(Canvas(image))
+                        capture(image)
+                    }
+                    return it
+                }
             }
         }
         error("Missing popup action $text")

@@ -5,6 +5,10 @@ import java.util.UUID
 
 internal data class InkStyle(val pen: Preset,val alpha: Float)
 
+/** Take one immutable snapshot at DOWN, including for a side-button override. */
+internal data class WritingOptions(val highlighterStraighten: Boolean = true,val stabilizer: Int = 1,
+                                  val scribbleErase: Boolean = true,val tape: TapePreset = TapePreset())
+
 /**
  * Share immutable batches, never a mutable list or a previous prediction. Normally one packet
  * is consumed at a time. A renderer coalescing requests can recover any missing prefix without
@@ -26,6 +30,8 @@ internal class SampleBatch(val points: List<StrokePoint>,private val previous: S
 }
 
 internal sealed interface Preview {
+    // Replaced as a unit, never appended to the single-buffer trace.
+    data class Strip(val element: SceneElement?) : Preview
     data class Trace(val style: InkStyle,val batch: SampleBatch,val prediction: StrokePoint?,
                      val eraserTip: Vec2? = null) : Preview
     data class Drag(val bounds: Bounds,val sequence: Int,val pose: SelectionFrame? = null) : Preview
@@ -38,7 +44,8 @@ internal sealed interface Preview {
 /** Input-thread transaction. The active page, preset and selection are fixed at DOWN. */
 internal class InkGesture(
     val pane: DocumentPaneSession, val tool: Tool, start: Vec2, density: Float, scale: Float,
-    val cropMode: CropMode? = null, heldPreset: Preset? = null
+    val cropMode: CropMode? = null, heldPreset: Preset? = null,
+    private val writing: WritingOptions = WritingOptions()
 ) {
     private val tools = pane.tools
     private val brush = heldPreset ?: tools.preset
@@ -52,7 +59,8 @@ internal class InkGesture(
     } else null
     private val selection = if (rotation == null && drag == null && pose?.contains(start) == true)
         pane.selectionBounds() else null
-    val dragSelection get() = selection != null || drag != null || rotation != null
+    val onHandle get() = drag != null || rotation != null
+    val dragSelection get() = selection != null || onHandle
     val editedId get() = drag?.start?.id
     private val radius = tools.eraserRadius
     private val style = when (tool) {
@@ -62,21 +70,35 @@ internal class InkGesture(
         else InkStyle(brush,1f)
         Tool.ERASER -> InkStyle(Preset(BrushType.BALLPOINT,0xff7998ae.toInt(),2*radius),.32f)
         Tool.LASSO -> InkStyle(Preset(BrushType.BALLPOINT,0xff3689ef.toInt(),1.5f*density/scale),1f)
+        Tool.TAPE -> InkStyle(Preset(color=writing.tape.color,width=writing.tape.width),1f)
     }
-    private val real = mutableListOf<StrokePoint>()
     private var sent = 0
     private var latest: SampleBatch? = null
     private var closed = false
+    var erasedByScribble = false
+        private set
     val last get() = real.lastOrNull()
     val laser get() = tool == Tool.INK && style.pen.brush == BrushType.LASER
+    private val marker = tool == Tool.INK && brush.brush == BrushType.HIGHLIGHTER
+    private var straight = tool == Tool.TAPE || marker && writing.highlighterStraighten
+    val frontInk get() = tool == Tool.INK && !laser && !straight
+    private val samples = Stabilizer(if (frontInk) writing.stabilizer else 0,unit)
+    private val real get() = samples.raw
+    private val stripId by lazy(LazyThreadSafetyMode.NONE) { UUID.randomUUID().toString() }
+    private val stripLayer by lazy(LazyThreadSafetyMode.NONE) { pane.nextLayer() }
     private var held: ShapeElement? = null
     private var heldAt: Vec2? = null
     private var version = 0
-    val canHold get() = tool == Tool.INK && !closed && !laser &&
-        style.pen.brush != BrushType.HIGHLIGHTER && held == null
+    val canHold get() = frontInk && !closed && held == null
 
     fun hold(): Boolean {
         if (!canHold || !validFor(pane)) return false
+        if (marker) {
+            if (real.size < 2 || delta().length() < 24*unit) return false
+            // A held marker stays highlighter ink, including underlay and eraser semantics.
+            straight = true
+            return true
+        }
         val figure = ShapeRecognizer.recognize(real.map { it.pos },unit) ?: return false
         held = figure.element(UUID.randomUUID().toString(),style.pen,style.alpha,pane.nextLayer())
         heldAt = real.last().pos
@@ -98,7 +120,7 @@ internal class InkGesture(
         return original.copy(frame=next.bounds,geometry=next)
     }
 
-    fun shortTap(): Boolean = real.isNotEmpty() && held == null && !laser && rotation == null &&
+    fun shortTap(): Boolean = real.isNotEmpty() && held == null && rotation == null &&
         real.last().timestampMs-real.first().timestampMs <= 300L &&
         real.all { (it.pos-real.first().pos).length() <= 6*unit }
 
@@ -111,8 +133,7 @@ internal class InkGesture(
 
     fun append(p: StrokePoint) {
         check(!closed)
-        if (last != p) {
-            real.add(p)
+        if (samples.append(p)) {
             drag?.append(p.pos)
             rotation?.append(p.pos)
         }
@@ -120,9 +141,21 @@ internal class InkGesture(
 
     private fun delta() = real.last().pos - real.first().pos
 
+    private fun strip(): SceneElement? {
+        val first = real.first()
+        val end = stripEnd(first.pos,real.last().pos)
+        if ((end-first.pos).length() < 3f*unit) return null
+        val layer = if (pane.scene === originalScene) stripLayer else pane.nextLayer()
+        if (tool == Tool.TAPE) return TapeElement.between(stripId,first.pos,end,style.pen.width,
+            style.pen.color,layer,writing.tape.style)
+        return StrokeElement(stripId,brush.brush,style.pen.color,brush.width,style.alpha,
+            listOf(first,real.last().at(end)),layer)
+    }
+
     fun preview(prediction: StrokePoint?): Preview {
         check(!closed && real.isNotEmpty())
         version++
+        if (straight) return Preview.Strip(strip())
         rotation?.let { return it.preview() }
         drag?.let {
             val item = if (it.crop == CropMode.FREEHAND) it.start else it.result(real.last().pos)
@@ -133,7 +166,7 @@ internal class InkGesture(
             val offset = delta()
             return Preview.Drag(box.move(offset),real.size,pose?.moved(offset,1f,0f))
         }
-        val batch = SampleBatch(real.subList(sent,real.size).toList(),latest)
+        val batch = SampleBatch(samples.points.subList(sent,real.size).toList(),latest)
         latest = batch
         sent = real.size
         return Preview.Trace(style,batch,prediction,if (tool == Tool.ERASER) real.last().pos else null)
@@ -159,10 +192,18 @@ internal class InkGesture(
             return true
         }
         when (tool) {
-            Tool.INK -> {
+            Tool.INK, Tool.TAPE -> if (straight) {
+                pane.add(strip() ?: return false)
+            } else {
                 val pen = style.pen
+                // A stop barrier or interrupted gesture can save ink, never delete it.
+                if (!inkOnly && !marker && writing.scribbleErase && pane.scene === originalScene &&
+                    pane.eraseScribble(real,unit,pen.width)) {
+                    erasedByScribble = true
+                    return true
+                }
                 pane.add(StrokeElement(UUID.randomUUID().toString(),pen.brush,pen.color,pen.width,
-                    style.alpha,real.toList(),pane.nextLayer()))
+                    style.alpha,samples.finish(),pane.nextLayer()))
             }
             Tool.ERASER -> pane.erase(real.map { it.pos },radius,tools.eraser,tools.highlighterOnly)
             Tool.LASSO -> if (dragSelection) pane.transform(delta=delta())

@@ -16,6 +16,23 @@ class ExportDeliveryTest {
     private val warning = "目标位置可能残留空文件或残缺文件，请手动清理"
     private val request = ExportRequest(Output.PAGE, "book", "page")
 
+    @Test fun onlyTheExplicitPendingTapeRequestSurvivesRecreationAndNeverLeaksToTheNextResult() {
+        val picker = ExportPicker()
+        val keep = request.copy(keepTape=true)
+        assertTrue(picker.begin(keep))
+        assertFalse(picker.begin(request))
+        val bytes = ByteArrayOutputStream().also { buffer -> ObjectOutputStream(buffer).use { it.writeObject(picker) } }
+        val restored = ObjectInputStream(bytes.toByteArray().inputStream()).use { it.readObject() as ExportPicker }
+        val accepted = mutableListOf<ExportRequest>()
+        restored.receive("only") { r,_ -> accepted.add(r) }
+        restored.receive("stale") { r,_ -> accepted.add(r) }
+        assertTrue(restored.begin(keep))
+        restored.receive<String>(null) { _,_ -> fail() }
+        assertTrue(restored.begin(request))
+        restored.receive("next") { r,_ -> accepted.add(r) }
+        assertEquals(listOf(keep,request),accepted)
+    }
+
     private fun assertOriginal(expected: Throwable, actual: Throwable) {
         // Coroutine stack-trace recovery can copy an exception at the IO boundary.
         assertEquals(expected.javaClass, actual.javaClass)

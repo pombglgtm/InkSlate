@@ -51,6 +51,7 @@ private suspend fun drawAnnotations(canvas: Canvas, page: PlannedPage, scene: Pa
         currentCoroutineContext().ensureActive()
         when (s) {
             is TextElement -> { RichDrawing.text(canvas,s); continue }
+            is TapeElement -> { RichDrawing.tape(canvas,s); continue }
             is ShapeElement -> { RichDrawing.shape(canvas,s); continue }
             is ImageElement -> { RichDrawing.image(canvas,s,loadImage(s.assetName)); continue }
             is ExcerptCardElement -> {
@@ -107,7 +108,8 @@ object PngExport {
     suspend fun write(
         source: File?, plan: DocumentPagePlan, target: File,
         scene: suspend (PlannedPage) -> PageScene,
-        loadImage: (String) -> Bitmap = { error("缺少图片资源") }, progress: (Int) -> Unit = {}
+        loadImage: (String) -> Bitmap = { error("缺少图片资源") },
+        keepTape: Boolean = false, progress: (Int) -> Unit = {}
     ) {
         require(source == null || source.canonicalFile != target.canonicalFile)
         val size = pngSize(plan.pages, Runtime.getRuntime().maxMemory() / 5)
@@ -132,7 +134,7 @@ object PngExport {
                             }
                         }
                     }
-                    drawAnnotations(canvas, page, scene(page), size.width, height, loadImage)
+                    drawAnnotations(canvas, page, scene(page).forExport(keepTape), size.width, height, loadImage)
                     canvas.translate(0f, height.toFloat())
                     progress(i + 1)
                 }

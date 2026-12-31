@@ -321,6 +321,7 @@ internal open class PagePainter {
     protected fun content(canvas: Canvas,item: BoxElement,dark: Boolean,images: SceneImages?,uncropped: Boolean) {
         when (item) {
             is TextElement -> RichDrawing.text(canvas,item,inkColor(item.colorArgb,dark),dark)
+            is TapeElement -> RichDrawing.tape(canvas,item)
             is ShapeElement -> RichDrawing.shape(canvas,item,inkColor(item.colorArgb,dark))
             is ImageElement -> RichDrawing.image(canvas,
                 if (uncropped) item.copy(cropRect=null,cropPolygon=null) else item,images?.get(item.assetName))
@@ -378,6 +379,7 @@ internal open class PagePainter {
     fun drawPreview(canvas: Canvas,width: Int,height: Int,packet: Segment,trail: Path? = null) {
         page(canvas,width,height,packet.transform,packet.width,packet.height,packet.infinite) {
             when (val preview = packet.preview) {
+                is Preview.Strip -> preview.element?.let { element(canvas,it,packet.dark,packet.images,false) }
                 is Preview.Object -> {
                     content(canvas,preview.element,packet.dark,packet.images,preview.crop != null)
                     if (preview.editing) controls(canvas,preview.element,packet.transform.scale,preview.crop,preview.outline)

@@ -236,7 +236,7 @@ class InkGestureTest {
         val pane = DocumentPaneSession("book",page).apply {
             tools = PenBox(preset=Preset(BrushType.HIGHLIGHTER,0xffebbb12.toInt(),22f),stylusOnly=false)
         }
-        val gesture = InkGesture(pane,Tool.INK,a.pos,2f,1f)
+        val gesture = InkGesture(pane,Tool.INK,a.pos,2f,1f,writing=WritingOptions(highlighterStraighten=false))
         gesture.append(a)
         gesture.append(b)
         val preview = gesture.preview(null) as Preview.Trace

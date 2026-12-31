@@ -29,7 +29,7 @@ import com.inkslate.storage.DocumentEntity
 internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEFT("左边"),RIGHT("右边") }
 
 @Composable internal fun Editor(model: NotebookModel,doc: DocumentEntity,lifecycle: EditorLifecycle,
-    export: (Output) -> Unit) {
+    export: (ExportRequest) -> Unit) {
     Box(Modifier.fillMaxSize()) {
         EditorContent(model,doc,lifecycle,export)
         model.rich?.draft?.let { TextPanel(model,it) }
@@ -37,7 +37,7 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
 }
 
 @Composable private fun EditorContent(model: NotebookModel,doc: DocumentEntity,lifecycle: EditorLifecycle,
-    export: (Output) -> Unit) {
+    export: (ExportRequest) -> Unit) {
     val dock = model.settings.dock
     val rev = model.revision
     val pane = model.active
@@ -215,6 +215,7 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
         brush(BrushType.FOUNTAIN_PEN,Icons.Default.Create,"钢笔")
         brush(BrushType.BALLPOINT,Icons.Default.Draw,"圆珠笔")
         brush(BrushType.HIGHLIGHTER,Icons.Default.Brush,"荧光笔")
+        TapeButton(model,state.tool == Tool.TAPE)
         brush(BrushType.DASHED,Icons.Default.MoreHoriz,"虚线笔")
         brush(BrushType.LASER,Icons.Default.Flare,"激光笔")
         QuickPens(preset,colors,::applyColor,::openPalette,::use)
@@ -240,7 +241,15 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                     if (width != pane.tools.preset.width) use(pane.tools.preset.copy(width=width))
                 },
                     modifier=Modifier.fillMaxWidth().semantics { contentDescription="笔刷粗细" })
+                if (preset.brush == BrushType.FOUNTAIN_PEN || preset.brush == BrushType.BALLPOINT)
+                    StabilizerOptions(model.settings)
                 if (preset.brush == BrushType.HIGHLIGHTER) {
+                    val straight = model.settings.highlighterStraighten
+                    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).toggleable(straight,role=Role.Switch,
+                        onValueChange=model.settings::changeStraighten),verticalAlignment=Alignment.CenterVertically) {
+                        Text("荧光笔自动拉直",Modifier.weight(1f))
+                        Switch(straight,null)
+                    }
                     val percent = (preset.markerOpacity*100).roundToInt()
                     Text("荧光笔透明度  $percent%")
                     val opacity = rememberSliderState(value=percent.toFloat(),steps=49,trackRange=15f..65f)
@@ -334,6 +343,51 @@ internal enum class Dock(val label: String) { TOP("上边"),BOTTOM("下边"),LEF
                     Box(Modifier.width(23.dp).height((2+3*i).dp).background(LocalContentColor.current,CircleShape))
                 }
                 Text(widthLabel(value),style=MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+@Composable private fun TapeButton(model: NotebookModel,selected: Boolean) {
+    var open by remember(model,selected) { mutableStateOf(false) }
+    val settings = model.settings
+    val tape = settings.writing.tape
+    Box {
+        Action(Icons.Default.LinearScale,"复习胶带",selected,caption="胶带") {
+            model.active?.tools?.let { current ->
+                if (current.tool == Tool.TAPE) open=true
+                else model.setTools(current.copy(tool=Tool.TAPE))
+            }
+        }
+        if (selected) Box(Modifier.align(Alignment.TopEnd).size(10.dp).background(Color(tape.color),CircleShape))
+        DropdownMenu(open,{open=false}) {
+            Column(Modifier.width(264.dp).padding(horizontal=14.dp,vertical=6.dp)) {
+                Text("复习胶带",style=MaterialTheme.typography.titleMedium)
+                Text("划一下盖住，轻点掀开或盖回。",style=MaterialTheme.typography.bodySmall)
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                    for ((color,name) in TapePreset.colors) {
+                        val chosen = color==tape.color
+                        IconButton({settings.changeTape(tape.copy(color=color))},Modifier.size(48.dp).semantics {
+                            this.selected=chosen
+                            contentDescription="胶带颜色 · $name"
+                        }) {
+                            Box(Modifier.size(32.dp).background(Color(color),CircleShape),contentAlignment=Alignment.Center) {
+                                if (chosen) Icon(Icons.Default.Check,null,tint=Color(0xff142637))
+                            }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                    for ((i,value) in TapePreset.widths.withIndex()) {
+                        FilterChip(tape.width==value,{ settings.changeTape(tape.copy(width=value)) },
+                            { Text(listOf("窄","中","宽")[i]+" "+value.toInt()) })
+                    }
+                }
+                Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                    for (style in TapeStyle.entries) FilterChip(tape.style==style,
+                        { settings.changeTape(tape.copy(style=style)) },
+                        { Text(if (style==TapeStyle.SOLID) "纯色" else "斜纹") })
+                }
             }
         }
     }

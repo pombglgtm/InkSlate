@@ -4,6 +4,14 @@ import kotlinx.serialization.Serializable
 import kotlin.math.*
 
 fun Vec2.rotate(angle: Float) = this * cos(angle) + normal() * sin(angle)
+
+/** Horizontal snap for markers and study tape. Preserve the real x, including right-to-left strokes. */
+fun stripEnd(start: Vec2, end: Vec2): Vec2 {
+    val delta = end-start
+    val angle = Math.toDegrees(atan2(abs(delta.y.toDouble()),abs(delta.x.toDouble())))
+    // Round away the last few ulps of a sampled 6° endpoint.
+    return if (round(angle*10000.0) <= 60000.0) Vec2(end.x,start.y) else end
+}
 fun Vec2.unit() = if (length() > .00001f) this * (1f / length()) else Vec2(1f, 0f)
 fun Vec2.distanceToLine(a: Vec2, b: Vec2): Float {
     val v = b - a
