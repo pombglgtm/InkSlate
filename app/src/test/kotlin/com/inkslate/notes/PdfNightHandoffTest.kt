@@ -87,8 +87,7 @@ class PdfNightHandoffTest {
                     val image = Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
                     val monitor = Monitor(image)
                     painter.drawScene(monitor,w,h,frame)
-                    val runtime = Runtime.getRuntime()
-                    val available = runtime.maxMemory()-runtime.totalMemory()+runtime.freeMemory()
+                    val available = snapshotTestHeadroom(w,h)
                     veil.cover(frame,w,h,0,0)
                     val snapshot = veil.snapshot
                     println("HANDOFF stage=$stage mode=$mode initialRoom=$available reserve=${12L*w*h} captured=${snapshot!=null}")

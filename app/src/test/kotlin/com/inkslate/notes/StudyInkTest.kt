@@ -136,8 +136,9 @@ class StudyInkTest {
                     val previewCard=Bitmap.createBitmap(640,520,Bitmap.Config.ARGB_8888)
                     guide.draw(Canvas(previewCard))
                     assertEquals(actual.getPixel(80,400),previewCard.getPixel(80,400))
+                    val available=snapshotTestHeadroom(640,520)
                     veil.cover(frame,640,520,1,1)
-                    val raster=checkNotNull(veil.snapshot)
+                    val raster=checkNotNull(veil.snapshot) { "$name keys=${plan.size} available=$available" }
                     assertTrue(actual.sameAs(raster))
                     veil.clear()
                     assertFalse(raster.isRecycled)

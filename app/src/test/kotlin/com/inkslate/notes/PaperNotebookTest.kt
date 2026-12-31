@@ -246,8 +246,10 @@ class PaperNotebookTest {
                     val suffix = "$mode-${if (dark) "night" else "day"}.png"
                     image.save("view-$suffix")
                     val veil = h.view.veil
+                    val available = snapshotTestHeadroom(800,1080)
                     veil.cover(frame,800,1080,0,0)
-                    val snapshot = veil.snapshot!!
+                    println("PAPER mode=$mode dark=$dark available=$available captured=${veil.snapshot!=null}")
+                    val snapshot = checkNotNull(veil.snapshot) { "$suffix missing snapshot, available=$available" }
                     snapshot.save("veil-$suffix")
                     assertTrue(image.sameAs(snapshot))
                     fun pixel(y: Float): Int {

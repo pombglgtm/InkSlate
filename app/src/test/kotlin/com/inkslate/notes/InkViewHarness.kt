@@ -17,6 +17,23 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 
+/** Pixel comparisons require the allocating branch, not the plain-colour low-memory
+ * fallback exercised by ResizeVeilTest. A shared Robolectric worker can still have
+ * garbage from earlier test classes. Collect only close to the real guard, before
+ * the single cover call. Never bypass the guard or retry a failed snapshot. */
+internal fun snapshotTestHeadroom(w: Int, h: Int): Long {
+    val runtime = Runtime.getRuntime()
+    fun available() = runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()
+    val reserve = 12L*w*h
+    val before = available()
+    if (before >= 2*reserve) return before
+    runtime.gc()
+    val after = available()
+    println("SNAPSHOT_HEAP size=${w}x$h before=$before after=$after reserve=$reserve")
+    check(after >= reserve) { "Not enough snapshot test headroom: $after < $reserve" }
+    return after
+}
+
 /** Only replace the platform compositor. AndroidX and InkRenderer still latch and consume tickets. */
 @Implements(SurfaceControl.Transaction::class)
 class TestInkTransaction {
