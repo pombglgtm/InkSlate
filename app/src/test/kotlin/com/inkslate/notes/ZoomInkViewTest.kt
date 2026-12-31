@@ -12,7 +12,6 @@ import androidx.core.view.children
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import com.inkslate.canvas.*
-import com.inkslate.pdf.PdfPatch
 import com.inkslate.pdf.PdfQuality
 import com.inkslate.pdf.PdfNight
 import com.inkslate.storage.*
@@ -327,16 +326,16 @@ class ZoomInkViewTest {
     @Test fun qualityChangeWithCameraMotionCannotRetireTheOtherWindowsNewPlan() = views(PDF_DOCUMENT) { upper,dock ->
         val pdf = model.pdf!!.tiles
         for ((n,quality) in listOf(PdfQuality.ULTRA,PdfQuality.STANDARD,PdfQuality.HIGH).withIndex()) {
-            val old = upper.current.painter.frame.sheets.single().keys.filterIsInstance<PdfPatch>()
+            val old = upper.current.painter.frame.sheets.single().keys.filterNot { it.preview }
             model.settings.changeQuality(quality)
             model.stepZoom(if (n%2==0) 1 else -1)
             // The upper view synchronizes the dock's camera before Compose updates its settings.
             upper.view.update(model.revision,false)
             dock.view.update(model.revision,false)
             val latest = listOf(upper,dock).map { it.current.painter.frame.sheets.single().keys }
-            val patches = latest.map { it.filterIsInstance<PdfPatch>() }
+            val patches = latest.map { it.filterNot { it.preview } }
             assertTrue(patches.all { it.isNotEmpty() })
-            assertTrue(patches.flatten().all { it.quality==quality })
+            listOf(upper,dock).forEach { it.current.painter.frame.sheets.single().checkSampleDensity(quality) }
             assertEquals(1,patches.flatten().map { it.generation }.distinct().size)
             runBlocking { pdf.load(latest.flatten()) {} }
             assertTrue(latest.flatten().all { pdf.peek(it)!=null })

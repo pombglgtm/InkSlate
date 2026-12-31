@@ -31,6 +31,10 @@ internal class EditorLifecycle {
         try { finishDock?.invoke() }
         finally { finishActive?.invoke() }
     }
+    fun stopMotion() {
+        main?.stopMotion()
+        dock?.stopMotion()
+    }
     fun resetViewport() {
         finishInput()
         main?.resetViewport()

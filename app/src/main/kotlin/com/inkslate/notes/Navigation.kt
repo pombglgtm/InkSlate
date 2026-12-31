@@ -86,7 +86,8 @@ internal class PageLayout(
 
     fun navigate(index: Int,view: ViewportTransform,pivot: Vec2,delta: Vec2,factor: Float): Pair<Int,ViewportTransform> {
         val scale = (view.scale*factor).coerceIn(minScale,ViewportTransform.MAX)
-        val next = constrain(index,view.zoom(scale/view.scale,pivot).pan(delta))
+        val zoomed = if (scale==view.scale) view else view.zoom(scale/view.scale,pivot)
+        val next = constrain(index,zoomed.pan(delta))
         if (!continuous) return index to next
         val center = window.y / 2 - next.offset.y
         var lo = 0

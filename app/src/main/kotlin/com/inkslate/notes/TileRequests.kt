@@ -1,17 +1,16 @@
 package com.inkslate.notes
 
-import com.inkslate.canvas.ViewportTransform
-import com.inkslate.pdf.PdfRasterKey
+import com.inkslate.pdf.PdfTileKey
 import java.io.Closeable
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
-/** One owner per attached view. Only the cache notification crosses threads. A pan
- * replaces the trailing job, never an in-flight draw of the same whole pages. */
+/** Owned by one view on its UI dispatcher. PDFium runs on IO. Coalesce publication
+ * notifications, never debounce visible work on the camera's floating-point offset. */
 internal class TileRequests<S : Any>(
     private val dispatcher: CoroutineDispatcher,
-    private val load: suspend (S, List<PdfRasterKey>, () -> Unit) -> Unit,
+    private val load: suspend (S, List<PdfTileKey>, () -> Unit) -> Unit,
     private val invalidate: (S) -> Unit,
     private val failed: (S, Throwable) -> Unit,
     private val current: (S, Long) -> Boolean = { _, _ -> true }
@@ -22,28 +21,37 @@ internal class TileRequests<S : Any>(
     private inner class Session(val source: S, val generation: Long) {
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val ready = MutableStateFlow<Any?>(null)
-        var visible: Job? = null
-        var settled: Job? = null
-        var pages = emptySet<PdfRasterKey>()
-        var details = emptyList<PdfRasterKey>()
-        var neighbours = emptyList<PdfRasterKey>()
-        var camera: ViewportTransform? = null
+        val previewsInFlight = mutableMapOf<PdfTileKey,Job>()
+        var visible = emptyList<Job>()
+        var streaming: Job? = null
+        var background: Job? = null
+        var pages = emptySet<PdfTileKey>()
+        var details = emptyList<PdfTileKey>()
+        var neighbours = emptyList<PdfTileKey>()
+        var drawing = emptyList<PdfTileKey>()
 
         init {
             scope.launch {
-                ready.collect { pending ->
-                    if (pending != null && ready.compareAndSet(pending, null) && valid())
-                        invalidate(source)
-                }
+                ready.collect { publish() }
             }
+        }
+
+        private fun publish() {
+            val token = ready.value ?: return
+            if (ready.compareAndSet(token,null) && valid()) invalidate(source)
         }
 
         private fun valid() = session === this && current(source, generation)
 
         // The renderer decides whether a completed native draw is still publishable.
         // A changed crop must not suppress a notification for pixels already in the cache.
-        suspend fun draw(keys: List<PdfRasterKey>) {
-            if (keys.isNotEmpty() && valid()) load(source, keys) { ready.update { it ?: Any() } }
+        suspend fun draw(keys: List<PdfTileKey>) {
+            if (keys.isNotEmpty() && valid()) {
+                load(source,keys) { ready.update { it ?: Any() } }
+                // A cache hit can complete synchronously on Main. Flush P1 before
+                // starting P2 even if the collector hasn't taken its UI turn.
+                publish()
+            }
         }
 
         fun job(block: suspend () -> Unit) = scope.launch(start = CoroutineStart.LAZY) {
@@ -59,42 +67,66 @@ internal class TileRequests<S : Any>(
             catch (e: OutOfMemoryError) { report(e) }
         }
 
-        fun update(keys: List<PdfRasterKey>, prefetch: List<PdfRasterKey>, viewport: ViewportTransform?) {
-            val (previews, crops) = keys.partition { it.preview }
+        fun update(keys: List<PdfTileKey>, prefetch: List<PdfTileKey>) {
+            val (previews, tiles) = keys.partition { it.preview }
             val next = previews.toSet()
-            if (next == pages && crops == details && prefetch == neighbours && camera == viewport) return
-            settled?.cancel()
-            if (next != pages) {
-                visible?.cancel()
+            val pageChange = next != pages
+            val changed = pageChange || tiles != details
+            if (!changed && prefetch == neighbours) return
+            if (pageChange) {
+                // Adding/removing a sliver of a neighbour must not restart the page
+                // still in view. Retain a native batch while any of its pages is live.
+                previewsInFlight.entries.removeAll { it.key !in next || !it.value.isActive }
+                visible.filterNot { it in previewsInFlight.values }.forEach { it.cancel() }
+                val added = previews.filterNot { it in pages }
                 pages = next
-                visible = if (next.isEmpty()) null else job { draw(previews) }
+                val worker = if (added.isEmpty()) null else job { draw(added) }
+                if (worker!=null) added.forEach { previewsInFlight[it] = worker }
+                visible = previewsInFlight.values.distinct()
+                worker?.start()
             }
-            details = crops
+            background?.cancel()
+            details = tiles
             neighbours = prefetch
-            camera = viewport
-            val first = visible
-            settled = if (crops.isEmpty() && prefetch.isEmpty()) null else job {
-                // Count from the last input sample, not from the end of a slow preview.
-                delay(75)
-                first?.join()
-                draw(crops)
-                currentCoroutineContext().ensureActive()
-                draw(prefetch)
+            if (changed) {
+                // Keep the live batch across overlapping pans. PdfTiles checks the live
+                // set between native calls. Only one latest follow-up can accumulate.
+                val live = tiles.toHashSet()
+                if (drawing.none { it in live }) streaming?.cancel()
+                if (streaming?.isActive != true) {
+                    streaming = if (tiles.isEmpty()) null else job {
+                        while (true) {
+                            val first = visible
+                            first.joinAll()
+                            if (first !== visible) continue
+                            drawing = details
+                            draw(drawing)
+                            if (drawing == details) break
+                        }
+                    }
+                    streaming?.start()
+                }
             }
-            visible?.start()
-            settled?.start()
+            if (prefetch.isNotEmpty()) {
+                background = job {
+                    visible.joinAll()
+                    streaming?.join()
+                    draw(prefetch)
+                }
+                background?.start()
+            }
         }
     }
 
-    fun submit(source: S, keys: List<PdfRasterKey>, prefetch: List<PdfRasterKey> = emptyList(),
-               viewport: ViewportTransform? = null, generation: Long = 0) {
+    fun submit(source: S, keys: List<PdfTileKey>, prefetch: List<PdfTileKey> = emptyList(),
+               generation: Long = 0) {
         if (closed) return
         if (keys.isEmpty() && prefetch.isEmpty()) return clear()
         if (session?.source !== source || session?.generation != generation) {
             clear()
             session = Session(source, generation)
         }
-        session?.update(keys, prefetch, viewport)
+        session?.update(keys, prefetch)
     }
 
     fun clear() {

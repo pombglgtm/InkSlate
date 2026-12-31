@@ -13,7 +13,7 @@ import kotlin.math.*
 
 internal data class Sheet(val pane: DocumentPaneSession?,val transform: ViewportTransform,
     val width: Float,val height: Float,val template: PageTemplate,val selected: Bounds?,val damaged: Boolean,
-    val pdf: PdfTiles? = null, val keys: List<PdfRasterKey> = emptyList(),
+    val pdf: PdfTiles? = null, val keys: List<PdfTileKey> = emptyList(),
     val infinite: Boolean = false, val images: SceneImages? = null, val selectedBox: BoxElement? = null,
     val hiddenId: String? = null,val crop: CropMode? = null,
     val pose: SelectionFrame? = null,val hiddenIds: Set<String> = emptySet(),val density: Float = 1f,
@@ -55,15 +55,17 @@ internal class InkRenderer(
             0f,0f,k,0f,4f,
             0f,0f,0f,1f,0f))
     }
-    private fun drawPdf(canvas: Canvas, sheet: Sheet, frame: Frame) {
+    private fun drawPdf(canvas: Canvas, sheet: Sheet, frame: Frame, width: Int, height: Int) {
         val pdf = sheet.pdf ?: return
         val tr = sheet.transform
         val origin = tr.offset
-        val w = sheet.width * tr.scale
-        val h = sheet.height * tr.scale
+        // The background and the outermost tiles share the same rounded edge.
+        // Rounding the scaled size separately can expose a line of bare paper.
+        val right = (origin.x + sheet.width.toDouble()*tr.scale).toFloat()
+        val bottom = (origin.y + sheet.height.toDouble()*tr.scale).toFloat()
         val depth = canvas.save()
         try {
-            if (!canvas.clipRect(origin.x, origin.y, origin.x + w, origin.y + h)) return
+            if (!canvas.clipRect(origin.x.roundToInt(),origin.y.roundToInt(),right.roundToInt(),bottom.roundToInt())) return
             paint.reset()
             when {
                 !frame.dark -> canvas.drawColor(Color.WHITE)
@@ -76,40 +78,55 @@ internal class InkRenderer(
                     paint.colorFilter = dimFilter
                 }
             }
-            val ready = sheet.keys.mapNotNull { pdf.drawable(it) }.filter { (key, image) ->
-                !image.isRecycled && image.width == key.width && image.height == key.height
-            }
-            val complete = ready.any { !it.first.preview } &&
-                ready.count { !it.first.preview } == sheet.keys.count { !it.preview }
-            for ((key, image) in ready) {
-                if (key.preview && complete) continue
-                when (key) {
-                    is PdfPatch -> {
-                        val dst = key.destination
-                        val crop = key.clip
-                        paint.isFilterBitmap = key.quality != PdfQuality.STANDARD
-                        canvas.withClip(crop.left, crop.top, crop.right, crop.bottom) {
-                            drawBitmap(image, null, Rect(dst.left, dst.top, dst.right, dst.bottom), paint)
-                        }
-                    }
-                    is PdfTileKey -> {
-                        // The moving preview and exceptional coarse tiles still need interpolation.
-                        paint.isFilterBitmap = true
-                        val dx = w / key.fullWidth
-                        val dy = h / key.fullHeight
-                        val dst = RectF(origin.x + key.x * dx, origin.y + key.y * dy,
-                            origin.x + (key.x + key.width) * dx, origin.y + (key.y + key.height) * dy)
-                        val layer = canvas.save()
-                        try {
-                            if (key.preview) for ((other, _) in ready) if (other is PdfPatch) {
-                                val r = other.clip
-                                canvas.clipOutRect(r.left, r.top, r.right, r.bottom)
-                            }
-                            canvas.drawBitmap(image, null, dst, paint)
-                        } finally { canvas.restoreToCount(layer) }
-                    }
+            val page = sheet.keys.firstOrNull()?.page ?: return
+            val view = PdfViewport(page,sheet.width,sheet.height,tr)
+            val layers = pdf.layers(sheet.keys,view,width,height)
+            paint.isAntiAlias = false
+            paint.isFilterBitmap = true
+            fun owned(d: Bounds) = Rect(d.l.roundToInt(),d.t.roundToInt(),d.r.roundToInt(),d.b.roundToInt())
+            fun exclude(tiles: List<PdfImage>) {
+                for ((key,_) in tiles) {
+                    canvas.clipOutRect(owned(key.destination(view)))
                 }
             }
+            fun draw(tile: PdfImage) {
+                val (key,image) = tile
+                val d = key.destination(view)
+                val src = Rect(key.padLeft,key.padTop,key.padLeft+key.contentWidth,key.padTop+key.contentHeight)
+                // Map the content rectangle exactly, but let bilinear taps reach
+                // the apron. Passing the narrow src to drawBitmap would clamp them.
+                val sx = (d.r-d.l)/src.width()
+                val sy = (d.b-d.t)/src.height()
+                val padded = RectF(d.l-src.left*sx,d.t-src.top*sy,
+                    d.r+(image.width-src.right)*sx,d.b+(image.height-src.bottom)*sy)
+                val save = canvas.save()
+                try {
+                    if (canvas.clipRect(owned(d))) canvas.drawBitmap(image,null,padded,paint)
+                } finally { canvas.restoreToCount(save) }
+            }
+            if (layers.base!=null || layers.previous.isNotEmpty()) {
+                val coarse = canvas.save()
+                try {
+                    exclude(layers.target)
+                    layers.base?.let {
+                        val backdrop = canvas.save()
+                        try {
+                            exclude(layers.previous)
+                            draw(it)
+                        } finally { canvas.restoreToCount(backdrop) }
+                    }
+                    // Higher-priority retained pixels own their region, even if
+                    // an interrupted pinch only completed one central block.
+                    val last = layers.previous.lastOrNull()?.first
+                    for (tile in layers.previous) {
+                        draw(tile)
+                        val key = tile.first
+                        if (last!=null && (key.fullWidth!=last.fullWidth || key.fullHeight!=last.fullHeight))
+                            canvas.clipOutRect(owned(key.destination(view)))
+                    }
+                } finally { canvas.restoreToCount(coarse) }
+            }
+            layers.target.forEach(::draw)
         } finally { canvas.restoreToCount(depth) }
     }
 
@@ -210,7 +227,7 @@ internal class InkRenderer(
         canvas.drawColor(if (snapshot.dark) 0xff10151b.toInt() else 0xffe4eaed.toInt())
         for (sheet in snapshot.sheets) {
             val tr = sheet.transform
-            if (sheet.pdf != null) drawPdf(canvas,sheet,snapshot)
+            if (sheet.pdf != null) drawPdf(canvas,sheet,snapshot,bufferWidth,bufferHeight)
             page(canvas, bufferWidth, bufferHeight, tr, sheet.width, sheet.height,sheet.infinite) {
                 val visible = Bounds.of(listOf(tr.world(Vec2(0f,0f)),tr.world(Vec2(bufferWidth.toFloat(),bufferHeight.toFloat()))))
                 if (sheet.pdf == null) paper(canvas,sheet,visible,snapshot.dark)

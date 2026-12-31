@@ -147,6 +147,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     private fun applyPenPreferences(shared: PenBox) {
         val next = shared.copy(tool=tools.tool,eraser=tools.eraser)
         if (tools == next) return
+        life.stopMotion()
         if (life.writing && (tools.preset != next.preset || tools.stylusOnly != next.stylusOnly)) life.finishInput()
         tools = next
         sessions.values.forEach { it.tools = next }
@@ -559,6 +560,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     internal fun jump(hit: SearchHit) = requestJump(pages.find { it.id == hit.pageId },false,hit.textIndex)
     internal fun boardView(view: BoardView) {
         if (!infinite || busy) return
+        life.stopMotion()
         rich?.boardView = view
         rich?.focusText = null
         reset++
@@ -566,6 +568,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun requestJump(row: PageEntity?, toggle: Boolean,textIndex: Int? = null) {
+        life.stopMotion()
         if (row == null || row.documentId != book?.id) return navigationFailed("目标页已失效")
         if (frozen || busy && requestedJump == null) return navigationFailed("正在处理其他操作，请稍后重试")
         clearNavigationError()
@@ -676,6 +679,7 @@ class NotebookModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun setTools(requested: PenBox) {
+        life.stopMotion()
         rich?.placingText = false
         rich?.crop = null
         val next = requested.normalized()

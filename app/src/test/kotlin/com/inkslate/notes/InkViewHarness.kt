@@ -39,7 +39,7 @@ class TestInkTransaction {
 /** Real InkView, events and Android lifecycle, with a controllable replacement for the GPU. */
 internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock: Boolean = false,
                               val lifecycle: EditorLifecycle = EditorLifecycle(),
-                              nativeWindow: Boolean = false) : AutoCloseable {
+                              nativeWindow: Boolean = false, frames: MotionFrames? = null) : AutoCloseable {
     private val screen = Robolectric.buildActivity(ComponentActivity::class.java).setup()
     private val texture = SurfaceTexture(0)
     // Native graphics has no SurfaceTexture consumer. An ImageReader supplies a
@@ -56,7 +56,7 @@ internal class InkViewHarness(model: NotebookModel, start: Boolean = true, dock:
     }
     val history = mutableListOf<Buffers>()
     val current get() = history.last()
-    val view = InkView(screen.get(), surface) { child, painter ->
+    val view = InkView(screen.get(), surface, frames) { child, painter ->
         Buffers(painter, child.width, child.height) {
             (child.parent as InkView).veil.visibility == View.VISIBLE
         }.also(history::add)

@@ -33,6 +33,18 @@ class PdfNightHandoffTest {
         }
     }
 
+    private fun firstDifference(live: Bitmap, snapshot: Bitmap): String {
+        val a = IntArray(live.width)
+        val b = IntArray(snapshot.width)
+        for (y in 0 until live.height) {
+            live.getPixels(a,0,a.size,0,y,a.size,1)
+            snapshot.getPixels(b,0,b.size,0,y,b.size,1)
+            val x = a.indices.firstOrNull { a[it]!=b[it] } ?: continue
+            return "($x,$y) live=${Integer.toHexString(a[x])} veil=${Integer.toHexString(b[x])}"
+        }
+        return "same ARGB values, different bitmap layout"
+    }
+
     @Test fun thumbnailWholePartialAndCompletePatchesHaveOneFilterAndNoOddSeam() = runBlocking {
         val source = dir.resolve("bands.pdf")
         PDDocument().use { doc ->
@@ -55,8 +67,13 @@ class PdfNightHandoffTest {
         val veil = ResizeVeil(RuntimeEnvironment.getApplication()).apply { layout(0,0,w,h) }
         PdfTiles(source,PdfMemory(256,Long.MAX_VALUE)).use { pdf ->
             val keys = pdf.plan(listOf(PdfViewport(0,700f,500f,tr)),w,h)
-            val patches = keys.filterIsInstance<PdfPatch>()
-            assertEquals(6,patches.size)
+            val patches = keys.filterNot { it.preview }
+            assertEquals(5,patches.map { it.x }.distinct().size)
+            assertEquals(3,patches.map { it.y }.distinct().size)
+            assertEquals(15,patches.size)
+            val view = PdfViewport(0,700f,500f,tr)
+            val edges = patches.map { it.destination(view).l.toInt() }.distinct().flatMap { it-2..it+2 }
+                .filter { it in 0 until w }
             val sheet = Sheet(pane,tr,700f,500f,PageTemplate.BLANK,null,false,pdf,keys)
             val thumb = pdf.thumbnail(0,210,150)
             val stamp = thumb.generationId
@@ -70,12 +87,17 @@ class PdfNightHandoffTest {
                     val image = Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
                     val monitor = Monitor(image)
                     painter.drawScene(monitor,w,h,frame)
+                    val runtime = Runtime.getRuntime()
+                    val available = runtime.maxMemory()-runtime.totalMemory()+runtime.freeMemory()
                     veil.cover(frame,w,h,0,0)
-                    assertTrue(image.sameAs(veil.snapshot))
+                    val snapshot = veil.snapshot
+                    println("HANDOFF stage=$stage mode=$mode initialRoom=$available reserve=${12L*w*h} captured=${snapshot!=null}")
+                    assertNotNull("$mode $stage missing snapshot, available=$available",snapshot)
+                    if (!image.sameAs(snapshot)) fail("$mode $stage ${firstDifference(image,checkNotNull(snapshot))}")
                     veil.clear()
                     val colors = listOf(40,200,500,780).map { y ->
                         val expectedPixel = image.getPixel(315,y)
-                        for (x in listOf(0,638,639,640,641,642,1279,1280))
+                        for (x in listOf(0,638,639,640,641,642,1279,1280)+edges)
                             assertEquals("$mode $stage x=$x y=$y",expectedPixel,image.getPixel(x,y))
                         expectedPixel
                     }
@@ -88,7 +110,7 @@ class PdfNightHandoffTest {
                         0xffd60204.toInt(),0xff0102d9.toInt()),colors)
                     if (stage=="thumb") expected[mode]=colors
                     assertEquals(expected[mode],colors)
-                    assertEquals(when(stage) { "partial" -> 2; "complete" -> 6; else -> 1 },monitor.filters.size)
+                    assertEquals(when(stage) { "partial" -> 2; "complete" -> patches.size; else -> 1 },monitor.filters.size)
                     dir.resolve("$mode-$stage.png").outputStream().use {
                         assertTrue(image.compress(Bitmap.CompressFormat.PNG,100,it))
                     }

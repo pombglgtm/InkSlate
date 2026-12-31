@@ -113,7 +113,7 @@ class PdfReadingCacheTest {
         pdf.use {
             val thumb = pdf.thumbnail(10,120,170)
             val plan = pdf.plan(listOf(view(10)),1200,1720)
-            val key = plan.first() as PdfTileKey
+            val key = plan.first()
             val patch = plan.first { !it.preview }
             assertNull(pdf.peek(key))
             assertSame(thumb,pdf.drawable(key)?.second)
@@ -121,13 +121,16 @@ class PdfReadingCacheTest {
             pdf.load(listOf(key,patch)) {}
             val original = requireNotNull(pdf.peek(key))
             assertSame(original,pdf.drawable(key)?.second)
+            val detail = checkNotNull(pdf.peek(patch))
             pdf.plan(listOf(view(11)),1200,1720)
             assertNull(pdf.peek(key))
-            assertNull(pdf.drawable(patch))
+            assertNull(pdf.peek(patch))
+            assertSame(detail,pdf.drawable(patch)?.second)
             assertNull(pdf.drawable(key.copy(page=11)))
             assertSame(original,pdf.drawable(key.copy(fullHeight=key.height-1))?.second)
             assertTrue(pdf.reduceMemory())
             assertNull(pdf.drawable(key))
+            assertNull(pdf.drawable(patch))
             assertFalse(original.isRecycled)
             val low = pdf.thumbnail(10,64,90)
             assertSame(low,pdf.drawable(key)?.second)
@@ -275,9 +278,11 @@ class PdfReadingCacheTest {
                 gate.countDown()
                 withTimeout(5000) { now.await(); detail.await(); old.await(); thumbs.awaitAll(); index.await() }
                 println("NATIVE_ORDER $renders")
-                assertEquals(listOf("p11","p20","visible","p20","detail"),renders.take(5))
-                assertEquals(setOf("p1","p2","p3","p4","index7","index8"),renders.drop(5).toSet())
-                assertEquals(11,renders.size)
+                val foreground = listOf("p11","p20","visible") +
+                    change.filterNot { it.preview }.flatMap { listOf("p20","detail") }
+                assertEquals(foreground,renders.take(foreground.size))
+                assertEquals(setOf("p1","p2","p3","p4","index7","index8"),renders.drop(foreground.size).toSet())
+                assertEquals(foreground.size+6,renders.size)
                 assertNull(pdf.drawable(plan.prefetch.first()))
             } finally { gate.countDown() }
         }
@@ -290,7 +295,7 @@ class PdfReadingCacheTest {
             val backend = pdf.software()
             val first = pdf.request(listOf(view(10)),900,840,main,true) { reference(10+it) }
             pdf.load(first.visible.filter { it.preview }) {}
-            val patches = first.visible.filterIsInstance<PdfPatch>()
+            val patches = first.visible.filterNot { it.preview }
             assertTrue(patches.size>1)
             val gate = CountDownLatch(1)
             val busy = CountDownLatch(1)

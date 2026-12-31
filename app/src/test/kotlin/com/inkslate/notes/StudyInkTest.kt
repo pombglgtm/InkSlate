@@ -115,7 +115,7 @@ class StudyInkTest {
         PdfTiles(source,PdfMemory(256,512L shl 20)).use { pdf ->
             val keys=pdf.plan(listOf(PdfViewport(0,320f,260f,tr)),640,520)
             val preview=keys.filter { it.preview }
-            assertTrue(preview.isNotEmpty() && keys.any { it is PdfPatch })
+            assertTrue(preview.isNotEmpty() && keys.any { !it.preview })
             val thumbnail=pdf.thumbnail(0,160,130)
             val stamp=thumbnail.generationId
             for (plan in listOf(emptyList(),preview,keys)) {

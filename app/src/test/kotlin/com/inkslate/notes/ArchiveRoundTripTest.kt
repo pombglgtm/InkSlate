@@ -305,6 +305,25 @@ class ArchiveRoundTripTest {
             await()
             assertSame(writer,space.current)
             assertEquals(card,writer.active!!.selectedBox())
+            // One ordinary finger tap still follows the excerpt immediately.
+            // It must not wait for, or arm, blank-page double-tap zoom.
+            writer.setTools(writer.active!!.tools.copy(tool=Tool.INK))
+            InkViewHarness(writer,lifecycle=writer.life).use { h ->
+                val initial = writer.active!!.viewport
+                val pt = initial.screen(card.frame.center)
+                h.event(4000,ACTION_DOWN,false,pt.x to pt.y)
+                h.event(4020,ACTION_UP,false,pt.x to pt.y)
+                await()
+                assertSame(reopened,space.current)
+                assertEquals(2,reopened.index)
+                h.advance(350)
+                assertEquals(initial,writer.active!!.viewport)
+                assertTrue(h.current.previews.isEmpty())
+            }
+            model.action { space.openCard(dao.link(card.excerptId)!!,target) }
+            await()
+            assertSame(writer,space.current)
+            assertEquals(card,writer.active!!.selectedBox())
             reopened.deletePage()
             await()
             space.follow(writer,card)

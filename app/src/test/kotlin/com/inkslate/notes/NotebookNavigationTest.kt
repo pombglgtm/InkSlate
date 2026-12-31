@@ -17,7 +17,6 @@ import androidx.lifecycle.ViewModelStore
 import androidx.room.withTransaction
 import com.inkslate.canvas.*
 import com.inkslate.pdf.PdfNight
-import com.inkslate.pdf.PdfPatch
 import com.inkslate.pdf.PdfQuality
 import com.inkslate.pdf.PdfTiles
 import com.inkslate.pdf.PdfTileKey
@@ -122,7 +121,7 @@ class NotebookNavigationTest {
         return requireNotNull(model.pdf).tiles
     }
 
-    // Real worker threads can post the debounce *after* the current Looper turn.
+    // Real workers can post completed tiles after the current Looper turn.
     private fun InkViewHarness.awaitRender(condition: () -> Boolean) {
         var ticks = 0
         var next = System.nanoTime()
@@ -140,6 +139,7 @@ class NotebookNavigationTest {
     @Config(shadows = [SoftwarePdf::class, SoftwarePage::class])
     fun changingQualityReplacesTheVisibleFrameWithoutLosingPreviewOrMovingInk() {
         val pdf = reopenOnTablet()
+        val backend = pdf.software()
         val pane = write()
         InkViewHarness(model).use { h ->
             val painter = h.current.painter
@@ -150,20 +150,30 @@ class NotebookNavigationTest {
             val preview = requireNotNull(pdf.peek(base))
             val revisions = model.revision
             for (level in listOf(PdfQuality.ULTRA, PdfQuality.STANDARD, PdfQuality.HIGH, PdfQuality.ULTRA)) {
-                val old = main().keys.filterIsInstance<PdfPatch>()
+                val old = main().keys.filterNot { it.preview }
                 assertTrue(old.isNotEmpty())
                 h.awaitRender { old.all { pdf.peek(it) != null } }
                 val retained = requireNotNull(pdf.peek(old.first()))
                 val count = h.current.frames.size
                 h.current.present()
-                model.settings.changeQuality(level)
-                h.view.update(model.revision, model.dark)
-                assertEquals(0, pdf.cached("detail"))
-                assertTrue(old.none { pdf.peek(it) != null })
-                assertFalse(retained.isRecycled)
-                assertSame(preview, pdf.peek(base))
-                val next = main().keys.filterIsInstance<PdfPatch>()
-                assertTrue(next.isNotEmpty() && next.all { it.quality == level && it.generation > old.first().generation })
+                // New tiles stream immediately. Hold the next allocation at
+                // the native boundary while checking retirement of the old level.
+                val resume = CountDownLatch(1)
+                backend.beforeRender = { _,_,_ -> check(resume.await(5,TimeUnit.SECONDS)) }
+                try {
+                    model.settings.changeQuality(level)
+                    h.view.update(model.revision, model.dark)
+                    assertEquals(0, pdf.cached("detail"))
+                    assertTrue(old.none { pdf.peek(it) != null })
+                    assertFalse(retained.isRecycled)
+                    assertSame(preview, pdf.peek(base))
+                } finally {
+                    resume.countDown()
+                    backend.beforeRender = null
+                }
+                val next = main().keys.filterNot { it.preview }
+                assertTrue(next.isNotEmpty() && next.all { it.generation > old.first().generation })
+                main().checkSampleDensity(level)
                 h.advance()
                 assertTrue(h.current.frames.size > count)
                 assertSame(painter.frame, h.current.frames.last())
@@ -200,7 +210,8 @@ class NotebookNavigationTest {
             model.settings.changeQuality(PdfQuality.STANDARD)
             h.view.update(model.revision, model.dark)
             h.awaitRender { visible().all { pdf.peek(it) != null } }
-            assertTrue(visible().any { it is PdfPatch && it.quality == PdfQuality.STANDARD })
+            val restored = h.current.painter.frame.sheets.first { sheet -> sheet.keys.any { !it.preview } }
+            restored.checkSampleDensity(PdfQuality.STANDARD)
             assertFalse(h.current.released)
         }
     }
@@ -1009,7 +1020,7 @@ class NotebookNavigationTest {
             val output = h.current
             val old = output.tickets.last()
             val keys = output.painter.frame.sheets.flatMap { it.keys }
-            assertTrue(keys.any { it is PdfPatch })
+            assertTrue(keys.any { !it.preview })
             h.awaitRender { keys.all { pdf.peek(it) != null } }
             h.advance(20)
             assertEquals(old,output.tickets.last())
@@ -1059,12 +1070,17 @@ class NotebookNavigationTest {
             println("INK_READ anchor=5 order=$order")
             assertEquals(page.keys.size,order.takeWhile { it==5 }.size)
             assertEquals(listOf(6,4,7,3),order.drop(page.keys.size))
-            seen.clear()
+            val cachedSizes = setOf(current.width to current.height,next.width to next.height)
+            assertTrue(cachedSizes.all { (w,h) -> maxOf(w,h)>516 })
+            val previewCalls = java.util.concurrent.CopyOnWriteArrayList<Int>()
+            backend.beforeRender = { page,image,_ ->
+                if (image.width to image.height in cachedSizes) previewCalls.add(page)
+            }
             jump(6)
             assertSame(next,pdf.peek(h.current.painter.frame.sheets.single().keys.first()))
             jump(5)
             assertSame(current,pdf.peek(h.current.painter.frame.sheets.single().keys.first()))
-            assertTrue("no rendering on cached fast jumps: $seen",seen.isEmpty())
+            assertTrue("no preview redraw on either cached page: $previewCalls",previewCalls.none { it==5 || it==6 })
         }
     }
 
@@ -1122,13 +1138,48 @@ class NotebookNavigationTest {
                 val previews=visible().filter { it.preview }
                 val crops=visible().filterNot { it.preview }
                 assertEquals(listOf(5,6),previews.map { it.page })
-                assertEquals(listOf(5,6),calls.toList())
-                assertTrue(crops.isNotEmpty() && crops.none { pdf.peek(it)!=null })
+                assertEquals(listOf(5,6),calls.take(2))
+                assertTrue(crops.isNotEmpty())
+                h.awaitRender { crops.all { pdf.peek(it)!=null } }
+                assertTrue(calls.size>=2+crops.size)
                 assertTrue(h.current.previews.isEmpty())
-                println("INK_MOVE offsets=${positions.size} native=$calls newFrames=${h.current.frames.size-before} cropsWhileMoving=0")
+                println("INK_MOVE offsets=${positions.size} native=$calls newFrames=${h.current.frames.size-before} cropsWhileMoving=${crops.size}")
                 h.event(2260,ACTION_UP,false,300f to (655f-29*3.375f))
                 h.awaitRender { crops.all { pdf.peek(it)!=null } }
             } finally { gate.countDown() }
         }
     }
+
+    @Test @Config(shadows=[SoftwarePdf::class,SoftwarePage::class])
+    fun pdfFingerDoubleTapUsesRealAnimationPostsAndRestoresWithoutLosingStoredInk() {
+        val pdf = reopenOnTablet()
+        val original = write()
+        InkViewHarness(model,lifecycle=model.life).use { h ->
+            val initial = original.viewport
+            val scene = original.scene
+            val point = Vec2(346f,428f)
+            fun double(t: Long) {
+                for (at in listOf(t,t+151)) {
+                    h.event(at,ACTION_DOWN,false,point.x to point.y)
+                    h.event(at+21,ACTION_UP,false,point.x to point.y)
+                }
+                h.advance(350)
+                h.current.present()
+                h.advance(18)
+            }
+            double(1000)
+            assertEquals(2.2f,original.viewport.scale/initial.scale,.001f)
+            assertTrue((initial.world(point)-original.viewport.world(point)).length()<.01f)
+            val frame = h.current.painter.frame
+            val keys = frame.sheets.first().keys.filterNot { it.preview }
+            assertTrue(keys.isNotEmpty())
+            h.awaitRender { keys.all { pdf.peek(it)!=null } }
+            double(1700)
+            assertEquals(initial,original.viewport)
+            assertSame(scene,original.scene)
+            assertTrue(h.current.previews.isEmpty())
+            assertEquals(0,model.completedJumps)
+        }
+    }
+
 }

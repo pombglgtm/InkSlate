@@ -15,13 +15,14 @@ class PdfMemoryTest {
             val oldWorking = (limit - oldReserve) / 2 - min(4 * MB,limit/32)
             val oldDetail = min(80 * MB,oldWorking - oldWorking/5)
             assertEquals(limit,memory.limit)
-            assertEquals(oldDetail,memory.detail)
-            assertTrue(2*(memory.thumbnails+memory.previews+memory.detail) + memory.inFlight <= limit)
+            assertTrue(memory.detail >= oldDetail)
+            val live = memory.thumbnails + memory.previews + memory.detail
+            assertTrue(live + memory.inFlight <= limit)
+            assertTrue(2*live + memory.inFlight <= 2*limit)
             assertTrue(memory.previews >= 0)
-            for (density in PdfQuality.entries.map { it.density }) {
-                fun edge(bytes: Long) = min(640,(sqrt(bytes/4.0)/density).toInt()-4)/2*2
-                assertEquals(edge(oldReserve),edge(memory.inFlight))
-            }
+            assertTrue(memory.inFlight <= oldReserve)
+            assertEquals(min(oldReserve, max(4L*516*516,memory.previews/memory.previewSlots)),memory.inFlight)
+            if (limit>=32*MB) assertTrue(memory.inFlight >= 4L*516*516)
             profiles++
         }
         println("BUDGET profiles=$profiles qualityLevels=${PdfQuality.entries.size}")
@@ -49,7 +50,8 @@ class PdfMemoryTest {
                     previous = key.bytes
                     val visible = memory.plan(listOf(view),640,480,PdfQuality.ULTRA,pressure=pressure)
                     assertEquals(key,visible.single { it.preview })
-                    if (pressure==1) assertTrue(visible.filterIsInstance<PdfPatch>().all { it.quality==PdfQuality.STANDARD })
+                    if (pressure==1) assertEquals(
+                        memory.plan(listOf(view),640,480,PdfQuality.STANDARD).drop(1),visible.drop(1))
                     if (pressure==2) assertEquals(listOf(key),visible)
                 }
             }

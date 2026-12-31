@@ -2,7 +2,6 @@ package com.inkslate.notes
 
 import com.inkslate.pdf.PdfTileKey
 import com.inkslate.pdf.PdfMemory
-import com.inkslate.pdf.PdfPatch
 import com.inkslate.pdf.PdfQuality
 import com.inkslate.pdf.PdfViewport
 import com.inkslate.canvas.Vec2
@@ -14,70 +13,79 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TileRequestsTest {
-    // Debounce, cancellation during the delay and failure retry refer to precise crops.
-    // A whole-page preview is now intentionally submitted on the first input sample.
+    // Small viewport gives exactly one real detail tile for lifecycle tests.
     private val heap = PdfMemory(256,256L shl 20)
     private fun keys(page: Int) = heap.plan(listOf(
-        PdfViewport(page,595f,842f,ViewportTransform(2f))),400,300,PdfQuality.HIGH)
-        .filterIsInstance<PdfPatch>()
+        PdfViewport(page,595f,842f,ViewportTransform(2f))),150,120,PdfQuality.HIGH)
+        .filterNot { it.preview }
 
     @Test fun thirtyFloatingOffsetsKeepOnePreviewAndPaintBeforeScrollingStops() = runTest {
         val memory = PdfMemory(256,256L shl 20)
         val starts = mutableListOf<Long>()
         var cancelled = 0
         val paints = mutableListOf<Long>()
-        val detail = mutableListOf<Pair<Long,Float>>()
+        val detail = mutableListOf<Pair<Long,List<PdfTileKey>>>()
+        var last = emptyList<PdfTileKey>()
         val requests = TileRequests<String>(StandardTestDispatcher(testScheduler),{ _,keys,ready ->
             if (keys.all { it.preview }) {
                 starts += currentTime
                 try { delay(120) }
                 catch (e: CancellationException) { cancelled++; throw e }
             } else {
-                val first = keys.first() as PdfPatch
-                detail += currentTime to first.view.transform.offset.y
+                detail += currentTime to keys
             }
             ready()
         },{ paints += currentTime },{ _,e -> throw e })
         requests.use {
             repeat(30) { i ->
                 val tr = ViewportTransform(3f,Vec2(-24f,-i*.375f))
-                requests.submit("pdf",memory.plan(listOf(PdfViewport(11,595f,842f,tr)),900,1440,PdfQuality.HIGH))
+                last = memory.plan(listOf(PdfViewport(11,595f,842f,tr)),900,1440,PdfQuality.HIGH)
+                requests.submit("pdf",last)
                 advanceTimeBy(8)
             }
             val onMove = paints.toList()
-            assertTrue(detail.isEmpty())
+            assertTrue(detail.isNotEmpty())
             advanceUntilIdle()
-            println("SCROLL moves=30 starts=${starts.size} cancelled=$cancelled onMove=$onMove paints=$paints detail=$detail")
+            println("SCROLL moves=30 starts=${starts.size} cancelled=$cancelled onMove=$onMove paints=$paints detailStarts=${detail.map { it.first }}")
             assertEquals(listOf(0L),starts)
             assertEquals(0,cancelled)
-            assertEquals(listOf(120L),onMove)
-            assertEquals(-29*.375f,detail.single().second,0f)
-            assertTrue(detail.single().first-29*8 in 60L..90L)
+            assertEquals(120L,onMove.first())
+            assertEquals(last.drop(1),detail.last().second)
+            assertEquals(120L,detail.first().first)
+            assertTrue(detail.all { it.first<=29*8 })
         }
     }
 
     @Test fun fastPansPaintPreviewsAndOnlyTheFinalPreciseCropIsRendered() = runTest {
         val memory = PdfMemory(512, 512L shl 20)
-        val precise = mutableListOf<Float>()
+        val precise = mutableListOf<Set<PdfTileKey>>()
+        val all = mutableSetOf<PdfTileKey>()
+        var final = emptySet<PdfTileKey>()
         var previews = 0
         val requests = TileRequests<String>(StandardTestDispatcher(testScheduler), { _, tiles, ready ->
             if (tiles.all { it.preview }) previews++
             else {
-                assertTrue(tiles.all { it is PdfPatch })
-                precise.add((tiles.first() as PdfPatch).view.transform.offset.x)
+                assertTrue(tiles.all { !it.preview })
+                precise.add(tiles.toSet())
+                all.addAll(tiles)
             }
             ready()
         }, {}, { _, e -> throw e })
         requests.use {
             repeat(240) { i ->
                 val view = PdfViewport(2,595f,842f,ViewportTransform(8f,Vec2(-i*.375f,-82.25f)))
-                requests.submit("doc",memory.plan(listOf(view),2800,1800,PdfQuality.HIGH))
+                val plan = memory.plan(listOf(view),2800,1800,PdfQuality.HIGH)
+                final = plan.drop(1).toSet()
+                requests.submit("doc",plan)
                 advanceTimeBy(8)
             }
-            assertTrue(previews > 0)
-            assertTrue(precise.isEmpty())
+            assertEquals(1,previews)
+            assertTrue(precise.isNotEmpty())
+            assertEquals(final,precise.last())
+            val count = precise.size
             advanceUntilIdle()
-            assertEquals(listOf(-239*.375f),precise)
+            assertEquals(count,precise.size)
+            assertTrue("only one newly exposed column",all.size<=final.size+final.map { it.y }.distinct().size)
         }
     }
 
@@ -113,7 +121,7 @@ class TileRequestsTest {
             repeat(2000) { i -> requests.submit("doc", keys(i)) }
             runCurrent()
             advanceTimeBy(12)
-            assertTrue(loaded.isEmpty())
+            assertEquals(listOf(1999),loaded)
             advanceUntilIdle()
             assertEquals(listOf(1999), loaded)
             assertEquals(listOf("doc"), displayed)
@@ -135,7 +143,7 @@ class TileRequestsTest {
         advanceUntilIdle()
         requests.submit("new", keys(1))
         runCurrent()
-        assertEquals(listOf("begin old", "stop old"), events)
+        assertEquals(listOf("begin old", "stop old", "begin new"), events)
         callbacks.first()()
         advanceUntilIdle()
         callbacks.last()()
@@ -158,8 +166,8 @@ class TileRequestsTest {
         }, { result.add(it) }, { _, e -> result.add(e.javaClass.simpleName) })
         requests.use {
             requests.submit("old", keys(5))
-            runCurrent()
             requests.clear()
+            runCurrent()
             advanceUntilIdle()
             for (page in 0..2) {
                 requests.submit("current", keys(page))
@@ -191,6 +199,11 @@ class TileRequestsTest {
         callbacks.first()()
         runCurrent()
         assertEquals(listOf("doc"),paints)
+        // Removing the first page alone keeps the second page's worker alive.
+        assertEquals(1,callbacks.size)
+        requests.submit("doc",listOf(current))
+        runCurrent()
+        assertEquals(2,callbacks.size)
         requests.submit("doc",listOf(next),generation=1)
         runCurrent()
         callbacks.first()()
@@ -213,7 +226,8 @@ class TileRequestsTest {
 
     @Test fun settlementWaitsForVisiblePagesThenDetailsBeforeReadingNeighbours() = runTest {
         val events = mutableListOf<Pair<Long,String>>()
-        val a = PdfTileKey(11,600,840,0,0,true)
+        val a = heap.plan(listOf(PdfViewport(11,595f,842f,ViewportTransform(2f))),
+            320,240,PdfQuality.STANDARD).single { it.preview }
         val more = listOf(12,10,13,9).map { a.copy(page=it) }
         TileRequests<String>(StandardTestDispatcher(testScheduler),{ _,batch,ready ->
             when (batch) {
@@ -230,15 +244,19 @@ class TileRequestsTest {
             advanceUntilIdle()
             assertEquals(listOf(0L to "visible",112L to "sharp",132L to "read"),events)
             events.clear()
-            // Even coarse/preview-only plans must not start background work during a pan.
+            // Once P1 and P2 are ready, P3 need not wait for a timer. Changes
+            // to floating-point offsets alone cannot restart this identical plan.
             repeat(30) { i ->
-                requests.submit("doc",listOf(a),more,ViewportTransform(2f,Vec2(0f,-i*.125f)))
+                val tr = ViewportTransform(2f,Vec2(0f,-i*.125f))
+                val stable = heap.plan(listOf(PdfViewport(11,595f,842f,tr)),320,240,PdfQuality.STANDARD)
+                    .single { it.preview }
+                assertEquals(a,stable)
+                requests.submit("doc",listOf(stable),more)
                 advanceTimeBy(8)
             }
-            assertTrue(events.isEmpty())
+            assertEquals(listOf(132L to "read"),events)
             advanceUntilIdle()
-            assertEquals("read",events.single().second)
-            assertTrue(events.single().first-132-29*8 in 60L..90L)
+            assertEquals(1,events.size)
         }
     }
 

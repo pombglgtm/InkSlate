@@ -46,15 +46,22 @@ class PlanTest {
     }
 
     @Test fun visibleTileEdgesAndBudget() {
-        fun region(b: Bounds, cap: Int = 20) = tiles(7, 600f, 800f, b, 2f, 800, cap)
-        assertTrue(region(Bounds(600f, 0f, 650f, 30f)).isEmpty())
-        assertEquals(listOf(PdfTileKey(7, 1200, 1600, 512, 0, false)),
-            region(Bounds(256f, 0f, 512f, 256f)).drop(1))
-        val edge = region(Bounds(511f, 760f, 960f, 880f)).last()
-        assertEquals(176, edge.width)
-        assertEquals(64, edge.height)
-        assertEquals(1, region(Bounds(0f, 0f, 600f, 800f), 1).size)
-        assertTrue(tiles(0, 100000f, 100000f, Bounds(0f, 0f, 100000f, 100000f), 12f, 1024, 8).size <= 9)
+        val memory = PdfMemory(256,Long.MAX_VALUE)
+        fun region(x: Float, y: Float, budget: Long = memory.available) = memory.layout(listOf(
+            PdfViewport(7,600f,800f,ViewportTransform(2f,Vec2(-x,-y)))),400,400,
+            PdfQuality.STANDARD,0,0,budget,null).visible
+        assertTrue(region(1200f,0f).isEmpty())
+        assertEquals(listOf(PdfTileKey(7,1392,1856,512,0,false)),region(450f,0f).drop(1))
+        val edge = region(900f,1400f).last()
+        assertEquals(368,edge.contentWidth)
+        assertEquals(320,edge.contentHeight)
+        assertEquals(370,edge.width)
+        assertEquals(322,edge.height)
+        assertEquals(1,region(0f,0f,1).size)
+        val huge = PdfViewport(0,100000f,100000f,ViewportTransform(12f))
+        val keys = memory.layout(listOf(huge),1200000,1200000,PdfQuality.ULTRA,0,0,8*MB,null).visible
+        assertTrue(keys.size <= 9)
+        assertTrue(keys.drop(1).sumOf { it.bytes } <= 8*MB)
     }
 
     @Test fun substitutePrefersTheMostRecentMatchWithoutChangingEvictionOrder() {

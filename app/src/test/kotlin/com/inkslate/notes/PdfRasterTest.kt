@@ -30,7 +30,7 @@ class PdfRasterTest {
     private val window = Vec2(2800f, 1800f)
     private val fit = PageLayout(window, paper, 24f, true, 0).fit(0)
 
-    private fun chart(name: String, neighbours: Int = 0): File {
+    private fun chart(name: String, neighbours: Int = 0, mark: Float = 220f): File {
         val file = File(dir, name)
         PDDocument().use { pdf ->
             repeat(neighbours) { pdf.addPage(PDPage(PDRectangle(paper.x,paper.y))) }
@@ -47,7 +47,7 @@ class PdfRasterTest {
                 it.addRect(299f, 0f, 1.5f, paper.y)
                 it.fill()
                 it.setNonStrokingColor(1f, 0f, 0f)
-                it.addRect(218f, 756f, 4f, 4f)
+                it.addRect(mark-2f, 756f, 4f, 4f)
                 it.fill()
             }
             repeat(neighbours) { pdf.addPage(PDPage(PDRectangle(paper.x,paper.y))) }
@@ -96,15 +96,19 @@ class PdfRasterTest {
                     assertEquals(key.height,bitmap.height)
                     assertEquals(key.bytes,bitmap.allocationByteCount.toLong())
                     largest = maxOf(largest,bitmap.allocationByteCount)
-                    if (key is PdfPatch) {
+                    if (!key.preview) {
                         val v = FloatArray(9)
                         matrix.getValues(v)
-                        val d = key.destination
-                        val tr = key.view.transform
-                        assertEquals(2f,v[0]/tr.scale,.000001f)
-                        assertEquals(2f,v[4]/tr.scale,.000001f)
-                        assertEquals(tr.offset.x,d.left + v[2]/2,.001f)
-                        assertEquals(tr.offset.y,d.top + v[5]/2,.001f)
+                        val view = views.first { it.page == page }
+                        val d = key.destination(view)
+                        val tr = view.transform
+                        assertEquals(key.fullWidth/view.width,v[0],.000001f)
+                        assertEquals(key.fullHeight/view.height,v[4],.000001f)
+                        assertTrue(v[0]/tr.scale>=2f && v[4]/tr.scale>=2f)
+                        assertEquals((key.padLeft-key.x).toFloat(),v[2],0f)
+                        assertEquals((key.padTop-key.y).toFloat(),v[5],0f)
+                        assertEquals(tr.offset.x,d.l+(v[2]-key.padLeft)*tr.scale/v[0],.002f)
+                        assertEquals(tr.offset.y,d.t+(v[5]-key.padTop)*tr.scale/v[4],.002f)
                         matrices += listOf(reading.id,page,bitmap.width,bitmap.height,v[0],v[4],v[2],v[5],
                             bitmap.allocationByteCount).joinToString(",")
                     }
@@ -114,8 +118,10 @@ class PdfRasterTest {
                     pdf.load(keys.filterNot { it.preview }) {}
                 }
                 assertFalse(pending.hasNext())
-                assertEquals("one open per page per phase", missing.distinctBy { it.page to it.preview }.size,
-                    handle.openings-opened)
+                val runs = keys.filterIndexed { i,k -> i==0 || keys[i-1].page!=k.page || keys[i-1].preview!=k.preview }
+                assertEquals("one open per uncached centre-ordered run",
+                    runs.indices.count { i -> keys.subList(keys.indexOf(runs[i]),
+                        runs.getOrNull(i+1)?.let(keys::indexOf) ?: keys.size).any { it in missing } },handle.openings-opened)
                 assertTrue("neighbours must never displace a required block",keys.all { pdf.peek(it) != null })
                 assertTrue(pdf.cached("previews") <= memory.previews)
                 assertTrue(pdf.cached("detail") <= memory.detail)
@@ -132,7 +138,7 @@ class PdfRasterTest {
         File(dir,"matrices.csv").writeText(matrices.joinToString("\n"))
     }
 
-    private fun verifyScrollFrame(pdf: PdfTiles, reading: Reading, keys: List<PdfRasterKey>) {
+    private fun verifyScrollFrame(pdf: PdfTiles, reading: Reading, keys: List<PdfTileKey>) {
         val w = reading.window.x.toInt()
         val h = reading.window.y.toInt()
         val output = Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
@@ -147,10 +153,12 @@ class PdfRasterTest {
         val line = reading.main.tr.screen(Vec2(299.75f,102.25f))
         assertEquals(Color.BLACK,output.getPixel(line.x.toInt(),line.y.toInt()))
         for (page in reading.pages) {
-            val bounds = keys.filterIsInstance<PdfPatch>().filter { it.page == page.index }
-            val y = (bounds.first().clip.top + bounds.last().clip.bottom) / 2
+            val bounds = keys.filterNot { it.preview }.filter { it.page == page.index }
+            val view = PdfViewport(page.index,page.paper.x,page.paper.y,page.tr)
+            val coverage = bounds.map { it.owned(view,reading.window) }
+            val y = (coverage.minOf { it.top } + coverage.maxOf { it.bottom }) / 2
             assertEquals(if (page.index == 2) Color.BLACK else Color.WHITE, output.getPixel(line.x.toInt(),y))
-            if (page.index < 2) assertEquals(0xffe4eaed.toInt(),output.getPixel(w/2,bounds.last().clip.bottom+5))
+            if (page.index < 2) assertEquals(0xffe4eaed.toInt(),output.getPixel(w/2,coverage.maxOf { it.bottom }+5))
         }
         File(dir,"screen-${reading.id}.png").outputStream().use { output.compress(Bitmap.CompressFormat.PNG,100,it) }
     }
@@ -196,7 +204,7 @@ class PdfRasterTest {
     @Test fun cancellingBetweenBlocksClosesTheSingleOpenPageAndLeavesTheQueueUsable() = runBlocking {
         PdfTiles(chart("cancel.pdf"),memory).use { pdf ->
             val backend = pdf.software()
-            val detail = keys(pdf).filterIsInstance<PdfPatch>()
+            val detail = keys(pdf).filterNot { it.preview }
             assertTrue(detail.size > 10)
             var renders = 0
             backend.beforeRender = { _, _, _ -> renders++ }
@@ -221,7 +229,7 @@ class PdfRasterTest {
         val pdf = PdfTiles(chart("late.pdf"),memory)
         val backend = pdf.software()
         fun narrow(x: Float) = keys(pdf,ViewportTransform(3f,Vec2(x,0f)),Vec2(400f,350f))
-        suspend fun interrupted(keys: List<PdfRasterKey>, change: () -> Unit) {
+        suspend fun interrupted(keys: List<PdfTileKey>, change: () -> Unit) {
             val started = CountDownLatch(1)
             val release = CountDownLatch(1)
             backend.beforeRender = { _,_,_ ->
@@ -251,8 +259,9 @@ class PdfRasterTest {
                 pdf.setQuality(PdfQuality.STANDARD)
                 assertNotEquals(old,narrow(0f))
             }
-            interrupted(narrow(0f)) { narrow(-20.125f) }
-            interrupted(narrow(-20.125f)) { pdf.close() }
+            // Retire the entire grid (including its ring), not just the floating-point origin.
+            interrupted(narrow(0f)) { narrow(-1210.125f) }
+            interrupted(narrow(-1210.125f)) { pdf.close() }
             withTimeout(5000) { while (!backend.closed) delay(5) }
             assertTrue(narrow(0f).isEmpty())
             assertFalse(held.isRecycled)
@@ -262,11 +271,15 @@ class PdfRasterTest {
     }
 
     @Test fun realInkAndHighlightedTextAlignAcrossAnOddSeamInBothThemesAndExportInOriginalColor() {
-        val source = chart("registered.pdf")
+        // Place the registration mark on an actual page-grid boundary.
+        val grid = memory.plan(listOf(PdfViewport(0,paper.x,paper.y,ViewportTransform(8f))),
+            1281,901,PdfQuality.HIGH).first { !it.preview }
+        val mark = (grid.fullWidth*220f/paper.x/512).roundToInt()*512*paper.x/grid.fullWidth
+        val source = chart("registered.pdf",mark=mark)
         val original = source.readBytes()
         val size = Vec2(1281f,901f)
-        val tr = ViewportTransform(8f,Vec2(-1119.625f,-165.375f))
-        val center = tr.screen(Vec2(220f,84f)) // (640.375, 506.625), astride a block boundary.
+        val tr = ViewportTransform(8f,Vec2(640.375f-8f*mark,-165.375f))
+        val center = tr.screen(Vec2(mark,84f)) // (640.375, 506.625), astride a block boundary.
         val pane = DocumentPaneSession("d",PageScene("p",paper.x,paper.y))
         val blue = 0xff154ad8.toInt()
         fun ink(pen: Preset, vararg points: Vec2) {
@@ -279,7 +292,8 @@ class PdfRasterTest {
         PdfTiles(source,memory).use { pdf ->
             val keys = keys(pdf,tr,size)
             runBlocking { pdf.load(keys) {} }
-            assertTrue(keys.filterIsInstance<PdfPatch>().any { it.clip.left == 640 })
+            val viewport = PdfViewport(0,paper.x,paper.y,tr)
+            assertTrue(keys.filterNot { it.preview }.any { it.owned(viewport,size).left == 640 })
             val originals = keys.map { checkNotNull(pdf.peek(it)) to pdf.peek(it)!!.generationId }
             val renderer = InkRenderer(failed = { _, e -> throw e })
             fun draw(dark: Boolean, name: String): Bitmap {
@@ -309,7 +323,7 @@ class PdfRasterTest {
             val plain = draw(false,"paper")
             val dim = draw(true,"paper-dark")
             assertTrue(Color.red(dim.getPixel(20,20)) < Color.red(plain.getPixel(20,20)))
-            ink(Preset(BrushType.BALLPOINT,blue,2f),Vec2(220f,84f))
+            ink(Preset(BrushType.BALLPOINT,blue,2f),Vec2(mark,84f))
             ink(Preset(BrushType.HIGHLIGHTER,Color.YELLOW,10f),Vec2(190f,38f),Vec2(292f,38f))
             val light = draw(false,"ink")
             val dark = draw(true,"ink-dark")
@@ -362,7 +376,7 @@ class PdfRasterTest {
         }
         val image = BitmapFactory.decodeFile(png.absolutePath)
         assertEquals(Color.WHITE,image.getPixel(8,8))
-        assertEquals(blue,image.getPixel((220*image.width/paper.x).toInt(),(84*image.height/paper.y).toInt()))
+        assertEquals(blue,image.getPixel((mark*image.width/paper.x).toInt(),(84*image.height/paper.y).toInt()))
         File(dir,"ink-alignment.csv").writeText(log.joinToString("\n"))
     }
 
@@ -384,12 +398,17 @@ class PdfRasterTest {
                 File(dir,"$quality.png").outputStream().use { output.compress(Bitmap.CompressFormat.PNG,100,it) }
                 val mark = fit.screen(Vec2(220f,84f))
                 assertEquals(Color.RED,output.getPixel(mark.x.toInt(),mark.y.toInt()))
-                val blocks = keys.filterIsInstance<PdfPatch>()
+                val blocks = keys.filterNot { it.preview }
                 assertEquals(blocks.size,target.draws.size)
                 for ((i, patch) in blocks.withIndex()) {
-                    val d = patch.destination
-                    assertEquals(listOf(patch.width,patch.height,d.left,d.top,d.right,d.bottom,
-                        quality != PdfQuality.STANDARD).joinToString(","), target.draws[i])
+                    val d = patch.destination(PdfViewport(0,paper.x,paper.y,fit))
+                    val dx = (d.r-d.l)/patch.contentWidth
+                    val dy = (d.b-d.t)/patch.contentHeight
+                    val l = d.l-patch.padLeft*dx
+                    val t = d.t-patch.padTop*dy
+                    val r = d.r+(patch.width-patch.padLeft-patch.contentWidth)*dx
+                    val b = d.b+(patch.height-patch.padTop-patch.contentHeight)*dy
+                    assertEquals(listOf(patch.width,patch.height,l,t,r,b,true).joinToString(","),target.draws[i])
                 }
                 // Solid horizontal and vertical rules must cross every interior seam.
                 for (x in 30 until 2770) assertEquals(Color.BLACK,output.getPixel(x,fit.screen(Vec2(0f,102.25f)).y.toInt()))
@@ -402,35 +421,49 @@ class PdfRasterTest {
         val size = Vec2(1281f,405f)
         val results = mutableListOf("quality,x0,x1,y0,y1,contrast,maxDelta")
         val pane = DocumentPaneSession("rules",PageScene("p",paper.x,paper.y))
-        PdfTiles(chart("fine.pdf"),memory).use { pdf ->
-            fun draw(shift: Int): Bitmap {
-                val tr = ViewportTransform(4.25f,Vec2(-360.375f+shift,-144.625f))
+        val source = chart("fine.pdf")
+        val tr = ViewportTransform(4.25f,Vec2(-360.375f,-144.625f))
+        val view = PdfViewport(0,paper.x,paper.y,tr)
+        PdfTiles(source,memory).use { pdf ->
+            for (quality in PdfQuality.entries) {
+                pdf.setQuality(quality)
                 val keys = keys(pdf,tr,size)
-                assertTrue(keys.filterIsInstance<PdfPatch>().any { it.clip.left == 640 })
+                val right = keys.first { !it.preview && it.destination(view).let { d ->
+                    d.l in 500f..710f && d.t <= 95 && d.b >= 124
+                } }
+                val cx = right.destination(view).l.roundToInt()
                 runBlocking { pdf.load(keys) {} }
-                val output = Bitmap.createBitmap(1281,405,Bitmap.Config.ARGB_8888)
+                val seam = Bitmap.createBitmap(1281,405,Bitmap.Config.ARGB_8888)
                 val renderer = InkRenderer(failed = { _, e -> throw e })
                 renderer.frame = Frame(listOf(Sheet(pane,tr,paper.x,paper.y,PageTemplate.BLANK,null,false,
                     pdf,keys)),false,1)
-                renderer.onDrawMultiBufferedLayer(Canvas(output),1281,405,emptyList())
-                return output
-            }
-            for (quality in PdfQuality.entries) {
-                pdf.setQuality(quality)
-                // An even integer translation keeps the sampling phase identical at 3:2.
-                val seam = draw(0)
-                val interior = draw(32)
+                renderer.onDrawMultiBufferedLayer(Canvas(seam),1281,405,emptyList())
+                // Independent single-region reference: render the same 512px boundary
+                // through the middle of a 1024px bitmap at exactly the same page scale.
+                val reference = Bitmap.createBitmap(1024,512,Bitmap.Config.ARGB_8888)
+                reference.eraseColor(Color.WHITE)
+                PDDocument.load(source).use { book ->
+                    val page = Canvas(reference)
+                    page.translate(512f-right.x,-right.y.toFloat())
+                    page.scale(right.fullWidth/paper.x,right.fullHeight/paper.y)
+                    com.tom_roush.pdfbox.rendering.PDFRenderer(book).renderPageToGraphics(0,
+                        Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE },page)
+                }
+                val interior = Bitmap.createBitmap(1281,405,Bitmap.Config.ARGB_8888)
+                val a = right.copy(x=right.x-512).destination(view)
+                val b = right.destination(view)
+                Canvas(interior).drawBitmap(reference,null,RectF(a.l,a.t,b.r,b.b),Paint(Paint.FILTER_BITMAP_FLAG))
                 var delta = 0
                 var light = 0
                 var dark = 255
-                for (y in 95..124) for (x in 624..656) {
-                    val a = Color.red(seam.getPixel(x,y))
-                    val b = Color.red(interior.getPixel(x+32,y))
-                    light = maxOf(light,a)
-                    dark = minOf(dark,a)
-                    delta = maxOf(delta,kotlin.math.abs(a-b))
+                for (y in 95..124) for (x in cx-16..cx+16) {
+                    val sample = Color.red(seam.getPixel(x,y))
+                    val expected = Color.red(interior.getPixel(x,y))
+                    light = maxOf(light,sample)
+                    dark = minOf(dark,sample)
+                    delta = maxOf(delta,kotlin.math.abs(sample-expected))
                 }
-                results += listOf(quality,624,656,95,124,light-dark,delta).joinToString(",")
+                results += listOf(quality,cx-16,cx+16,95,124,light-dark,delta).joinToString(",")
                 assertTrue("missing fine lines at $quality",light-dark > 100)
                 assertTrue("seam delta at $quality = $delta",delta <= 3)
             }

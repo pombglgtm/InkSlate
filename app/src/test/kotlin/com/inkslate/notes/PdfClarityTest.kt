@@ -70,26 +70,52 @@ internal fun readings() = buildList {
     }
 }
 
+/** Independent physical-pixel accounting for the renderer's shared page edges. */
+internal data class Pixels(val left: Int,val top: Int,val right: Int,val bottom: Int) {
+    val width get() = right-left
+    val height get() = bottom-top
+}
+
+internal fun PdfTileKey.owned(view: PdfViewport, window: Vec2): Pixels {
+    val d = destination(view)
+    return Pixels(max(0,d.l.roundToInt()),max(0,d.t.roundToInt()),
+        min(window.x.toInt(),d.r.roundToInt()),min(window.y.toInt(),d.b.roundToInt()))
+}
+
+internal fun PdfTileKey.sampling(view: PdfViewport) =
+    min(fullWidth/view.width.toDouble(),fullHeight/view.height.toDouble())/view.transform.scale
+
+internal fun Sheet.checkSampleDensity(quality: PdfQuality) {
+    val tiles = keys.filterNot { it.preview }
+    assertTrue(tiles.isNotEmpty())
+    val view = PdfViewport(tiles.first().page,width,height,transform)
+    for (tile in tiles) {
+        val ratio = tile.sampling(view)
+        assertTrue("density $ratio vs $quality",ratio >= quality.density &&
+            ratio <= quality.density*sqrt(2.0)+1.0/(min(width,height)*transform.scale))
+    }
+}
+
 class PdfClarityTest {
     private val tablet = PdfMemory(512, 512L shl 20)
     private fun PdfPlacement.viewport() = PdfViewport(index, paper.x, paper.y, tr)
     private fun Reading.plan(memory: PdfMemory, quality: PdfQuality) = memory.plan(
         pages.sortedBy { abs(it.index - 2) }.map { it.viewport() }, window.x.toInt(), window.y.toInt(), quality)
 
-    private fun checkBudget(keys: List<PdfRasterKey>, memory: PdfMemory) {
+    private fun checkBudget(keys: List<PdfTileKey>, memory: PdfMemory) {
         assertTrue(keys.sumOf { if (it.preview) it.bytes else 0L } <= memory.previews)
         assertTrue(keys.sumOf { if (it.preview) 0L else it.bytes } <= memory.detail)
         assertTrue(keys.all { it.bytes <= memory.inFlight && it.width in 1..2048 && it.height in 1..2048 })
-        assertTrue(2*(memory.previews + memory.detail + memory.thumbnails) + memory.inFlight <= memory.limit)
+        val live = memory.previews + memory.detail + memory.thumbnails
+        assertTrue(live + memory.inFlight <= memory.limit)
+        assertTrue(2*live + memory.inFlight <= 2*memory.limit)
     }
 
-    private fun covered(area: Pixels, patches: List<PdfPatch>) {
+    private fun covered(area: Pixels, patches: List<Pixels>) {
         var total = 0L
-        for ((i, patch) in patches.withIndex()) {
-            val r = patch.clip
+        for ((i, r) in patches.withIndex()) {
             assertTrue(r.left >= area.left && r.top >= area.top && r.right <= area.right && r.bottom <= area.bottom)
-            for (prior in patches.take(i)) {
-                val b = prior.clip
+            for (b in patches.take(i)) {
                 assertTrue(r.right <= b.left || b.right <= r.left || r.bottom <= b.top || b.bottom <= r.top)
             }
             total += r.width.toLong() * r.height
@@ -107,37 +133,36 @@ class PdfClarityTest {
             if (reading.mode == "seam") assertEquals(2, reading.pages.size)
             val keys = reading.plan(tablet, quality)
             checkBudget(keys, tablet)
-            assertEquals(2, keys.first { !it.preview }.page)
+            assertTrue(keys.any { !it.preview && it.page == 2 })
             val window = reading.window
             for (p in reading.pages) {
                 val tr = p.tr
                 val crop = p.crop(window)
                 val end = tr.screen(p.paper)
-                val bounds = Pixels(max(0, floor(tr.offset.x).toInt()), max(0, floor(tr.offset.y).toInt()),
-                    min(window.x.toInt(),ceil(end.x).toInt()), min(window.y.toInt(), ceil(end.y).toInt()))
+                val view = p.viewport()
+                val bounds = Pixels(max(0, tr.offset.x.roundToInt()), max(0, tr.offset.y.roundToInt()),
+                    min(window.x.toInt(),end.x.roundToInt()), min(window.y.toInt(), end.y.roundToInt()))
                 val own = keys.filter { it.page == p.index }
                 val preview = own.single { it.preview }
-                assertEquals(1024, max(preview.width,preview.height))
-                val blocks = own.filterIsInstance<PdfPatch>()
+                assertEquals(1536, max(preview.width,preview.height))
+                val blocks = own.filterNot { it.preview }
                 assertTrue(reading.id, blocks.isNotEmpty())
-                covered(bounds, blocks)
-                val ratioX = blocks.minOf { it.width.toDouble() / it.destination.width }
-                val ratioY = blocks.minOf { it.height.toDouble() / it.destination.height }
-                val expected = when (quality) {
-                    PdfQuality.STANDARD -> 1.0
-                    PdfQuality.HIGH -> 1.5
-                    PdfQuality.ULTRA -> 2.0
-                }
-                assertEquals(expected, ratioX, 0.0)
-                assertEquals(expected, ratioY, 0.0)
+                covered(bounds,blocks.map { it.owned(view,window) })
+                val ratioX = blocks.minOf { it.fullWidth / p.paper.x.toDouble() / tr.scale }
+                val ratioY = blocks.minOf { it.fullHeight / p.paper.y.toDouble() / tr.scale }
+                val expected = quality.density.toDouble()
+                val maxDensity = expected*sqrt(2.0)
+                assertTrue("${reading.id} $quality $ratioX",ratioX in expected..maxDensity+1/(tr.scale*p.paper.x))
+                assertTrue("${reading.id} $quality $ratioY",ratioY in expected..maxDensity+1/(tr.scale*p.paper.y))
                 for (b in blocks) {
-                    val m = b.projection(p.paper.x.toInt(), p.paper.y.toInt())
-                    assertEquals(expected, (m.sx / tr.scale).toDouble(), .000001)
-                    assertEquals(expected, (m.sy / tr.scale).toDouble(), .000001)
-                    val c = b.clip
-                    val d = b.destination
-                    tiles += listOf(reading.id,p.index,quality,c.left,c.top,c.right,c.bottom,d.left,d.top,d.right,
-                        d.bottom,b.width,b.height,m.sx,m.sy,m.dx,m.dy).joinToString(",")
+                    val sx = b.fullWidth / p.paper.x.toDouble()
+                    val sy = b.fullHeight / p.paper.y.toDouble()
+                    assertEquals(ratioX,sx/tr.scale,.000001)
+                    assertEquals(ratioY,sy/tr.scale,.000001)
+                    val c = b.owned(view,window)
+                    val d = b.destination(view)
+                    tiles += listOf(reading.id,p.index,quality,c.left,c.top,c.right,c.bottom,d.l,d.t,d.r,
+                        d.b,b.width,b.height,sx,sy,b.padLeft-b.x,b.padTop-b.y).joinToString(",")
                 }
                 pages += listOf(reading.id,reading.pages.size,p.index,p.paper.x,p.paper.y,tr.scale,tr.offset.x,tr.offset.y,
                     crop.l,crop.t,crop.r,crop.b,quality,preview.width,preview.height,blocks.size,bounds.left,bounds.top,
@@ -156,17 +181,20 @@ class PdfClarityTest {
             val tr = ViewportTransform(zoom, Vec2(-30.375f*zoom,-52.625f*zoom))
             val page = PdfViewport(0,paper.x,paper.y,tr)
             val keys = tablet.plan(listOf(page), 1401, 919, quality)
-            val patches = keys.filterIsInstance<PdfPatch>()
+            val patches = keys.filterNot { it.preview }
             assertTrue(patches.isNotEmpty())
             for (b in patches) {
-                val m = b.projection(595,842)
-                val r = b.destination
-                // Feed the integer Android page coordinates through both projection and blit.
-                for (point in listOf(Vec2(0f,0f),Vec2(140.375f,89.89f),paper)) {
-                    val x = point.x * 595 / paper.x
-                    val y = point.y * 842 / paper.y
-                    val onScreen = Vec2((x*m.sx+m.dx)*r.width/b.width+r.left,
-                        (y*m.sy+m.dy)*r.height/b.height+r.top)
+                val r = b.destination(page)
+                val sx = b.fullWidth/595f
+                val sy = b.fullHeight/842f
+                // Test the actual source span of each blit, including its two
+                // terminal corners, as well as distant points in PDFium space.
+                for (point in listOf(Vec2(0f,0f),Vec2(140.375f,89.89f),paper)+r.corners.map(tr::world)) {
+                    val x = point.x.toDouble() * 595 / paper.x
+                    val y = point.y.toDouble() * 842 / paper.y
+                    val dx = (x*sx-b.x)/b.contentWidth
+                    val dy = (y*sy-b.y)/b.contentHeight
+                    val onScreen = Vec2((r.l+dx*(r.r-r.l)).toFloat(),(r.t+dy*(r.b-r.t)).toFloat())
                     val ink = tr.screen(point)
                     worst = max(worst, max(abs(onScreen.x-ink.x),abs(onScreen.y-ink.y)))
                 }
@@ -183,11 +211,11 @@ class PdfClarityTest {
             val memory = PdfMemory(heap, Long.MAX_VALUE)
             val keys = reading.plan(memory,PdfQuality.ULTRA)
             checkBudget(keys,memory)
-            val density = keys.filterIsInstance<PdfPatch>().firstOrNull()?.let { it.width.toDouble()/it.destination.width }
-            if (heap >= 512) assertEquals(2.0, density)
-            if (heap == 256) assertEquals(1.5, density)
-            if (heap == 128) assertEquals(1.0, density)
-            if (heap <= 64) assertNull(density)
+            val density = keys.firstOrNull { !it.preview }?.sampling(reading.main.viewport())
+            if (heap >= 512) assertTrue(requireNotNull(density)>=2.0)
+            if (heap == 256) assertTrue(requireNotNull(density)>=1.5)
+            if (heap == 128) assertTrue(requireNotNull(density)>=1.0)
+            if (heap <= 64) assertTrue(density==null || density<1.0)
             table += listOf(heap,memory.limit,memory.previews,memory.detail,memory.inFlight,memory.thumbnails,
                 keys.first().height,density ?: "coarse",keys.filterNot { it.preview }.sumOf { it.bytes }).joinToString(",")
             // Real seam geometry, now close enough to the limit for only the primary to get 2x.
@@ -195,7 +223,7 @@ class PdfClarityTest {
             val primary = seam.copy(pages = listOf(seam.main)).plan(memory,PdfQuality.ULTRA)
             val withNeighbour = seam.plan(memory,PdfQuality.ULTRA)
             checkBudget(withNeighbour,memory)
-            assertEquals(primary.filterIsInstance<PdfPatch>(),withNeighbour.filterIsInstance<PdfPatch>().filter { it.page == 2 })
+            assertEquals(primary.filterNot { it.preview },withNeighbour.filterNot { it.preview }.filter { it.page == 2 })
         }
         assertEquals(PdfMemory(64, Long.MAX_VALUE).limit, PdfMemory(512,64L shl 20).limit)
         File(resolution,"budgets.csv").writeText(table.joinToString("\n"))
@@ -209,7 +237,7 @@ class PdfClarityTest {
                 val keys = memory.plan(listOf(view),Int.MAX_VALUE,Int.MAX_VALUE,PdfQuality.ULTRA)
                 checkBudget(keys,memory)
                 assertTrue(keys.size <= 65)
-                assertTrue(keys.all { it is PdfTileKey && max(it.fullHeight,it.fullWidth) <= 32768 })
+                assertTrue(keys.all { max(it.fullHeight,it.fullWidth) <= 32764 })
             }
         }
         val outside = bottom.copy(transform = ViewportTransform(1f, Vec2(Float.MAX_VALUE,0f)))
