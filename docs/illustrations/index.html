@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InkSlate · 图解画板</title>
+<style>
+ *{box-sizing:border-box}body{margin:0;background:#102634;color:#eafff9;font:17px "Microsoft YaHei",sans-serif}
+ nav{display:flex;flex-wrap:wrap;gap:8px;padding:12px;justify-content:center}a{padding:6px 14px;border-radius:8px;color:inherit;text-decoration:none}
+ a:hover,a[aria-current]{background:#9ae6ce;color:#073c39}svg{display:block;width:100%;height:auto}main{max-width:1536px;margin:auto}
+ .export nav{display:none}.export main{width:1536px}
+</style>
+<nav aria-label="切换插图"></nav><main></main>
+<script src="drawing.js"></script>
+<script src="scenes.js"></script>
+<script>
+const ids = Object.keys(art).sort();
+const params = new URLSearchParams(location.search);
+const current = ids.find(k=>k.startsWith(params.get('id') || '01')) || ids[0];
+if (params.has('export')) document.body.className='export';
+document.querySelector('nav').innerHTML=ids.map(k=>'<a href="?id='+k+'" '+(k===current?'aria-current="page"':'')+'>'+k.slice(0,2)+'</a>').join('');
+document.querySelector('main').innerHTML='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1536 864" width="1536" height="864" role="img" aria-label="InkSlate '+current+'">'+defs+art[current]()+'</svg>';
+</script>
+</html>

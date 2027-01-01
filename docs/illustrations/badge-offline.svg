@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="24" viewBox="0 0 160 24" role="img" aria-label="Offline No INTERNET">
+  <title>Offline No INTERNET</title>
+  <rect width="160" height="24" rx="5" fill="#213646"/>
+  <path fill="#15647c" d="M62 0h93q5 0 5 5v14q0 5-5 5h-93Z"/>
+  <g fill="white" font-family="Segoe UI, Arial, sans-serif" font-size="12" text-anchor="middle">
+    <text x="31" y="16">Offline</text>
+    <text x="111" y="16" font-weight="600">No INTERNET</text>
+  </g>
+</svg>
