@@ -12,7 +12,7 @@ android {
         targetSdk = 35
         applicationId = "com.inkslate.notes"
         versionCode = 7
-        versionName = "1.2.0-rc1"
+        versionName = "1.2.0"
     }
     buildTypes {
         debug {

@@ -111,7 +111,8 @@ private enum class Scope { ALL, MARKED, CUSTOM }
                                 },Modifier.padding(start=12.dp),style=MaterialTheme.typography.bodyMedium,
                                     color=if (enabled) LocalContentColor.current else MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            if (item == Scope.MARKED) Box(Modifier.padding(horizontal=16.dp)) {
+                            if (item == Scope.MARKED) Column(Modifier.padding(horizontal=16.dp),
+                                verticalArrangement=Arrangement.spacedBy(12.dp)) {
                                 if (!notes.ready) AnnotationStatus(notes)
                                 else if (marked == 0) Text("暂无书签或批注，可先标记页面",
                                     style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)

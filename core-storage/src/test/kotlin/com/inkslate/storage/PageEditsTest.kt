@@ -88,6 +88,48 @@ class PageEditsTest {
         assertFalse(needsPageRecovery(root))
     }
 
+    @Test fun emptyRightMarginCanBeResetOnOnePageOrAtomicallyAcrossTheBook() = test { db,files,dao ->
+        val edits = PageEdits(db,files)
+        val right = MarginRatios(right=.5f)
+        suspend fun apply(id: String?,value: MarginRatios) = edits.margins(0,"d",dao.pages("d"),id,value)
+        fun mark(x: Float) = StrokeElement("m",BrushType.HIGHLIGHTER,0xffffcd33.toInt(),24f,.35f,
+            listOf(StrokePoint(x,100f,.5f,0f,0f,0),StrokePoint(120f,100f,.5f,0f,0f,30)),0)
+        val nearLeft = original.copy(elements=listOf(mark(2f)))
+        assertTrue(nearLeft.elements.single().bounds.l < 0f)
+        files.save("d",nearLeft)
+        apply(null,right)
+        val single = apply("a",MarginRatios())
+        assertEquals(listOf(0f,150f,300f),single.rows.map { it.marginRight })
+        assertEquals(nearLeft,files.read("d","a").scene)
+        apply("a",right)
+
+        // A right-edge highlight on the last page must reject the entire batch before any write.
+        val rows = dao.pages("d")
+        val z = files.read("d","z").scene!!
+        files.save("d",z.copy(elements=listOf(mark(last.width-2f))))
+        val before = listOf(page("a"),page("a",".bak"),page("z"),page("z",".bak")).associateWith { it.readBytes() }
+        val stamp = dao.document("d")
+        val revision = files.revision("d")
+        invalidations.clear()
+        val events = mutableListOf<String>()
+        val batch = PageEdits(db,files) { events.add(it) }
+        val error = runCatching { batch.margins(0,"d",rows,null,MarginRatios()) }.exceptionOrNull()
+        assertEquals("该留白区已有笔迹或内容，请先移开或清除后再缩小留白",error?.message)
+        assertTrue(events.isEmpty() && invalidations.isEmpty())
+        assertEquals(stamp,dao.document("d"))
+        assertEquals(revision,files.revision("d"))
+        assertEquals(rows,dao.pages("d"))
+        before.forEach { (file,bytes) -> assertArrayEquals(bytes,file.readBytes()) }
+
+        files.save("d",z)
+        val reset = apply(null,MarginRatios())
+        assertTrue(reset.rows.all { it.marginRight==0f })
+        assertEquals(reset.rows,dao.pages("d"))
+        assertEquals(nearLeft,files.read("d","a").scene)
+        assertEquals(z.copy(width=last.width),files.read("d","z").scene)
+        assertEquals(LoadStatus.MISSING,files.read("d","blank").status)
+    }
+
     @Test fun ioAndMetadataFailuresRestoreTheExactPairAndOldRescueFile() = test { db,files,dao ->
         files.save("d",original.copy(elements=emptyList()))
         page("a",".bak").copyTo(page("a",".recovery.bin"))

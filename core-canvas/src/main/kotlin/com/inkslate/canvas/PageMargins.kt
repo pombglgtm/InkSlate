@@ -72,15 +72,19 @@ fun PageScene.reframe(baseW: Float,baseH: Float,old: PageMargins,next: PageMargi
     old.checkSize(baseW,baseH)
     next.checkSize(baseW,baseH)
     require(width == old.totalW(baseW) && height == old.totalH(baseH)) { "页面尺寸与保存的笔迹不一致" }
-    val shrink = next.left < old.left || next.top < old.top || next.right < old.right || next.bottom < old.bottom
     val delta = Vec2(next.left-old.left,next.top-old.top)
     val paper = Bounds(0f,0f,next.totalW(baseW),next.totalH(baseH))
+    // Existing ink can already overhang a different edge, e.g. a wide highlighter cap.
+    fun clipped(p: Vec2) = (next.left < old.left && p.x < 0f) ||
+        (next.right < old.right && p.x > paper.r) ||
+        (next.top < old.top && p.y < 0f) ||
+        (next.bottom < old.bottom && p.y > paper.b)
     val updated = if (delta.x == 0f && delta.y == 0f) elements else elements.map { it.translated(delta) }
     for (element in updated) {
         // Padding for line caps and the full rotated frame, even if an image is temporarily cropped.
         val corners = element.bounds.corners
         val frame = if (element is ImageElement) element.handles() else emptyList()
-        require(!shrink || (corners.all { it in paper } && frame.all { it in paper })) {
+        require(corners.none(::clipped) && frame.none(::clipped)) {
             "该留白区已有笔迹或内容，请先移开或清除后再缩小留白"
         }
         require(corners.all { it.writable() } && frame.all { it.writable() }) { "图元超出安全范围" }

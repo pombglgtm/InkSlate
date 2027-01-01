@@ -45,6 +45,58 @@ class PageMarginsTest {
         }
     }
 
+    private fun marker(x: Float,y: Float) = StrokeElement("mark",BrushType.HIGHLIGHTER,
+        0xffffcd33.toInt(),20f,.35f,listOf(StrokePoint(x,y,.5f,0f,0f,0),
+            StrokePoint(100f,100f,.5f,0f,0f,10)),0)
+
+    @Test fun aWideHighlightOnTheOppositeEdgeSurvivesPartialShrinkAndReset() {
+        for ((margin,stroke) in listOf(
+            PageMargins(right=40f) to marker(2f,100f),
+            PageMargins(left=40f) to marker(198f,100f),
+            PageMargins(bottom=40f) to marker(100f,2f),
+            PageMargins(top=40f) to marker(100f,198f))) {
+            val page = PageScene("p",200f,200f,listOf(stroke))
+            assertTrue(stroke.bounds.corners.any { it !in Bounds(0f,0f,200f,200f) })
+            val half = PageMargins(margin.left/2,margin.right/2,margin.top/2,margin.bottom/2)
+            val expanded = page.reframe(200f,200f,blank,margin)
+            val reduced = expanded.reframe(200f,200f,margin,half)
+            assertEquals(page.reframe(200f,200f,blank,half),reduced)
+            assertEquals(page,reduced.reframe(200f,200f,half,blank))
+        }
+    }
+
+    @Test fun translatedInkMayTouchButCannotCrossTheEdgeThatMovesInward() {
+        val old = PageMargins(20f,20f,20f,20f)
+        fun shift(stroke: StrokeElement,next: PageMargins) =
+            PageScene("p",240f,240f,listOf(stroke)).reframe(200f,200f,old,next)
+        // Transfer 20 units to the opposite side. The page size stays constant.
+        for ((next,touch,cross) in listOf(
+            Triple(old.copy(left=0f,right=40f),marker(34f,100f),marker(33f,100f)),
+            Triple(old.copy(right=0f,left=40f),marker(206f,100f),marker(207f,100f)),
+            Triple(old.copy(top=0f,bottom=40f),marker(100f,34f),marker(100f,33f)),
+            Triple(old.copy(bottom=0f,top=40f),marker(100f,206f),marker(100f,207f)))) {
+            val edge = shift(touch,next).elements.single().bounds
+            assertTrue(edge.l==0f || edge.r==240f || edge.t==0f || edge.b==240f)
+            assertEquals("该留白区已有笔迹或内容，请先移开或清除后再缩小留白",
+                runCatching { shift(cross,next) }.exceptionOrNull()?.message)
+        }
+    }
+
+    @Test fun rotatedHiddenCornerBlocksOnlyItsShrinkingEdgeAndWorldGuardStillApplies() {
+        val image = ImageElement("i",Bounds(150f,80f,200f,100f),-1,0,"img.png",.35f,
+            cropRect=Bounds(.4f,.4f,.6f,.6f))
+        assertTrue(image.bounds.r<200f && image.handles().any { it.x>200f })
+        val page = PageScene("p",200f,200f,listOf(image))
+        val left = PageMargins(left=40f)
+        val right = PageMargins(right=40f)
+        assertEquals(page,page.reframe(200f,200f,blank,left).reframe(200f,200f,left,blank))
+        val extended = page.reframe(200f,200f,blank,right)
+        assertEquals("该留白区已有笔迹或内容，请先移开或清除后再缩小留白",
+            runCatching { extended.reframe(200f,200f,right,left) }.exceptionOrNull()?.message)
+        val remote = page.copy(elements=listOf(marker(WORLD_LIMIT-42f,100f)))
+        assertEquals("图元超出安全范围",runCatching { remote.reframe(200f,200f,blank,left) }.exceptionOrNull()?.message)
+    }
+
     @Test fun integerPercentNeverAddsADevicePixelToTheMediaOrCropBox() {
         val ratios = MarginRatios(.3f,.5f,.5f,.3f)
         for (width in listOf(600f,720f,560f,660f)) {

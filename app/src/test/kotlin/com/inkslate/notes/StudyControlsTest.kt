@@ -4,8 +4,14 @@ import android.graphics.Bitmap
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.KeyEvent.*
+import android.view.ViewGroup
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
+import androidx.core.view.descendants
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import com.inkslate.canvas.*
@@ -18,6 +24,7 @@ import org.junit.runner.RunWith
 import org.robolectric.*
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.*
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[33],application=InkApplication::class,qualifiers="w380dp-h790dp-mdpi")
@@ -215,6 +222,58 @@ class StudyControlsTest {
             ready()
             assertEquals(7,model.index)
             assertEquals(1,model.completedJumps)
+        }
+    }
+
+    @Test fun exportScanAndRetryAreStackedBelowThePreviousControl() {
+        val model = note(1)
+        val doc = model.document!!
+        val page = File(app.filesDir,"documents/${doc.book.id}/pages/${doc.pages.single().id}.bin")
+        page.parentFile!!.mkdirs()
+        assertTrue(page.createNewFile()) // an unreadable page in this test's new notebook
+        var visible by mutableStateOf(false)
+        ComposePanel { if (visible) ExportOptions(model,{},{},{ fail("unexpected export") }) }.use { ui ->
+            fun controls(state: String): List<SemanticsNode> {
+                ui.idle()
+                val root = ShadowDialog.getLatestDialog().window!!.decorView as ViewGroup
+                val host = root.descendants.filterIsInstance<ViewRootForTest>().first()
+                host.measureAndLayoutForTest()
+                host.updateSemanticsForTest()
+                fun walk(n: SemanticsNode): List<SemanticsNode> = listOf(n)+n.children.flatMap(::walk)
+                val out = File("build/reports/export-layout/$state.png")
+                out.parentFile!!.mkdirs()
+                val pixels = ui.snapshot()
+                out.outputStream().use { check(pixels.compress(Bitmap.CompressFormat.PNG,100,it)) }
+                return walk(host.semanticsOwner.rootSemanticsNode)
+            }
+            fun List<SemanticsNode>.text(label: String) = single { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text==label }==true
+            }
+            // Hold the same page-store lock as the scanner so its pending frame is deterministic.
+            val (bar,caption) = runBlocking {
+                var pending = emptyList<SemanticsNode>()
+                app.store.editPages(app.store.generation,doc.book.id,false) {
+                    visible = true
+                    pending = controls("scan")
+                }
+                pending.single { SemanticsProperties.ProgressBarRangeInfo in it.config }.boundsInRoot to
+                    pending.text("正在整理批注页…").boundsInRoot
+            }
+            await { doc.annotations.error!=null }
+            val failed = controls("error")
+            val error = failed.text("有页面损坏，未能核实批注").boundsInRoot
+            val retry = failed.text("重试读取批注")
+            assertTrue(SemanticsActions.OnClick in retry.config)
+            val button = retry.boundsInRoot
+            println("ExportOptions bar=$bar caption=$caption error=$error retry=$button")
+            assertTrue(listOf(bar,caption,error,button).all { it.width>0 && it.height>0 })
+            assertTrue("progress obscures caption",bar.bottom<=caption.top)
+            assertTrue("retry obscures error",error.bottom<=button.top)
+            page.writeBytes(PageCodec.encode(model.active!!.scene))
+            ui.click("重试读取批注")
+            await { doc.annotations.ready }
+            ui.idle()
+            ui.label("暂无书签或批注，可先标记页面")
         }
     }
 
